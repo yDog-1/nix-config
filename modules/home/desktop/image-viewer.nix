@@ -1,20 +1,20 @@
 {pkgs, ...}: {
   home.packages = with pkgs; [
-    gthumb
+    nomacs
   ];
 
   xdg.mimeApps = {
     enable = true;
     defaultApplications = {
-      "image/avif" = "org.gnome.gthumb.desktop";
-      "image/bmp" = "org.gnome.gthumb.desktop";
-      "image/gif" = "org.gnome.gthumb.desktop";
-      "image/jpeg" = "org.gnome.gthumb.desktop";
-      "image/png" = "org.gnome.gthumb.desktop";
-      "image/svg+xml" = "org.gnome.gthumb.desktop";
-      "image/svg+xml-compressed" = "org.gnome.gthumb.desktop";
-      "image/tiff" = "org.gnome.gthumb.desktop";
-      "image/webp" = "org.gnome.gthumb.desktop";
+      "image/avif" = "org.nomacs.ImageLounge.desktop";
+      "image/bmp" = "org.nomacs.ImageLounge.desktop";
+      "image/gif" = "org.nomacs.ImageLounge.desktop";
+      "image/jpeg" = "org.nomacs.ImageLounge.desktop";
+      "image/png" = "org.nomacs.ImageLounge.desktop";
+      "image/svg+xml" = "org.nomacs.ImageLounge.desktop";
+      "image/svg+xml-compressed" = "org.nomacs.ImageLounge.desktop";
+      "image/tiff" = "org.nomacs.ImageLounge.desktop";
+      "image/webp" = "org.nomacs.ImageLounge.desktop";
     };
   };
 }
