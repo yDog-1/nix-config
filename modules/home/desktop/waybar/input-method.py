@@ -11,7 +11,7 @@ bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
 
 
 def call(destination, path, interface, method, parameters=None):
-    return bus.call_sync(destination, path, interface, method, parameters, None, Gio.DBusCallFlags.NONE, 1500, None).unpack()
+    return bus.call_sync(destination, path, interface, method, parameters, None, Gio.DBusCallFlags.NO_AUTO_START, 1500, None).unpack()
 
 
 def property_value(destination, path, interface, name):
