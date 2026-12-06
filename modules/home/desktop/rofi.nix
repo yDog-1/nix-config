@@ -9,6 +9,14 @@
     @import "${inputs.catppuccin-rofi}/catppuccin-default.rasi"
   '';
 in {
+  xdg.desktopEntries.dms-system-monitor = {
+    name = "DMS System Monitor";
+    comment = "View system and process telemetry";
+    exec = "${config.programs.dank-material-shell.package}/bin/dms ipc call processlist open";
+    icon = "utilities-system-monitor";
+    categories = ["System" "Monitor"];
+  };
+
   xdg.desktopEntries.reboot-to-firmware = {
     name = "UEFI設定へ再起動";
     comment = "UEFI設定画面へ再起動します";
