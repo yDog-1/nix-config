@@ -6,13 +6,11 @@ import pathlib
 import unittest
 
 
-@unittest.skipUnless(os.environ.get("WAYBAR_CONFIG") and os.environ.get("SWAYNC_CONFIG"), "Set paths to built Waybar and SwayNC JSON")
+@unittest.skipUnless(os.environ.get("WAYBAR_CONFIG"), "Set path to built Waybar JSON")
 class PopupConfigTests(unittest.TestCase):
     def setUp(self):
         with open(os.environ["WAYBAR_CONFIG"]) as file:
             self.bars = json.load(file)
-        with open(os.environ["SWAYNC_CONFIG"]) as file:
-            self.notifications = json.load(file)
 
     def test_layout_and_tray_drawer(self):
         for bar in self.bars:
@@ -25,7 +23,7 @@ class PopupConfigTests(unittest.TestCase):
             self.assertTrue(pathlib.Path(bar["custom/input-method"]["on-click"]).is_file())
             self.assertEqual(bar["modules-center"], ["group/date-clock", "custom/weather"])
             self.assertEqual(bar["group/date-clock"]["modules"], ["custom/date", "clock"])
-            self.assertEqual([name for name in bar["modules-right"] if not name.startswith("custom/segment-")], ["group/tray", "custom/input-method", "group/audio", "custom/notifications", "group/power"])
+            self.assertEqual([name for name in bar["modules-right"] if not name.startswith("custom/segment-")], ["group/tray", "custom/input-method", "group/audio", "group/power"])
             self.assertEqual(bar["group/tray"]["modules"], ["custom/tray-toggle", "tray"])
             self.assertEqual(bar["custom/tray-toggle"]["format"], "&lt;")
             self.assertNotIn("format-alt", bar["clock"])
@@ -55,13 +53,10 @@ class PopupConfigTests(unittest.TestCase):
                 self.assertEqual(bar[f"custom/{name}"]["return-type"], "json")
                 self.assertTrue(bar[f"custom/{name}"]["exec"].endswith(f" {name}"))
 
-    def test_notification_transition_is_instant(self):
-        self.assertEqual(self.notifications["transition-time"], 0)
-
-    def test_notification_click_positions_panel(self):
+    def test_swaync_notification_widget_is_absent(self):
         for bar in self.bars:
-            self.assertIn("waybar-notifications", bar["custom/notifications"]["on-click"])
-            self.assertIn(bar["output"], bar["custom/notifications"]["on-click"])
+            self.assertNotIn("custom/notifications", bar["modules-right"])
+            self.assertNotIn("custom/notifications", bar)
 
 
 if __name__ == "__main__":

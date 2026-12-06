@@ -27,15 +27,7 @@
     (builtins.readFile ./audio.rasi));
   python = pkgs.python3.withPackages (ps: [ps.json5]);
   pactl = "${pkgs.pulseaudio}/bin/pactl";
-  swaync = "${pkgs.swaynotificationcenter}/bin/swaync-client";
   popupPython = pkgs.python3.withPackages (ps: [ps.pygobject3]);
-  notifications = pkgs.writeShellApplication {
-    name = "waybar-notifications";
-    runtimeInputs = [pkgs.libnotify];
-    text = ''
-      exec ${popupPython}/bin/python3 ${./notifications.py} "$@"
-    '';
-  };
   audio = pkgs.writeShellApplication {
     name = "waybar-audio-output";
     runtimeInputs = [pkgs.python3 pkgs.pulseaudio pkgs.libnotify config.programs.rofi.finalPackage];
@@ -175,14 +167,6 @@
       exec = "${lib.getExe usage} disk";
       return-type = "json";
       interval = 5;
-    };
-    "custom/notifications" = {
-      # Waybar 0.15 requires the named placeholder when combined with {icon}.
-      format = "{text} ${raiseIcon "{icon}"}";
-      exec-if = "${pkgs.coreutils}/bin/test -x ${swaync}";
-      exec = "${swaync} -swb";
-      on-click = lib.getExe notifications;
-      on-click-right = "${swaync} -d -sw";
     };
     "custom/weather" = {
       exec = "${pkgs.wttrbar}/bin/wttrbar --lang ja --custom-indicator '{ICON}{temp_C}°C' | ${pkgs.python3}/bin/python3 ${./weather.py}";

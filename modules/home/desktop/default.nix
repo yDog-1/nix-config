@@ -14,6 +14,7 @@
     ./sioyek.nix
     ./packages.nix
     ./swaync
+    ./dms.nix
     ./system-monitor.nix
     ./theme.nix
     ./vim-anywhere.nix

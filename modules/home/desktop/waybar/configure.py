@@ -25,11 +25,12 @@ def configure(source, overrides):
             module["modules"] = [item for item in module["modules"] if item not in ("custom/arrow-left", "custom/arrow-right")]
     for name in ("group/info", "group/video", "group/control-center", "group/connection", "group/network", "group/utils", "custom/record", "custom/section", "custom/stop", "network"):
         modules.pop(name, None)
-    for name in ("left", "left-apps", "left-end", "tray", "input", "audio", "notifications"):
+    for name in ("left", "left-apps", "left-end", "tray", "input", "audio"):
         modules[f"custom/segment-{name}"] = {"format": "" if name.startswith("left") else "", "tooltip": False}
     modules["group/audio"]["modules"].append("pulseaudio#microphone")
     modules["group/date-clock"] = {"orientation": "horizontal", "modules": ["custom/date", "clock"]}
     modules["clock"].pop("format-alt", None)
+    modules.pop("custom/notifications", None)
     modules["custom/tray-toggle"] = {"format": "&lt;", "tooltip": False}
     modules["group/tray"] = {
         "orientation": "horizontal",
@@ -45,10 +46,9 @@ def configure(source, overrides):
         bar.pop("passtrough", None)  # Upstream typo; modules must remain clickable.
         bar["modules-left"] = ["custom/window", "custom/segment-left", "ext/workspaces", "custom/segment-left-apps", "group/apps", "custom/segment-left-end"]
         bar["modules-center"] = ["group/date-clock", "custom/weather"]
-        bar["modules-right"] = ["custom/segment-tray", "group/tray", "custom/segment-input", "custom/input-method", "custom/segment-audio", "group/audio", "custom/segment-notifications", "custom/notifications", "group/power"]
+        bar["modules-right"] = ["custom/segment-tray", "group/tray", "custom/segment-input", "custom/input-method", "custom/segment-audio", "group/audio", "group/power"]
         bar.update(copy.deepcopy(modules))
         bar["output"] = output
-        bar["custom/notifications"]["on-click"] += f" {output}"
         bar["position"] = "top"
         bar["height"] = 27
         bar["layer"] = "top"

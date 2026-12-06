@@ -115,7 +115,7 @@
   colorCss = lib.concatStringsSep "\n" (lib.mapAttrsToList (name: color: "@define-color ${name} ${color};") colors);
 in {
   services.swaync = {
-    enable = true;
+    enable = false;
     inherit settings;
     style = ''
       ${colorCss}
