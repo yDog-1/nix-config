@@ -3,40 +3,40 @@
   pkgs,
   ...
 }: let
+  migrateCliphist = pkgs.writeShellApplication {
+    name = "migrate-cliphist-to-dms";
+    runtimeInputs = [config.programs.dank-material-shell.package pkgs.coreutils];
+    text = ''
+      database="''${XDG_CACHE_HOME:-$HOME/.cache}/cliphist/db"
+      migrated="''${XDG_STATE_HOME:-$HOME/.local/state}/dms/cliphist-migrated"
+      [ -e "$migrated" ] && exit 0
+      [ -s "$database" ] || exit 0
+      dms clipboard cliphist-migrate "$database"
+      mkdir -p "$(dirname "$migrated")"
+      touch "$migrated"
+    '';
+  };
   clipboardHistory = pkgs.writeShellApplication {
     name = "clipboard-history";
     runtimeInputs = [
       config.programs.rofi.finalPackage
-      config.services.cliphist.package
-      config.services.cliphist.clipboardPackage
-      pkgs.coreutils
+      config.programs.dank-material-shell.package
+      pkgs.jq
     ];
     text = ''
-      history="$(cliphist list)"
-      if [ -z "$history" ]; then
+      history="$(dms clipboard history --json)"
+      if [ "$(printf '%s' "$history" | jq 'length')" -eq 0 ]; then
         exit 0
       fi
 
-      if ! selection="$(printf '%s\n' "$history" | rofi -dmenu -no-custom -p Clipboard)"; then
-        exit 0
-      fi
-      if [ -z "$selection" ]; then
-        exit 0
-      fi
+      selection="$(printf '%s' "$history" | jq -r '.[] | "\(.id)\t\(.preview)"' | rofi -dmenu -no-custom -p Clipboard)" || exit 0
+      [ -n "$selection" ] || exit 0
 
-      # Decode completely before touching the clipboard; keep binary data out of shell variables.
-      decoded="$(mktemp)"
-      trap 'rm -f -- "$decoded"' EXIT
-      printf '%s\n' "$selection" | cliphist decode > "$decoded"
-      wl-copy < "$decoded"
+      id="''${selection%%"$(printf '\t')"*}"
+      dms clipboard get "$id" --copy
     '';
   };
 in {
-  services.cliphist = {
-    enable = true;
-    allowImages = true;
-    systemdTargets = ["graphical-session.target"];
-  };
-
+  systemd.user.services.dms.Service.ExecStartPre = ["${migrateCliphist}/bin/migrate-cliphist-to-dms"];
   home.packages = [clipboardHistory];
 }
