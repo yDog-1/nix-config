@@ -16,6 +16,7 @@
     system-config-printer
     pavucontrol
     easyeffects
+    dux-calendar
 
     heroic
     discord
