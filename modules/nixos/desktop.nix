@@ -1,11 +1,9 @@
 {pkgs, ...}: {
   services = {
-    greetd = {
+    displayManager.dux-greeter = {
       enable = true;
-      settings.default_session = {
-        command = "${pkgs.tuigreet}/bin/tuigreet --time --remember --remember-user-session --cmd 'uwsm start hyprland.desktop'";
-        user = "greeter";
-      };
+      compositor.name = "hyprland";
+      configHome = "/home/ydog-1";
     };
     xserver.xkb = {
       layout = "jp";
