@@ -6,20 +6,22 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 mkdir -p "$tmp/bin"
-flag="$tmp/hypridle-active"
+flag="$tmp/dms-inhibit-active"
 {
   # No /usr/bin/env inside the Nix build sandbox.
   printf '#!%s\n' "$(command -v bash)"
   cat <<'STUB'
 case "$*" in
-  "--user is-active --quiet hypridle.service") [ -e "$STUB_ACTIVE_FLAG" ] && exit 0 || exit 3 ;;
-  "--user start hypridle.service") : > "$STUB_ACTIVE_FLAG" ;;
-  "--user stop hypridle.service") rm -f "$STUB_ACTIVE_FLAG" ;;
-  *) echo "unexpected systemctl call: $*" >&2; exit 1 ;;
+  "ipc call inhibit status")
+    if [ -e "$STUB_ACTIVE_FLAG" ]; then echo 'Idle inhibit is enabled indefinitely'; else echo 'Idle inhibit is disabled'; fi
+    ;;
+  "ipc call inhibit enable") : > "$STUB_ACTIVE_FLAG" ;;
+  "ipc call inhibit disable") rm -f "$STUB_ACTIVE_FLAG" ;;
+  *) echo "unexpected dms call: $*" >&2; exit 1 ;;
 esac
 STUB
-} > "$tmp/bin/systemctl"
-chmod +x "$tmp/bin/systemctl"
+} > "$tmp/bin/dms"
+chmod +x "$tmp/bin/dms"
 export PATH="$tmp/bin:$PATH"
 export STUB_ACTIVE_FLAG="$flag"
 
@@ -39,24 +41,23 @@ expect_toggle() {
   shift
   env "$@" bash "$script" toggle || fail "toggle exited non-zero"
   if [ -e "$flag" ]; then running=started; else running=stopped; fi
-  [ "$running" = "$want" ] || fail "hypridle $running after toggle, want $want"
+  [ "$running" = "$want" ] || fail "DMS inhibit $running after toggle, want $want"
 }
 
-# hypridle running means idle is not inhibited
-: > "$flag"
+# Idle handling starts uninhibited.
 expect_state FALSE
 
 # A toggle click reports the state the button just moved to
-expect_toggle stopped SWAYNC_TOGGLE_STATE=true
+expect_toggle started SWAYNC_TOGGLE_STATE=true
 expect_state TRUE
-expect_toggle started SWAYNC_TOGGLE_STATE=false
+expect_toggle stopped SWAYNC_TOGGLE_STATE=false
 expect_state FALSE
 
-# Missing env (e.g. manual run) falls back to resuming idle handling
-expect_toggle stopped SWAYNC_TOGGLE_STATE=true
-expect_toggle started
+# Missing env (e.g. manual run) falls back to disabling idle inhibition
+expect_toggle started SWAYNC_TOGGLE_STATE=true
+expect_toggle stopped
 expect_state FALSE
 
 bash "$script" bogus 2> /dev/null && fail "unknown action accepted"
 
-echo "idle-inhibit ok"
+echo "DMS idle-inhibit ok"

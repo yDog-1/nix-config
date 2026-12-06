@@ -1,15 +1,15 @@
 case "${1:-}" in
   state)
-    if systemctl --user is-active --quiet hypridle.service; then
-      echo FALSE
-    else
+    if dms ipc call inhibit status | grep -q 'Idle inhibit is enabled'; then
       echo TRUE
+    else
+      echo FALSE
     fi
     ;;
   toggle)
     case "${SWAYNC_TOGGLE_STATE:-}" in
-      true) systemctl --user stop hypridle.service ;;
-      *) systemctl --user start hypridle.service ;;
+      true) dms ipc call inhibit enable ;;
+      *) dms ipc call inhibit disable ;;
     esac
     ;;
   *)

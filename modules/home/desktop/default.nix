@@ -4,7 +4,6 @@
     ./clipboard.nix
     ./file-management.nix
     ./image-viewer.nix
-    ./hypridle.nix
     ./hyprland
     ./media-player.nix
     ./mouse-remap.nix
