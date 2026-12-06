@@ -1,0 +1,5 @@
+{
+  "extractOnOpen": true,
+  "showHidden": true,
+  "terminal": "ghostty"
+}

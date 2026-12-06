@@ -19,19 +19,9 @@
 
   programs = {
     dconf.enable = true;
-    thunar = {
+    dux-files = {
       enable = true;
-      plugins = [
-        (pkgs.thunar-archive-plugin.overrideAttrs (oldAttrs: {
-          # The plugin searches its own libexec directory for archiver adapters.
-          postInstall =
-            (oldAttrs.postInstall or "")
-            + ''
-              ln -s ${pkgs.xarchiver}/libexec/thunar-archive-plugin/xarchiver.tap \
-                "$out/libexec/thunar-archive-plugin/xarchiver.tap"
-            '';
-        }))
-      ];
+      portal.enable = true;
     };
     kdeconnect.enable = true;
     zsh.enable = true;
@@ -49,6 +39,9 @@
     extraPortals = with pkgs; [
       xdg-desktop-portal-gtk
     ];
-    config.common.default = ["hyprland" "gtk"];
+    config.common = {
+      default = ["hyprland" "gtk"];
+      "org.freedesktop.impl.portal.FileChooser" = ["dfiles" "gtk"];
+    };
   };
 }

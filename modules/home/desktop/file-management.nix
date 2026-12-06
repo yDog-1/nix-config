@@ -8,57 +8,12 @@
     ffmpegthumbnailer
   ];
 
-  xfconf.settings.thunar = {
-    "last-show-hidden" = true;
-  };
-
   xdg = {
-    configFile = {
-      "xfce4/helpers.rc".text = ''
-        TerminalEmulator=ghostty
-      '';
-
-      "xdg-terminals.list".text = ''
-        com.mitchellh.ghostty.desktop
-      '';
-
-      "Thunar/uca.xml" = {
-        # Replace the default action file created by Thunar on first launch.
-        force = true;
-        text = ''
-          <?xml version="1.0" encoding="UTF-8"?>
-          <actions>
-            <action>
-              <icon>utilities-terminal</icon>
-              <name>Open Terminal Here</name>
-              <unique-id>1792674492960118-1</unique-id>
-              <command>${pkgs.ghostty}/bin/ghostty --window-inherit-working-directory=false --working-directory="%f"</command>
-              <description>Open ghostty in this directory</description>
-              <patterns>*</patterns>
-              <startup-notify/>
-              <directories/>
-            </action>
-          </actions>
-        '';
-      };
-    };
-
-    dataFile."xfce4/helpers/ghostty.desktop".text = ''
-      [Desktop Entry]
-      Version=1.0
-      Type=X-XFCE-Helper
-      Name=ghostty
-      Icon=ghostty
-      X-XFCE-Category=TerminalEmulator
-      X-XFCE-Commands=${pkgs.ghostty}/bin/ghostty --window-inherit-working-directory=false --working-directory=inherit;
-      X-XFCE-CommandsWithParameter=${pkgs.ghostty}/bin/ghostty --window-inherit-working-directory=false --working-directory=inherit --command="%s";
-    '';
-
     mimeApps = {
       enable = true;
       defaultApplications =
         {
-          "inode/directory" = "thunar.desktop";
+          "inode/directory" = "dev.duxlabs.files.desktop";
         }
         // lib.genAttrs [
           "application/gzip"
