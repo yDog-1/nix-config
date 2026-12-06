@@ -26,7 +26,7 @@ cd "$HOME/nix-config"
 | `lib/`                     | 共通のNix関数・テーマデータ                                   |
 | `secrets/`                 | SOPSで暗号化したデータ                                        |
 
-Home Managerの設定は`ai`、`development`、`editors`、`terminal`、`tools`、`shell`、`desktop`、`input`、`secrets`に分類します。カテゴリの`default.nix`から各機能を明示的にimportします。スクリプトなどの関連ファイルがある機能は、`waybar/default.nix`のように同じディレクトリへまとめます。
+Home Managerの設定は`ai`、`development`、`editors`、`terminal`、`tools`、`shell`、`desktop`、`input`、`secrets`に分類します。カテゴリの`default.nix`から各機能を明示的にimportします。スクリプトなどの関連ファイルがある機能は、機能ごとのディレクトリへまとめます。
 
 ## NixOS
 

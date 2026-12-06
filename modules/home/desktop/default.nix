@@ -19,7 +19,6 @@
     ./theme.nix
     ./vim-anywhere.nix
     ./waypaper
-    ./waybar
     ./xdg-user-dirs.nix
   ];
 }
