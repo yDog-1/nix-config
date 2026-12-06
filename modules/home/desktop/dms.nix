@@ -4,7 +4,7 @@
   programs.dank-material-shell = {
     enable = true;
     systemd.enable = true;
-    # Leave settings unmanaged so DMS can write its GUI configuration.
+    # DMS settings are managed by the out-of-store layat symlink.
     settings = {};
   };
 }
