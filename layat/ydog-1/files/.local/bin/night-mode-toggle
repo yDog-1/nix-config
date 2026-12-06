@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+dms ipc call night setTargetTemp 3000
+dms ipc call night toggle
