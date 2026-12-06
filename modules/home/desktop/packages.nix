@@ -3,7 +3,6 @@
     xclip
     wl-clipboard
     hyprshot
-    waypaper
     nwg-displays
     pyprland
     wtype

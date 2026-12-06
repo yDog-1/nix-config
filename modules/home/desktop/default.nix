@@ -16,7 +16,7 @@
     ./system-monitor.nix
     ./theme.nix
     ./vim-anywhere.nix
-    ./waypaper
+    ./wallpapers.nix
     ./xdg-user-dirs.nix
   ];
 }
