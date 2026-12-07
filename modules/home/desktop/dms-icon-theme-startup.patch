@@ -1,0 +1,24 @@
+--- a/Common/SettingsData.qml
++++ b/Common/SettingsData.qml
+@@ -90,0 +91 @@
++    property bool _startupIconThemeApplied: false
+@@ -1540,0 +1542,17 @@
++    function _applyStartupIconThemeIfReady() {
++        if (_startupIconThemeApplied || !_hasLoaded || _settingsStage !== SettingsData.Stage.Ready || _parseError)
++            return;
++        if (typeof SessionData === "undefined" || !SessionData._hasLoaded || SessionData._parseError)
++            return;
++        _startupIconThemeApplied = true;
++        if (resolveIconTheme() !== "System Default")
++            applyStoredIconTheme();
++    }
++
++    Connections {
++        target: typeof SessionData !== "undefined" ? SessionData : null
++        function onLoaded() {
++            root._applyStartupIconThemeIfReady();
++        }
++    }
++
+@@ -2021,0 +2040 @@
++            _applyStartupIconThemeIfReady();
