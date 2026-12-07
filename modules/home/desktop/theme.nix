@@ -4,6 +4,7 @@
   ...
 }: let
   catppuccin = import ../../../lib/style/catppuccin-colors.nix;
+  hyprland = import ../../../lib/desktop/hyprland.nix;
   python = pkgs.python313;
   catppuccinPython = python.pkgs.catppuccin.overridePythonAttrs (_: {
     doCheck = false;
@@ -40,9 +41,9 @@ in {
     enable = true;
     gtk.enable = true;
     x11.enable = true;
-    name = "Bibata-Modern-Ice";
-    package = pkgs.bibata-cursors;
-    size = 16;
+    name = hyprland.cursor.name;
+    package = pkgs.${hyprland.cursor.packageName};
+    size = hyprland.cursor.size;
   };
 
   gtk = {

@@ -1,19 +1,5 @@
 local browser = "zen-beta"
-local monitors = {
-	primary = {
-		mode = "2560x1440@144.0",
-		output = "DP-3",
-		position = "0x0",
-		scale = 1.0,
-		vrr = 2,
-	},
-	secondary = {
-		mode = "1920x1080@75.0",
-		output = "HDMI-A-1",
-		position = "2560x360",
-		scale = 1.0,
-	},
-}
+local monitors = {}
 local mod = "SUPER"
 local terminal = "ghostty"
 

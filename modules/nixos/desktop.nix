@@ -1,8 +1,39 @@
-{pkgs, ...}: {
+{
+  lib,
+  pkgs,
+  ...
+}: let
+  settings = import ../../lib/desktop/hyprland.nix;
+  cursorPackage = pkgs.${settings.cursor.packageName};
+  luaString = builtins.toJSON;
+  monitorConfig = lib.mapAttrsToList (_: monitor: let
+    fields =
+      [
+        "mode = ${luaString monitor.mode}"
+        "output = ${luaString monitor.output}"
+        "position = ${luaString monitor.position}"
+        "scale = ${toString monitor.scale}"
+      ]
+      ++ lib.optional (monitor ? vrr) "vrr = ${toString monitor.vrr}";
+  in "hl.monitor({ ${lib.concatStringsSep ", " fields} })")
+  settings.monitors;
+  greeterConfig = lib.concatStringsSep "\n" ([
+      "hl.env(\"DMS_RUN_GREETER\", \"1\")"
+      "hl.config({ misc = { disable_hyprland_logo = true } })"
+    ]
+    ++ monitorConfig
+    ++ [
+      "hl.env(\"XCURSOR_THEME\", ${luaString settings.cursor.name})"
+      "hl.env(\"XCURSOR_SIZE\", ${luaString (toString settings.cursor.size)})"
+      "hl.env(\"XCURSOR_PATH\", ${luaString "${cursorPackage}/share/icons"})"
+      "hl.exec_cmd(\"hyprctl setcursor ${settings.cursor.name} ${toString settings.cursor.size}\")"
+    ]);
+in {
   services = {
     displayManager.dux-greeter = {
       enable = true;
       compositor.name = "hyprland";
+      compositor.customConfig = greeterConfig;
       configHome = "/home/ydog-1";
     };
     xserver.xkb = {
