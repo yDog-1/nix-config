@@ -5,6 +5,11 @@
 }: let
   settings = import ../../lib/desktop/hyprland.nix;
   cursorPackage = pkgs.${settings.cursor.packageName};
+  hiddenHyprlandSession = pkgs.writeText "dms-greeter-hidden-hyprland.desktop" ''
+    [Desktop Entry]
+    Hidden=true
+  '';
+  greeterSessionDir = "/var/lib/dms-greeter/.local/share/wayland-sessions";
   luaString = builtins.toJSON;
   monitorConfig = lib.mapAttrsToList (_: monitor: let
     fields =
@@ -29,6 +34,25 @@
       "hl.exec_cmd(\"hyprctl setcursor ${settings.cursor.name} ${toString settings.cursor.size}\")"
     ]);
 in {
+  systemd.tmpfiles.settings."10-dms-greeter" = {
+    "/var/lib/dms-greeter/.local".d = {
+      user = "dms-greeter";
+      group = "dms-greeter";
+      mode = "0750";
+    };
+    "/var/lib/dms-greeter/.local/share".d = {
+      user = "dms-greeter";
+      group = "dms-greeter";
+      mode = "0750";
+    };
+    "${greeterSessionDir}".d = {
+      user = "dms-greeter";
+      group = "dms-greeter";
+      mode = "0750";
+    };
+    "${greeterSessionDir}/hyprland.desktop"."L+".argument = "${hiddenHyprlandSession}";
+  };
+
   services = {
     displayManager.dux-greeter = {
       enable = true;
