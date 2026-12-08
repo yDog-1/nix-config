@@ -24,7 +24,7 @@
   settings.monitors;
   greeterConfig = lib.concatStringsSep "\n" ([
       "hl.env(\"DMS_RUN_GREETER\", \"1\")"
-      "hl.config({ misc = { disable_hyprland_logo = true } })"
+      "hl.config({ misc = { disable_hyprland_logo = true }, cursor = { default_monitor = ${luaString settings.monitors.primary.output} } })"
     ]
     ++ monitorConfig
     ++ [
