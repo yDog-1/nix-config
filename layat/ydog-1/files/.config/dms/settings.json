@@ -479,7 +479,7 @@
     },
     {
       "id": "wellbeing",
-      "enabled": true
+      "enabled": false
     },
     {
       "id": "notifications",
@@ -492,7 +492,41 @@
   ],
   "dashOptions": {
     "weather": {
-      "city": true
+      "widgets": [
+        {
+          "id": "conditions",
+          "w": 2,
+          "h": 2,
+          "tone": "primary",
+          "city": false,
+          "col": 0,
+          "row": 0
+        },
+        {
+          "id": "readings",
+          "w": 2,
+          "h": 2,
+          "tone": "",
+          "col": 2,
+          "row": 0
+        },
+        {
+          "id": "hourly",
+          "w": 4,
+          "h": 2,
+          "forecast": "chart",
+          "col": 0,
+          "row": 2
+        },
+        {
+          "id": "daily",
+          "w": 4,
+          "h": 2,
+          "forecast": "cards",
+          "col": 0,
+          "row": 4
+        }
+      ]
     },
     "calendar": {
       "weekends": true
@@ -519,7 +553,12 @@
       "widgetType": "desktopClock",
       "enabled": true,
       "config": {
-        "displayPreferences": ["all"],
+        "displayPreferences": [
+          {
+            "name": "DP-3",
+            "model": "PX277h/PX276h"
+          }
+        ],
         "syncPositionAcrossScreens": true,
         "style": "expressive",
         "transparency": 0,
@@ -539,7 +578,12 @@
       "widgetType": "lockDate",
       "enabled": false,
       "config": {
-        "displayPreferences": ["all"],
+        "displayPreferences": [
+          {
+            "name": "DP-3",
+            "model": "PX277h/PX276h"
+          }
+        ],
         "syncPositionAcrossScreens": true,
         "format": "short",
         "colorMode": "default",
@@ -551,7 +595,12 @@
       "widgetType": "lockAuth",
       "enabled": true,
       "config": {
-        "displayPreferences": ["all"],
+        "displayPreferences": [
+          {
+            "name": "DP-3",
+            "model": "PX277h/PX276h"
+          }
+        ],
         "syncPositionAcrossScreens": true,
         "style": "expressive",
         "profileVisibility": "always",
@@ -574,7 +623,12 @@
       "widgetType": "lockStatus",
       "enabled": true,
       "config": {
-        "displayPreferences": ["all"],
+        "displayPreferences": [
+          {
+            "name": "DP-3",
+            "model": "PX277h/PX276h"
+          }
+        ],
         "syncPositionAcrossScreens": true,
         "showMediaPlayer": true,
         "showWeather": true,
@@ -586,7 +640,12 @@
       "widgetType": "lockPower",
       "enabled": true,
       "config": {
-        "displayPreferences": ["all"],
+        "displayPreferences": [
+          {
+            "name": "DP-3",
+            "model": "PX277h/PX276h"
+          }
+        ],
         "syncPositionAcrossScreens": true,
         "shape": "round"
       }
@@ -598,7 +657,12 @@
       "widgetType": "desktopClock",
       "enabled": true,
       "config": {
-        "displayPreferences": ["all"],
+        "displayPreferences": [
+          {
+            "name": "DP-3",
+            "model": "PX277h/PX276h"
+          }
+        ],
         "syncPositionAcrossScreens": true,
         "style": "expressive",
         "transparency": 0,
@@ -618,7 +682,12 @@
       "widgetType": "lockDate",
       "enabled": false,
       "config": {
-        "displayPreferences": ["all"],
+        "displayPreferences": [
+          {
+            "name": "DP-3",
+            "model": "PX277h/PX276h"
+          }
+        ],
         "syncPositionAcrossScreens": true,
         "format": "short",
         "colorMode": "default",
@@ -630,7 +699,12 @@
       "widgetType": "lockAuth",
       "enabled": true,
       "config": {
-        "displayPreferences": ["all"],
+        "displayPreferences": [
+          {
+            "name": "DP-3",
+            "model": "PX277h/PX276h"
+          }
+        ],
         "syncPositionAcrossScreens": true,
         "style": "expressive",
         "profileVisibility": "always",
@@ -643,7 +717,12 @@
       "widgetType": "lockStatus",
       "enabled": true,
       "config": {
-        "displayPreferences": ["all"],
+        "displayPreferences": [
+          {
+            "name": "DP-3",
+            "model": "PX277h/PX276h"
+          }
+        ],
         "syncPositionAcrossScreens": true,
         "showMediaPlayer": true,
         "showWeather": true,
@@ -655,7 +734,12 @@
       "widgetType": "lockPower",
       "enabled": true,
       "config": {
-        "displayPreferences": ["all"],
+        "displayPreferences": [
+          {
+            "name": "DP-3",
+            "model": "PX277h/PX276h"
+          }
+        ],
         "syncPositionAcrossScreens": true,
         "shape": "round"
       }
@@ -679,5 +763,44 @@
       }
     ]
   },
-  "lockScreenWallpaperPath": "/home/ydog-1/Pictures/Wallpapers/136901879_p0.png"
+  "lockScreenWallpaperPath": "/home/ydog-1/Pictures/Wallpapers/136901879_p0.png",
+  "dashCards": [
+    {
+      "id": "clock",
+      "w": 2,
+      "h": 1,
+      "col": 0,
+      "row": 0
+    },
+    {
+      "id": "weather",
+      "w": 1,
+      "h": 1,
+      "col": 2,
+      "row": 0
+    },
+    {
+      "id": "calendar",
+      "w": 3,
+      "h": 3,
+      "col": 0,
+      "row": 1
+    },
+    {
+      "id": "media",
+      "w": 3,
+      "h": 1,
+      "col": 0,
+      "row": 4
+    },
+    {
+      "id": "notifications",
+      "w": 3,
+      "h": 5,
+      "col": 3,
+      "row": 0
+    }
+  ],
+  "containerSaturation": 100,
+  "controlCenterIconScale": 1
 }
