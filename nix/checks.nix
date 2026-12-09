@@ -44,7 +44,10 @@
       actionlint.enable = true;
       alejandra.enable = true;
       deadnix.enable = true;
-      prettier.enable = true;
+      prettier = {
+        enable = true;
+        excludes = ["^layat/ydog-1/files/\\.config/dms/settings\\.json$"];
+      };
       statix = {
         enable = true;
         pass_filenames = true;
