@@ -75,10 +75,6 @@
       url = "github:catppuccin/yazi";
       flake = false;
     };
-    catppuccin-rofi = {
-      url = "github:catppuccin/rofi";
-      flake = false;
-    };
     tmux-open-nvim = {
       url = "github:trevarj/tmux-open-nvim";
       flake = false;

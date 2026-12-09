@@ -2,13 +2,13 @@
   imports = [
     ./browser.nix
     ./clipboard.nix
+    ./desktop-entries.nix
     ./file-management.nix
     ./image-viewer.nix
     ./hyprland
     ./media-player.nix
     ./mouse-remap.nix
     ./pyprland.nix
-    ./rofi.nix
     ./sioyek.nix
     ./packages.nix
     ./dms.nix

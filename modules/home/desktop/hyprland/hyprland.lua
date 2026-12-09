@@ -10,7 +10,7 @@ hl.bind("XF86AudioMute", (hl.dsp.exec_cmd("wpctl set-mute @DEFAULT_AUDIO_SINK@ t
 hl.bind((mod .. " + T"), (hl.dsp.exec_cmd(terminal)))
 hl.bind((mod .. " + B"), (hl.dsp.exec_cmd(browser)))
 hl.bind((mod .. " + Space"), (hl.dsp.exec_cmd("dms ipc call spotlight toggle")))
-hl.bind((mod .. " + V"), (hl.dsp.exec_cmd("clipboard-history")))
+hl.bind((mod .. " + V"), (hl.dsp.exec_cmd("dms ipc call clipboard toggle")))
 hl.bind((mod .. " + E"), (hl.dsp.exec_cmd("dfiles show")))
 hl.bind((mod .. " + Q"), (hl.dsp.window.close()))
 hl.bind((mod .. " + SHIFT + M"), (hl.dsp.exit()))

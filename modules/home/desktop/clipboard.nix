@@ -16,27 +16,6 @@
       touch "$migrated"
     '';
   };
-  clipboardHistory = pkgs.writeShellApplication {
-    name = "clipboard-history";
-    runtimeInputs = [
-      config.programs.rofi.finalPackage
-      config.programs.dank-material-shell.package
-      pkgs.jq
-    ];
-    text = ''
-      history="$(dms clipboard history --json)"
-      if [ "$(printf '%s' "$history" | jq 'length')" -eq 0 ]; then
-        exit 0
-      fi
-
-      selection="$(printf '%s' "$history" | jq -r '.[] | "\(.id)\t\(.preview)"' | rofi -dmenu -no-custom -p Clipboard)" || exit 0
-      [ -n "$selection" ] || exit 0
-
-      id="''${selection%%"$(printf '\t')"*}"
-      dms clipboard get "$id" --copy
-    '';
-  };
 in {
   systemd.user.services.dms.Service.ExecStartPre = ["${migrateCliphist}/bin/migrate-cliphist-to-dms"];
-  home.packages = [clipboardHistory];
 }

@@ -134,22 +134,6 @@
         "type": "github"
       }
     },
-    "catppuccin-rofi": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1752883501,
-        "narHash": "sha256-81eeFjwM/haPjIEWkZPp1JSDwhWbWDAuKtWiCg7P9Q0=",
-        "owner": "catppuccin",
-        "repo": "rofi",
-        "rev": "71fb15577ccb091df2f4fc1f65710edbc61b5a53",
-        "type": "github"
-      },
-      "original": {
-        "owner": "catppuccin",
-        "repo": "rofi",
-        "type": "github"
-      }
-    },
     "catppuccin-yazi": {
       "flake": false,
       "locked": {
@@ -733,7 +717,6 @@
         "agent-skills": "agent-skills",
         "ast-grep-skill": "ast-grep-skill",
         "bootvine": "bootvine",
-        "catppuccin-rofi": "catppuccin-rofi",
         "catppuccin-yazi": "catppuccin-yazi",
         "comfyui-gtx1080-nix": "comfyui-gtx1080-nix",
         "dms": "dms",
