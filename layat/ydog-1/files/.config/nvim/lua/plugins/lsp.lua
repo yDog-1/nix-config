@@ -20,6 +20,7 @@ local servers = {
 	"svelte",
 	"tailwindcss",
 	"nixd",
+	"kotlin_language_server",
 	"pylsp",
 	"gdscript",
 	"arduino_language_server",

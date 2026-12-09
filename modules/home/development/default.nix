@@ -1,5 +1,6 @@
 {
   imports = [
+    ./android
     ./containers.nix
     ./direnv.nix
     ./worktrunk.nix
