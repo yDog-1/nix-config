@@ -20,10 +20,6 @@
         from = "local";
         path = "comma";
       };
-      worktrunk = {
-        from = "local";
-        path = "worktrunk";
-      };
       ast-grep = {
         from = "ast-grep";
         path = "ast-grep";
