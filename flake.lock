@@ -341,6 +341,22 @@
         "type": "github"
       }
     },
+    "gh-actions-lock-skill": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796256392,
+        "narHash": "sha256-kHtpXjEQUw4HgVLovYrp5kxWiTQRisUx7+Xug3BniSk=",
+        "owner": "github",
+        "repo": "gh-actions-lock",
+        "rev": "0f2448c295a1595a53f7a1c341e28099bbddf69f",
+        "type": "github"
+      },
+      "original": {
+        "owner": "github",
+        "repo": "gh-actions-lock",
+        "type": "github"
+      }
+    },
     "git-hooks": {
       "inputs": {
         "flake-compat": "flake-compat_2",
@@ -720,6 +736,7 @@
         "catppuccin-yazi": "catppuccin-yazi",
         "comfyui-gtx1080-nix": "comfyui-gtx1080-nix",
         "dms": "dms",
+        "gh-actions-lock-skill": "gh-actions-lock-skill",
         "git-hooks": "git-hooks",
         "home-manager": "home-manager",
         "layat": "layat",

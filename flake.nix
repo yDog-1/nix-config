@@ -70,6 +70,10 @@
       url = "github:ast-grep/agent-skill";
       flake = false;
     };
+    gh-actions-lock-skill = {
+      url = "github:github/gh-actions-lock";
+      flake = false;
+    };
 
     catppuccin-yazi = {
       url = "github:catppuccin/yazi";

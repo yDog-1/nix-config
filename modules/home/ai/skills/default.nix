@@ -13,12 +13,20 @@
         path = inputs.ast-grep-skill;
         subdir = "ast-grep/skills";
       };
+      gh-actions-lock = {
+        path = inputs.gh-actions-lock-skill;
+        subdir = "skills";
+      };
     };
 
     skills.explicit = {
       comma = {
         from = "local";
         path = "comma";
+      };
+      gh-actions-lock = {
+        from = "gh-actions-lock";
+        path = "gh-actions-lock";
       };
       ast-grep = {
         from = "ast-grep";
