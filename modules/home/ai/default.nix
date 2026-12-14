@@ -1,8 +1,8 @@
 {
   imports = [
+    ./herdr.nix
     ./opencode
     ./pi
     ./skills
-    ./t3code.nix
   ];
 }
