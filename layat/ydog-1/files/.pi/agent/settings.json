@@ -3,7 +3,7 @@
   "lastChangelogVersion": "1.10.0",
   "deviceId": "93153516-2a0e-4018-9aeb-e3c1cffe54ff",
   "defaultProvider": "openai",
-  "defaultModel": "gpt-6.1-terra",
+  "defaultModel": "gpt-6.2-sol",
   "defaultTools": ["+codemode"],
   "packages": [
     "npm:pi-web-access",
