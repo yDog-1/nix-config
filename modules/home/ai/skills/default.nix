@@ -20,6 +20,10 @@
     };
 
     skills.explicit = {
+      bootstrap-project = {
+        from = "local";
+        path = "bootstrap-project";
+      };
       comma = {
         from = "local";
         path = "comma";
