@@ -5,6 +5,7 @@
 .aider*
 CLAUDE.local.md
 **/.claude/**.local.*
+/.claude/worktrees/
 .serena*
 .vscode
 .env
@@ -12,3 +13,5 @@ CLAUDE.local.md
 .nvim.lua
 /result
 .direnv/**
+/.audit/*.todo.md
+/.audit/*.tsv
