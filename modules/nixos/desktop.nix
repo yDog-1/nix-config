@@ -11,17 +11,18 @@
   '';
   greeterSessionDir = "/var/lib/dms-greeter/.local/share/wayland-sessions";
   luaString = builtins.toJSON;
-  monitorConfig = lib.mapAttrsToList (_: monitor: let
-    fields =
-      [
-        "mode = ${luaString monitor.mode}"
-        "output = ${luaString monitor.output}"
-        "position = ${luaString monitor.position}"
-        "scale = ${toString monitor.scale}"
-      ]
-      ++ lib.optional (monitor ? vrr) "vrr = ${toString monitor.vrr}";
-  in "hl.monitor({ ${lib.concatStringsSep ", " fields} })")
-  settings.monitors;
+  monitorConfig =
+    lib.mapAttrsToList (_: monitor: let
+      fields =
+        [
+          "mode = ${luaString monitor.mode}"
+          "output = ${luaString monitor.output}"
+          "position = ${luaString monitor.position}"
+          "scale = ${toString monitor.scale}"
+        ]
+        ++ lib.optional (monitor ? vrr) "vrr = ${toString monitor.vrr}";
+    in "hl.monitor({ ${lib.concatStringsSep ", " fields} })")
+    settings.monitors;
   greeterConfig = lib.concatStringsSep "\n" ([
       "hl.env(\"DMS_RUN_GREETER\", \"1\")"
       "hl.config({ misc = { disable_hyprland_logo = true }, cursor = { default_monitor = ${luaString settings.monitors.primary.output} } })"
