@@ -76,6 +76,12 @@ GTKブックマーク（`~/.config/gtk-3.0/bookmarks`）は`method = "copy"`で�
 
 これでNixOS、Home Manager、dotfilesの復旧は完了です。これらは独立しているため、必要なものをそれぞれ適用します。
 
+## Piの親エージェント向けルールの編集
+
+[`parent-delegation/sections/`](layat/ydog-1/files/.pi/agent/extensions/parent-delegation/sections/)のMarkdownを編集します。拡張は`.md`を除いたファイル名をシステムプロンプトのセクション名にし、本文を親エージェントにだけ渡します。ファイル名は英字で始め、拡張子の前には半角英数字、`-`、`_`だけを使います。
+
+ファイルの追加・削除後はlayatを再適用します。その後、Piで`/reload`を実行します。既存ファイルの本文だけを変更した場合は`/reload`だけで反映されます。
+
 ## Zshプラグインの更新
 
 補完初期化はHome Manager側だけで行うため、変更時はNixOSとHome Managerの両方を適用します。
