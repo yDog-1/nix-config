@@ -28,6 +28,14 @@
         from = "local";
         path = "github-actions";
       };
+      git-workflow = {
+        from = "local";
+        path = "git-workflow";
+      };
+      github-repository-setup = {
+        from = "local";
+        path = "github-repository-setup";
+      };
       ast-grep = {
         from = "ast-grep";
         path = "ast-grep";
