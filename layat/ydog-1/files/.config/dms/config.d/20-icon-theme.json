@@ -1,3 +1,5 @@
 {
-  "iconThemeDark": "Papirus-Dark"
+  "iconThemeDark": "System Default",
+  "iconThemePerMode": false,
+  "matugenTemplateQt6ct": false
 }

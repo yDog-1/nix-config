@@ -32,6 +32,11 @@
     inherit (catppuccin) accent;
     variant = catppuccin.flavor;
   };
+  qtctSettings.Appearance = {
+    icon_theme = config.gtk.iconTheme.name;
+    custom_palette = true;
+    color_scheme_path = "${config.xdg.dataHome}/color-schemes/DankMatugen.colors";
+  };
 in {
   home.packages = [
     kvantumTheme
@@ -74,6 +79,8 @@ in {
     enable = true;
     platformTheme.name = "qtct";
     style.name = "kvantum";
+    qt5ctSettings = qtctSettings;
+    qt6ctSettings = qtctSettings;
   };
 
   xdg.configFile."Kvantum/kvantum.kvconfig".text = ''
