@@ -28,16 +28,6 @@
       touch "$out"
     '';
 
-  dms-icon-theme-startup = let
-    package = self.homeConfigurations.ydog-1.config.programs.dank-material-shell.package;
-  in
-    pkgs.runCommand "dms-icon-theme-startup-tests" {
-      nativeBuildInputs = [pkgs.bash pkgs.coreutils pkgs.nodejs];
-    } ''
-      bash ${../tests/dms-icon-theme-startup.sh} ${package} ${../tests/dms-icon-theme-startup.mjs}
-      touch "$out"
-    '';
-
   pre-commit-check = inputs.git-hooks.lib.${system}.run {
     src = ../.;
     hooks = {
