@@ -28,11 +28,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797809096,
-        "narHash": "sha256-Q7rv7SvbdzZRUkLvftaF4UaXhehMjH5YzcDtT3kuHEQ=",
+        "lastModified": 1798167918,
+        "narHash": "sha256-cq60LFQj1oHanEZhde0FiHyVrRACG+Ic8sgg5qtc+DQ=",
         "owner": "akitaonrails",
         "repo": "ai-usagebar",
-        "rev": "73882ed20556e87ce74e93a7fa7a0e69be17ab10",
+        "rev": "e7322e18c89c70eb6fea0624a5e82c7a454f7c57",
         "type": "github"
       },
       "original": {
@@ -69,11 +69,11 @@
         "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1798048366,
-        "narHash": "sha256-dGlDIJiJZTvetj0fDOligbjW5ApC0OcQefs9636oXo8=",
+        "lastModified": 1798070470,
+        "narHash": "sha256-SuxqOBAbERZLHlXMtaRoHf6+jsOpDfC/1tNfSMnVAjs=",
         "ref": "refs/heads/main",
-        "rev": "c80030d53946f17fa78511da3a09ce7967961b5c",
-        "revCount": 271,
+        "rev": "6f4d7ccc07c740f08e863e6a4b1ac81137b02825",
+        "revCount": 272,
         "type": "git",
         "url": "https://codeberg.org/wvhulle/bootvine"
       },
@@ -513,11 +513,11 @@
         "systems": "systems"
       },
       "locked": {
-        "lastModified": 1798149369,
-        "narHash": "sha256-aMycs17/2W8GTkR8q7hWBm6P1OlanuY70cT1k5w3200=",
+        "lastModified": 1798233431,
+        "narHash": "sha256-dni4NJ1vlhBczprXUXDNar4CX9G09q11zlGOX0TLaZ8=",
         "owner": "numtide",
         "repo": "llm-agents.nix",
-        "rev": "a801b8e6d7c0dfaa6de3c24a15f28f666bb98f69",
+        "rev": "b0bf33a322077cb9ff9cb312341a972958f1af4e",
         "type": "github"
       },
       "original": {
@@ -660,11 +660,11 @@
         "nixpkgs": "nixpkgs_3"
       },
       "locked": {
-        "lastModified": 1797933450,
-        "narHash": "sha256-xjuiIqhOLyxfK163UxnnctDbedzKKRkDQzD9FY74Fig=",
+        "lastModified": 1798198005,
+        "narHash": "sha256-t14xMSez8GbHLJc1ZN+X1s1xQcZmaor+Tbjhg5WeeJ0=",
         "owner": "NixOS",
         "repo": "nixos-hardware",
-        "rev": "aad6797258890a23f1199530403b552d09c75ac6",
+        "rev": "59f3954e7d118fec6b5e002821e36bbf5d246bab",
         "type": "github"
       },
       "original": {
@@ -724,11 +724,11 @@
     },
     "nixpkgs_3": {
       "locked": {
-        "lastModified": 1797333387,
-        "narHash": "sha256-Tc0WyYoS6/KxHqm+f/ooxVXN+gkCKskTbI52wMeiFdI=",
-        "rev": "0e38b80e89954d74990f056730ca713b6d95cdd6",
+        "lastModified": 1797460341,
+        "narHash": "sha256-vaHcLEvJYSWZxA8JACbMyoInlrige/XJbC8mJBsitds=",
+        "rev": "23bf3288d87fd6d46b0f2ef6e7050b770839f5d6",
         "type": "tarball",
-        "url": "https://releases.nixos.org/nixos/unstable/nixos-27.05pre1143173.0e38b80e8995/nixexprs.tar.xz"
+        "url": "https://releases.nixos.org/nixos/unstable/nixos-27.05pre1143916.23bf3288d87f/nixexprs.tar.xz"
       },
       "original": {
         "type": "tarball",
@@ -737,11 +737,11 @@
     },
     "nixpkgs_4": {
       "locked": {
-        "lastModified": 1797460341,
-        "narHash": "sha256-NxW4dvb9hbBje56jymYsBWiG0ychvcbDJknuLDnO7zE=",
+        "lastModified": 1798133650,
+        "narHash": "sha256-2rvXFYkA23euPm2t5DRYd3QPDFRqZ29gRciOCJCUpuU=",
         "owner": "nixos",
         "repo": "nixpkgs",
-        "rev": "23bf3288d87fd6d46b0f2ef6e7050b770839f5d6",
+        "rev": "cdaea047fcab9e534ffff5011e32872ec500665d",
         "type": "github"
       },
       "original": {
@@ -935,11 +935,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1798069375,
-        "narHash": "sha256-rxJjWHc0OAhM4wcCciVnbUl/eylTPjyfNBc3spRnrOc=",
+        "lastModified": 1798241981,
+        "narHash": "sha256-LZ8kj4r1QrQo1IHqMIeBEoaksI0d3raf+jk3amuQPrk=",
         "owner": "yDog-1",
         "repo": "nur-packages",
-        "rev": "09582441d803c2b5d8560cf422fb1daec4db101c",
+        "rev": "3873fac980e4557ca66a47ffef0706c2e6e79c3e",
         "type": "github"
       },
       "original": {
@@ -958,11 +958,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1798070494,
-        "narHash": "sha256-kL++s227tJdg7x/pz6OfDANA9kM/Ysgqd8ps+fnCHGg=",
+        "lastModified": 1798224762,
+        "narHash": "sha256-Lwo1QngGoScfLQkmcUl9FvT8jxcRMZJuJV9/oeZAXzY=",
         "owner": "0xc000022070",
         "repo": "zen-browser-flake",
-        "rev": "740861e0cf729d9cde7288bb9d2ab403ba21b989",
+        "rev": "381367fc438b09f7b01c13d70a459e46ccdf4de5",
         "type": "github"
       },
       "original": {
