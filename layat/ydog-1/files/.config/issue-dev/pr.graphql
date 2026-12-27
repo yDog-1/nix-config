@@ -1,0 +1,120 @@
+query ($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    defaultBranchRef {
+      name
+    }
+    pullRequest(number: $number) {
+      author {
+        __typename
+        login
+      }
+      state
+      isDraft
+      headRefOid
+      headRefName
+      baseRefName
+      baseRefOid
+      headRepository {
+        nameWithOwner
+      }
+      mergeable
+      mergeStateStatus
+      reviewDecision
+      labels(first: 100) {
+        pageInfo {
+          hasNextPage
+        }
+        nodes {
+          name
+        }
+      }
+      closingIssuesReferences(first: 100) {
+        pageInfo {
+          hasNextPage
+        }
+        nodes {
+          number
+          state
+          author {
+            __typename
+            login
+          }
+          repository {
+            nameWithOwner
+          }
+        }
+      }
+      commits(last: 1) {
+        nodes {
+          commit {
+            oid
+            committedDate
+            statusCheckRollup {
+              state
+              contexts(first: 100) {
+                pageInfo {
+                  hasNextPage
+                }
+                nodes {
+                  __typename
+                  ... on CheckRun {
+                    status
+                    conclusion
+                  }
+                  ... on StatusContext {
+                    state
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      comments(first: 100) {
+        pageInfo {
+          hasNextPage
+        }
+        nodes {
+          id
+          body
+          createdAt
+          lastEditedAt
+          isMinimized
+          author {
+            __typename
+            login
+          }
+        }
+      }
+      reviewThreads(first: 100) {
+        pageInfo {
+          hasNextPage
+        }
+        nodes {
+          id
+          isResolved
+          comments(first: 100) {
+            pageInfo {
+              hasNextPage
+            }
+            nodes {
+              id
+              body
+              createdAt
+              lastEditedAt
+              isMinimized
+              state
+              author {
+                __typename
+                login
+              }
+              replyTo {
+                id
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

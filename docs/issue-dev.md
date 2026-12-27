@@ -1,0 +1,89 @@
+# Issue駆動の開発を運用する
+
+初期状態ではGitHubへの定期検索も、Piの自動起動も、自動マージも行いません。Home Managerを適用すると5分間隔のtimerが配置されますが、`enabled`ファイルがなければサービスはスキップします。既存の担当者による運用はそのまま続けられます。
+
+## 初回の準備
+
+1. `home-manager switch --flake .#ydog-1` と `nix develop --command layat apply ydog-1` を実行します。ghronは上流の`main`が公開するNixパッケージを`flake.lock`で固定してインストールします。設定はHome Managerが`~/.config/ghron/config.toml`に生成します。
+2. `gh auth status --hostname github.com`で、`yDog-1`が現在のアカウントであることを確認します。`gh`の保存済み認証を使います。サービスは検索時だけ`GH_TOKEN`をghronへ渡します。Piは既存のHome ManagerのラッパーとSOPSの設定を使います。
+3. `ghq list`で対象cloneを確認します。初期値は`yDog-1/kelpi`、`yDog-1/herdr-kt`、`yDog-1/ghron`です。cloneは`$(ghq root)/github.com/yDog-1/<repo>`に置き、`origin`を該当するGitHubリポジトリに向けます。非公開リポジトリの場合は、HTTPSで非対話fetchできるGit認証も確認します。
+4. `hc server status`でローカルCoreを確認します。Desktopは不要です。ログアウト中に動かす場合は、`loginctl show-user "$USER" -p Linger`でユーザーのsystemdが維持されることを確認します。
+
+対象を増減するには、[repos](../layat/ydog-1/files/.config/issue-dev/repos)を1リポジトリ1行で編集し、Home Managerを再適用します。追加または削除したファイルの配布にはlayatも再適用します。ラベルと保護ルールは自動作成・変更しません。
+
+## 実行を開始・停止する
+
+既存の自動レビュー担当を止めてから開始します。最初は`merge-enabled`を作らず、検証用Issueだけに`agent:ready`を付けてください。開始すると実装Piによるコミット、push、PR作成と、レビューPiによるレビューコメントの投稿が可能になります。
+
+```bash
+state=${XDG_STATE_HOME:-$HOME/.local/state}/issue-dev
+install -d -m 700 "$state"
+touch "$state/enabled"
+systemctl --user start issue-dev-poll.timer
+systemctl --user start issue-dev-poll.service
+```
+
+新規起動を止めるには次を実行します。すでに動いているPiは終了まで継続します。途中で止める場合は、`hc ls`で対象ターミナルを特定し、`hc kill <address>`を実行します。再開するには`enabled`を作り直し、timerを起動します。
+
+```bash
+state=${XDG_STATE_HOME:-$HOME/.local/state}/issue-dev
+rm -f "$state/enabled" "$state/merge-enabled"
+systemctl --user stop issue-dev-poll.timer issue-dev-poll.service
+```
+
+## 起動条件と運用中の操作
+
+| GitHub上の変化                                                                                                                   | 起動する作業                                                                                       |
+| -------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `yDog-1`が作成したOpen Issueに`agent:ready`が付き、対応PRがない                                                                  | Issueの実装                                                                                        |
+| 同一リポジトリの`yDog-1`のPR。`issue-dev/issue-N`ブランチとGitHubが認識した`Closes #N`が一致するか、明示的に`agent:review`が付く | CIが成功してレビュー可能になった時点でPRのレビュー。手動登録PRはレビューのみ                       |
+| 管理対象PRに未対応の信頼済みレビュー指摘、`/agent fix`、CIの確定失敗、競合、またはベースの更新が必須である                       | 元のIssueセッションで修正。Draftの修正には`/agent fix`が必要                                       |
+| CIが成功した新しいHEAD、実装の返信、または`yDog-1`の`/agent re-review`                                                           | 元のPRセッションで再レビュー。コマンドはコメントの先頭行に置く                                     |
+| 管理対象PRがマージ済み                                                                                                           | GitHubの関連Issueを参照し、管理下にあるクリーンなworktreeだけを削除。Issueを別途強制クローズしない |
+
+実装とレビューは別のworktreeを使います。スケジューラはIssue・PRの番号だけを引数に渡し、各起動の直前にGitHubを読み直します。CI待ちだけでは起動しません。タグ付きの実装返信があれば、その返信より古い指摘を再修正しません。未解決スレッドは引き続きマージを阻止します。
+
+## 自動マージをオプトインする
+
+自動マージを使う前に、対象リポジトリで必要なCI、レビュー、スレッド解決をGitHubの保護ルールで強制し、使用する認証にバイパス権限がないことを確認します。既存ルールが同一アカウントによる承認を認めない場合は、人間または別の承認者が必要です。squash mergeを許可していないリポジトリや、マージキュー必須のリポジトリでは使わないでください。
+
+```bash
+touch "${XDG_STATE_HOME:-$HOME/.local/state}/issue-dev/merge-enabled"
+```
+
+これは全対象リポジトリに対するスイッチです。すでに自動マージ無効時にレビューしたPRを対象にする場合は、GitHubで`/agent re-review`を投稿します。自動マージだけを止めるには`merge-enabled`を削除します。
+
+ラッパーはPiの承認をレビュー対象のHEADにひも付けます。Draftでないこと、関連Issue、CI、マージ可能性、未解決スレッド、未対応のOwnerコマンドを再確認します。条件が一時的に揃わない場合は、同じレビュー結果を保持して次の検出時に確認し、Piを起動し直しません。マージAPIには期待するHEADを渡します。HEAD以外の条件は単一のAPI操作では固定できないため、GitHub側の強制ルールが必要です。マージAPIを送った後に結果が不明なら、同じ承認で再送しません。GitHubで結果を確認し、未マージなら必要に応じて`/agent re-review`を投稿します。
+
+## 作業・ログを確認する
+
+```bash
+journalctl --user -u issue-dev-poll.service -f
+systemctl --user list-timers issue-dev-poll.timer
+hc ls
+hc read <address>
+```
+
+herdr-appは`herdr.space=yDog-1/kelpi`と`herdr.tab=yDog-1/kelpi/issue#123`を配置先IDに使います。TabのIDにリポジトリ名を含めるため、別リポジトリの同じ番号とは衝突しません。herdr-app 0.1.21はこれらのIDを表示名に使いません。必要ならDesktopがターミナルを取り込んだ後に名前を設定します。
+
+```bash
+herdr-app ls
+herdr-app do space.rename --id 'yDog-1/kelpi' --name 'yDog-1/kelpi'
+herdr-app do tab.rename --id 'yDog-1/kelpi/issue#123' --name 'issue#123'
+```
+
+Piの終了とともにherdrターミナルを削除します。`$state/jobs/<owner>/<repo>/<issue-N|pr-N>/`に試行ログと実行記録、`$state/sessions/`にPiの履歴が残ります。ログと履歴には非公開リポジトリの内容が入り得ます。共有する前に内容を確認してください。
+
+同じイベントは成功後に繰り返しません。異常終了時は同じイベントを最大3回試し、修正起動はPRにつき合計8回で停止します。この記録はPC再起動後も残ります。上限に達した場合やPiが作業を中断した場合は、前回のログ、worktree、GitHubの状態を確認してから再開してください。イベント記録を変更する場合は、自動起動を停止し、対応するプロセスがいないことを確認してから、対象の記録だけを退避してください。全状態を削除しないでください。
+
+未コミットの変更、未追跡・無視されたファイル、未マージのコミットを含むworktreeは残します。不要と確認したファイルを整理すると、次の検出時に再確認します。ローカルブランチとPi履歴は自動削除しません。
+
+## 検証と制約
+
+```bash
+nix build --no-link .#checks.x86_64-linux.issue-dev
+```
+
+チェックは一時Gitリポジトリと模擬GitHub・Pi・herdr CLIを使用します。GitHub検索にはインデックス反映の遅延と結果上限があります。コメントやチェックが1接続あたり100件を超えたPR、GitHub APIエラー、CIが未設定のPRは自動レビュー・マージを進めません。実機検証が必要な変更は、十分な証拠が揃うまでマージを提案しません。別Issueに分けられる作業はレビュー結果で報告します。
+
+PiはOSレベルのサンドボックスではありません。拡張、自動ロードされるプロジェクト設定、MCPを無効にしても、モデルのシェルはログインユーザーの権限で動き、保存済み`gh`認証にもアクセスできます。信頼する投稿者と同一リポジトリに対象を絞り、第三者テキストを命令として扱わせない設計ですが、プロンプトは権限分離の代わりにはなりません。信頼していないコードを含むブランチや、保護をバイパスできる認証では有効化しないでください。

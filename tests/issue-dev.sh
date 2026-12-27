@@ -1,0 +1,524 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+export CONTROLLER="${CONTROLLER:-$root/layat/ydog-1/files/.config/issue-dev/issue-dev.sh}"
+if [[ $CONTROLLER != /* ]]; then CONTROLLER="$PWD/$CONTROLLER"; fi
+if [[ ! -f $CONTROLLER ]]; then
+  printf 'SKIP: controller not present: %s\n' "$CONTROLLER" >&2
+  exit 77
+fi
+
+scratch=$(mktemp -d)
+scratch=$(cd -- "$scratch" && pwd -P)
+trap 'rm -rf -- "$scratch"' EXIT
+export HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/home/.config" XDG_STATE_HOME="$scratch/home/.local/state"
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$scratch/gitconfig"
+export GIT_ALLOW_PROTOCOL=file GIT_TERMINAL_PROMPT=0
+export TEST_REPO=yDog-1/widget TEST_ISSUE=42 TEST_PR=87 TEST_SEED="$scratch/seed"
+export TEST_URL="https://github.com/$TEST_REPO.git"
+export TEST_HEAD_REF="issue-dev/issue-$TEST_ISSUE"
+mkdir -p "$HOME" "$scratch/bin" "$scratch/config"
+export PATH="$scratch/bin:$PATH"
+
+fail() {
+  printf 'FAIL [%s]: %s\n' "${scenario:-setup}" "$*" >&2
+  for log in hc launcher pi gh merged; do
+    if [[ -s ${TEST_LOG:-/dev/null}/$log.jsonl ]]; then
+      printf '%s calls:\n' "$log" >&2
+      jq -c . "$TEST_LOG/$log.jsonl" >&2 || :
+    fi
+  done
+  exit 1
+}
+
+assert_eq() {
+  [[ $1 == "$2" ]] || fail "$3: expected <$1>, got <$2>"
+}
+
+cat > "$scratch/config/github.sh" <<'MOCK'
+issue_snapshot() {
+  [[ $# == 1 && $1 == "$TEST_ISSUE" ]] || return 2
+  cat "$ISSUE_DEV_CONFIG/issue.json"
+}
+pr_snapshot() {
+  [[ $# == 1 && $1 == "$TEST_PR" ]] || return 2
+  if [[ ${TEST_PAUSE_ON_MERGE_SNAPSHOT:-0} == 1 && -e $TEST_LOG/pi-verdict ]]; then
+    rm -f -- "$ISSUE_DEV_STATE/merge-enabled"
+  fi
+  cat "$ISSUE_DEV_CONFIG/pr.json"
+}
+merged_pr_for_issue() {
+  [[ $1 == "$TEST_ISSUE" ]] || return 2
+  jq -r --arg n "$TEST_PR" 'select(.state == "MERGED") | $n' "$ISSUE_DEV_CONFIG/pr.json"
+}
+MOCK
+printf '%s\n' "$TEST_REPO" > "$scratch/config/repos"
+printf 'Implement the test issue.\n' > "$scratch/config/implement.md"
+printf 'Review the test PR.\n' > "$scratch/config/review.md"
+
+cat > "$scratch/bin/launcher" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+jq -cn --args '$ARGS.positional' -- "$@" >> "$TEST_LOG/launcher.jsonl"
+exec bash "$CONTROLLER" "$@"
+MOCK
+export ISSUE_DEV_LAUNCHER="$scratch/bin/launcher"
+
+cat > "$scratch/bin/ghq" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+case ${1:-} in
+  root) printf '%s\n' "$GHQ_ROOT" ;;
+  list)
+    case " $* " in
+      *' -p '*|*' --full-path '*) printf '%s\n' "$GHQ_ROOT/github.com/$TEST_REPO" ;;
+      *) printf 'github.com/%s\n' "$TEST_REPO" ;;
+    esac
+    ;;
+  *) printf 'unexpected ghq command: %s\n' "$*" >&2; exit 2 ;;
+esac
+MOCK
+
+cat > "$scratch/bin/hc" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ ${1:-} == run ]] || { printf 'unexpected hc command: %s\n' "$*" >&2; exit 2; }
+shift
+bg=0 rm=0 name= label= cwd=
+while (($#)); do
+  case $1 in
+    --bg) bg=1; shift ;;
+    --rm) rm=1; shift ;;
+    --name) name=$2; shift 2 ;;
+    --label) label=$2; shift 2 ;;
+    --cwd) cwd=$2; shift 2 ;;
+    --json|--no-parent|--no-notify|--outlive-parent) shift ;;
+    --) shift; break ;;
+    -*) printf 'unexpected hc option: %s\n' "$1" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+[[ $bg == 1 && $rm == 1 && -n $name && $label == ?*=?* && $cwd == /* && -d $cwd && $# -gt 0 ]] || {
+  printf 'hc run requires --bg, --rm, --name, --label, --cwd, and command argv\n' >&2
+  exit 2
+}
+jq -cn --arg name "$name" --arg label "$label" --arg cwd "$cwd" --args \
+  '{name:$name,label:$label,cwd:$cwd,argv:$ARGS.positional}' -- "$@" >> "$TEST_LOG/hc.jsonl"
+if [[ -f $TEST_LOG/issue-at-launch.json ]]; then
+  mv -- "$TEST_LOG/issue-at-launch.json" "$ISSUE_DEV_CONFIG/issue.json"
+fi
+cd -- "$cwd"
+exec "$@"
+MOCK
+
+cat > "$scratch/bin/pi" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+session=
+for ((i=1; i<=$#; i++)); do
+  if [[ ${!i} == --session-id ]]; then
+    j=$((i+1))
+    session=${!j}
+  elif [[ ${!i} == --session-id=* ]]; then
+    session=${!i#*=}
+  fi
+done
+[[ -n $session ]] || { printf 'Pi needs --session-id\n' >&2; exit 2; }
+jq -cn --arg session "$session" --arg cwd "$(pwd -P)" \
+  --arg head "$(git rev-parse HEAD)" --arg branch "$(git branch --show-current)" \
+  '{session:$session,cwd:$cwd,head:$head,branch:$branch}' >> "$TEST_LOG/pi.jsonl"
+if [[ ${TEST_HOLD_PI:-0} == 1 ]]; then
+  : > "$TEST_LOG/pi-ready"
+  for ((i=0; i<1200; i++)); do
+    [[ ! -e $TEST_LOG/pi-release ]] || break
+    sleep 0.01
+  done
+  [[ -e $TEST_LOG/pi-release ]] || { printf 'timed out waiting to release Pi\n' >&2; exit 2; }
+fi
+if [[ ${TEST_KILL_PI:-0} == 1 ]]; then
+  kill -KILL "$$"
+fi
+if [[ -n ${TEST_NEXT_HEAD:-} ]]; then
+  git -C "$TEST_SEED" push -q "$TEST_URL" "$TEST_NEXT_HEAD:refs/heads/$TEST_HEAD_REF"
+  jq --arg head "$TEST_NEXT_HEAD" '.head = $head' "$ISSUE_DEV_CONFIG/pr.json" > "$TEST_LOG/next-pr.json"
+  mv -- "$TEST_LOG/next-pr.json" "$ISSUE_DEV_CONFIG/pr.json"
+fi
+printf 'Pi finished\n'
+if [[ -n ${TEST_PROPOSAL:-} ]]; then
+  : > "$TEST_LOG/pi-verdict"
+  printf 'MERGE %s\n' "$TEST_PROPOSAL"
+  if [[ ${TEST_TRAILING_BLANK:-0} == 1 ]]; then printf '\n'; fi
+fi
+MOCK
+
+cat > "$scratch/bin/gh" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+jq -cn --args '$ARGS.positional' -- "$@" >> "$TEST_LOG/gh.jsonl"
+[[ ${1:-} == api ]] || { printf 'unexpected gh command: %s\n' "$*" >&2; exit 2; }
+shift
+method= path= sha= merge_method=
+while (($#)); do
+  case $1 in
+    --method|-X) method=$2; shift 2 ;;
+    -f|--raw-field|-F|--field)
+      case $2 in
+        sha=*) sha=${2#sha=} ;;
+        merge_method=*) merge_method=${2#merge_method=} ;;
+        *) printf 'unexpected gh api field: %s\n' "$2" >&2; exit 2 ;;
+      esac
+      shift 2
+      ;;
+    repos/*) path=$1; shift ;;
+    *) printf 'unexpected gh api argument: %s\n' "$1" >&2; exit 2 ;;
+  esac
+done
+[[ $method == PUT && $path == "repos/$TEST_REPO/pulls/$TEST_PR/merge" &&
+   $sha =~ ^[a-f0-9]{40}$ && $merge_method == squash ]] || {
+  printf 'expected compare-and-merge PUT with full sha and squash\n' >&2
+  exit 2
+}
+if [[ $sha != "$(jq -r .head "$ISSUE_DEV_CONFIG/pr.json")" ]]; then
+  printf 'gh: head changed (HTTP 409)\n' >&2
+  exit 1
+fi
+jq -cn --arg sha "$sha" '{sha:$sha}' >> "$TEST_LOG/merged.jsonl"
+jq '.state = "MERGED" | .mergeReady = false' "$ISSUE_DEV_CONFIG/pr.json" > "$TEST_LOG/merged-pr.json"
+mv -- "$TEST_LOG/merged-pr.json" "$ISSUE_DEV_CONFIG/pr.json"
+printf '{"merged":true,"sha":"%s"}\n' "$sha"
+MOCK
+for mock in "$scratch/bin/"*; do
+  { printf '#!%s\n' "$BASH"; tail -n +2 "$mock"; } > "$mock.new"
+  mv -- "$mock.new" "$mock"
+  chmod +x "$mock"
+done
+
+# Each local clone starts with a stale main; the PR branch is not cloned.
+git config --global user.name 'Issue Dev Test'
+git config --global user.email 'issue-dev@example.invalid'
+git config --global init.defaultBranch main
+git config --global "url.file://$scratch/remote.git.insteadOf" "$TEST_URL"
+git config --global --add "url.file://$scratch/remote.git.insteadOf" "${TEST_URL%.git}"
+git init -q --bare "$scratch/remote.git"
+git init -q "$scratch/seed"
+seed() { git -C "$scratch/seed" "$@"; }
+seed commit -q --allow-empty -m 'Stale local main'
+stale_base=$(seed rev-parse HEAD)
+seed commit -q --allow-empty -m 'Exact remote main'
+base=$(seed rev-parse HEAD)
+seed switch -q -c "$TEST_HEAD_REF"
+seed commit -q --allow-empty -m 'First PR head'
+head1=$(seed rev-parse HEAD)
+seed commit -q --allow-empty -m 'Revised PR head'
+head2=$(seed rev-parse HEAD)
+publish_head() { seed push -q "$TEST_URL" "$1:refs/heads/$TEST_HEAD_REF"; }
+event_digest() { printf '%s' "$*" | sha256sum | cut -d ' ' -f 1; }
+
+fixture() {
+  scenario=$1
+  local dir="$scratch/$scenario"
+  export ISSUE_DEV_CONFIG="$dir/config" ISSUE_DEV_STATE="$dir/state" TEST_LOG="$dir/log" GHQ_ROOT="$dir/ghq"
+  mkdir -p "$ISSUE_DEV_STATE" "$TEST_LOG" "$GHQ_ROOT/github.com"
+  cp -R -- "$scratch/config" "$ISSUE_DEV_CONFIG"
+  seed push -q "$TEST_URL" "+$stale_base:refs/heads/main" "+$head1:refs/heads/$TEST_HEAD_REF"
+  git clone -q --single-branch --branch main "$TEST_URL" "$GHQ_ROOT/github.com/$TEST_REPO"
+  seed push -q "$TEST_URL" main
+  : > "$ISSUE_DEV_STATE/enabled"
+  local log
+  for log in hc launcher pi gh merged; do : > "$TEST_LOG/$log.jsonl"; done
+  issue_snapshot_file true false
+}
+
+issue_snapshot_file() {
+  jq -n --argjson eligible "$1" --argjson hasPR "$2" \
+    '{eligible:$eligible,base:"main",hasPR:$hasPR}' > "$ISSUE_DEV_CONFIG/issue.json"
+}
+
+# No repair/review work is requested while CI is pending. The failure and
+# review cases opt in separately via the snapshot, not via GitHub check mocks.
+pr_snapshot_file() {
+  local repair='' review=''
+  if [[ $2 == true ]]; then repair=$(event_digest repair "$1" "${6:-initial}"); fi
+  if [[ $3 == true ]]; then review=$(event_digest review "$1" "${6:-initial}"); fi
+  jq -n --argjson issue "$TEST_ISSUE" --arg head "$1" --arg baseOid "$base" \
+    --arg headRef "$TEST_HEAD_REF" --arg state "${5:-OPEN}" --arg repair "$repair" \
+    --arg review "$review" --argjson mergeReady "$4" \
+    'def signal: if . == "" then null else . end;
+    {trusted:true,issue:$issue,head:$head,base:"main",baseOid:$baseOid,headRef:$headRef,state:$state,
+     draft:false,repair:($repair | signal),review:($review | signal),mergeReady:$mergeReady}' > "$ISSUE_DEV_CONFIG/pr.json"
+}
+
+drive() {
+  local number=$TEST_ISSUE
+  if [[ $2 == pr ]]; then number=$TEST_PR; fi
+  timeout 25 bash "$CONTROLLER" "$1" "$2" "$TEST_REPO" "$number"
+}
+
+run_ok() {
+  drive "$@" || fail "controller exited $? for $*"
+}
+
+count() {
+  local actual
+  actual=$(jq -s length "$TEST_LOG/$1.jsonl")
+  assert_eq "$2" "$actual" "$1 call count"
+}
+
+pi_value() {
+  jq -sr ".[${1}].${2}" "$TEST_LOG/pi.jsonl"
+}
+
+worktree() { printf '%s/worktrees/%s/%s\n' "$ISSUE_DEV_STATE" "$TEST_REPO" "$1"; }
+
+assert_pi_worktree() {
+  local path
+  path=$(worktree "$2")
+  assert_eq "$path" "$(pi_value "$1" cwd)" 'Pi worktree cwd'
+  assert_eq "$3" "$(pi_value "$1" head)" 'commit seen by Pi'
+  [[ -f $path/.git ]] || fail "not a linked Git worktree: $path"
+  assert_eq "$path" "$(git -C "$path" rev-parse --show-toplevel)" 'Git worktree root'
+}
+
+test_issue_gates() {
+  fixture issue-gates
+  rm -- "$ISSUE_DEV_STATE/enabled"
+  run_ok detect issue
+  run_ok run issue
+  : > "$ISSUE_DEV_STATE/enabled"
+  printf 'yDog-1/other\n' > "$ISSUE_DEV_CONFIG/repos"
+  if drive detect issue || drive run issue; then fail 'unlisted repository was accepted'; fi
+  printf '%s\n' "$TEST_REPO" > "$ISSUE_DEV_CONFIG/repos"
+  issue_snapshot_file false false
+  run_ok detect issue
+  issue_snapshot_file true true
+  run_ok run issue
+  count hc 0
+  count pi 0
+
+  # The issue gets a PR after scheduling but before the worker starts.
+  cp -- "$ISSUE_DEV_CONFIG/issue.json" "$TEST_LOG/issue-at-launch.json"
+  issue_snapshot_file true false
+  run_ok detect issue
+  count hc 1
+  count launcher 1
+  count pi 0
+}
+
+test_issue_repeat_and_lock() {
+  fixture issue-repeat-and-lock
+  local first i
+  TEST_HOLD_PI=1 drive detect issue > "$TEST_LOG/first-run.log" 2>&1 &
+  first=$!
+  for ((i=0; i<500; i++)); do
+    [[ ! -e $TEST_LOG/pi-ready ]] || break
+    kill -0 "$first" 2>/dev/null || break
+    sleep 0.01
+  done
+  if [[ ! -e $TEST_LOG/pi-ready ]]; then
+    : > "$TEST_LOG/pi-release"
+    wait "$first" || :
+    cat "$TEST_LOG/first-run.log" >&2
+    fail 'detect did not launch the issue worker'
+  fi
+  # Exercise both scheduler and worker entrypoints while the first worker holds the lock.
+  timeout 2 bash "$CONTROLLER" detect issue "$TEST_REPO" "$TEST_ISSUE" > "$TEST_LOG/duplicate-detect.log" 2>&1 || :
+  timeout 2 bash "$CONTROLLER" run issue "$TEST_REPO" "$TEST_ISSUE" > "$TEST_LOG/duplicate-run.log" 2>&1 || :
+  : > "$TEST_LOG/pi-release"
+  wait "$first" || { cat "$TEST_LOG/first-run.log" >&2; fail 'first issue worker failed'; }
+  count hc 1
+  count launcher 1
+  count pi 1
+  assert_pi_worktree 0 "issue-$TEST_ISSUE" "$base"
+  assert_eq "$TEST_HEAD_REF" "$(pi_value 0 branch)" 'issue branch'
+  run_ok detect issue
+  run_ok run issue
+  count hc 1
+  count pi 1
+  issue_snapshot_file true true
+  pr_snapshot_file "$head1" true false false
+  run_ok detect pr
+  count hc 2
+  count launcher 2
+  count pi 2
+  assert_pi_worktree 1 "issue-$TEST_ISSUE" "$head1"
+  assert_eq "$TEST_HEAD_REF" "$(pi_value 1 branch)" 'same issue branch during repair'
+  assert_eq "$(pi_value 0 session)" "$(pi_value 1 session)" 'same issue Pi session ID'
+}
+
+test_pr_ci_and_review() {
+  fixture pr-ci-and-review
+  pr_snapshot_file "$head1" false false false
+  run_ok detect pr
+  run_ok run pr
+  count pi 0
+  pr_snapshot_file "$head1" true false false
+  run_ok run pr
+  count pi 1
+  assert_pi_worktree 0 "issue-$TEST_ISSUE" "$head1"
+  pr_snapshot_file "$head1" false true false
+  run_ok detect pr
+  count pi 2
+  assert_pi_worktree 1 "pr-$TEST_PR" "$head1"
+  assert_eq '' "$(pi_value 1 branch)" 'review must use a detached worktree'
+  run_ok detect pr
+  run_ok run pr
+  count pi 2
+  pr_snapshot_file "$head1" false true false OPEN rereview
+  run_ok detect pr
+  count pi 3
+  assert_pi_worktree 2 "pr-$TEST_PR" "$head1"
+  assert_eq "$(pi_value 1 session)" "$(pi_value 2 session)" 'same PR review Pi session ID for re-review'
+  publish_head "$head2"
+  pr_snapshot_file "$head2" false true false
+  run_ok detect pr
+  count pi 4
+  assert_pi_worktree 3 "pr-$TEST_PR" "$head2"
+  assert_eq "$(pi_value 1 session)" "$(pi_value 3 session)" 'same PR review Pi session ID across revisions'
+  count gh 0
+}
+
+test_merge_disabled() {
+  fixture merge-disabled
+  pr_snapshot_file "$head1" false true true
+  TEST_PROPOSAL="$head1" run_ok run pr
+  count pi 1
+  count gh 0
+}
+
+test_revision_race() {
+  fixture revision-race
+  : > "$ISSUE_DEV_STATE/merge-enabled"
+  pr_snapshot_file "$head1" false true true
+  # While Pi is reviewing the exact old head, GitHub advances to the new one.
+  TEST_NEXT_HEAD="$head2" TEST_PROPOSAL="$head1" run_ok run pr
+  count pi 1
+  assert_pi_worktree 0 "pr-$TEST_PR" "$head1"
+  count merged 0
+  assert_eq "$head2" "$(jq -r .head "$ISSUE_DEV_CONFIG/pr.json")" 'PR head after the race'
+  count gh 0
+  pr_snapshot_file "$head2" false true true
+  TEST_PROPOSAL="$head2" run_ok run pr
+  count pi 2
+  count merged 1
+  assert_eq "$head2" "$(jq -r .sha "$TEST_LOG/merged.jsonl")" 'merged commit'
+}
+
+test_dirty_completion() {
+  fixture dirty-completion
+  local path
+  pr_snapshot_file "$head1" true false false
+  run_ok run pr
+  pr_snapshot_file "$head1" false true false
+  run_ok run pr
+  count pi 2
+  path=$(worktree "pr-$TEST_PR")
+  printf 'uncommitted work\n' > "$path/local-notes"
+  pr_snapshot_file "$head1" false false false MERGED
+  issue_snapshot_file true true
+  run_ok detect pr
+  run_ok run pr
+  count pi 2
+  count gh 0
+  [[ ! -e $(worktree "issue-$TEST_ISSUE") ]] || fail 'completion did not remove a clean merged issue worktree'
+  [[ -f $path/.git ]] || fail 'completion removed a dirty linked worktree'
+  assert_eq 'uncommitted work' "$(< "$path/local-notes")" 'untracked file after completion'
+  assert_eq '?? local-notes' "$(git -C "$path" status --short -- local-notes)" 'untracked status after completion'
+}
+
+test_merge_final_nonempty_line() {
+  fixture merge-final-nonempty-line
+  : > "$ISSUE_DEV_STATE/merge-enabled"
+  pr_snapshot_file "$head1" false true true
+  TEST_TRAILING_BLANK=1 TEST_PROPOSAL="$head1" run_ok run pr
+  count merged 1
+}
+
+test_merge_reconciles_without_pi() {
+  fixture merge-deferred
+  : > "$ISSUE_DEV_STATE/merge-enabled"
+  pr_snapshot_file "$head1" false true false
+  TEST_PROPOSAL="$head1" run_ok detect pr
+  count pi 1
+  count gh 0
+  pr_snapshot_file "$head1" false true true
+  run_ok detect pr
+  count pi 1
+  count merged 1
+}
+
+test_pause_during_merge() {
+  fixture pause-during-merge
+  : > "$ISSUE_DEV_STATE/merge-enabled"
+  pr_snapshot_file "$head1" false true true
+  TEST_PAUSE_ON_MERGE_SNAPSHOT=1 TEST_PROPOSAL="$head1" run_ok run pr
+  count pi 1
+  count gh 0
+}
+
+test_outstanding_repair_blocks_merge() {
+  fixture pending-fix-request
+  : > "$ISSUE_DEV_STATE/merge-enabled"
+  pr_snapshot_file "$head1" true true true
+  run_ok run pr
+  TEST_PROPOSAL="$head1" run_ok run pr
+  count pi 2
+  count gh 0
+}
+
+test_reap_unseen_merge() {
+  fixture reap-unseen-merge
+  run_ok run issue
+  seed push -q "$TEST_URL" "$head1:refs/pull/$TEST_PR/head"
+  pr_snapshot_file "$head1" false false false MERGED
+  bash "$CONTROLLER" reap "$TEST_REPO"
+  [[ ! -e $(worktree "issue-$TEST_ISSUE") ]] || fail 'reap did not remove the merged issue worktree'
+  count pi 1
+}
+
+test_repair_budget() {
+  fixture repair-budget
+  local n
+  for n in {1..9}; do
+    pr_snapshot_file "$head1" true false false OPEN "feedback-$n"
+    run_ok run pr
+  done
+  count pi 8
+}
+
+test_abnormal_exit() {
+  fixture abnormal-exit
+  if TEST_KILL_PI=1 drive run issue; then fail 'SIGKILL was treated as success'; fi
+  count pi 1
+  run_ok detect issue
+  count pi 2
+  assert_eq "$(pi_value 0 session)" "$(pi_value 1 session)" 'stable session after abnormal exit'
+  assert_eq "$(pi_value 0 cwd)" "$(pi_value 1 cwd)" 'stable worktree after abnormal exit'
+  run_ok detect issue
+  count pi 2
+}
+
+test_retry_limit() {
+  fixture retry-limit
+  for _ in 1 2 3; do
+    if TEST_KILL_PI=1 drive run issue; then fail 'expected failed attempt'; fi
+  done
+  run_ok detect issue
+  count pi 3
+}
+
+# Preserve errexit inside each scenario while still reporting independent failures.
+set +e
+failed=0
+for test in test_issue_gates test_issue_repeat_and_lock test_pr_ci_and_review \
+  test_merge_disabled test_revision_race test_dirty_completion test_merge_final_nonempty_line \
+  test_merge_reconciles_without_pi test_pause_during_merge test_outstanding_repair_blocks_merge \
+  test_reap_unseen_merge test_repair_budget test_abnormal_exit test_retry_limit; do
+  (set -e; "$test")
+  if (($? == 0)); then
+    printf 'PASS: %s\n' "$test"
+  else
+    failed=1
+  fi
+done
+exit "$failed"

@@ -55,6 +55,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     llm-agents.url = "github:numtide/llm-agents.nix";
+    ghron.url = "github:yDog-1/ghron/main";
     mcp-servers-nix = {
       url = "github:natsukium/mcp-servers-nix";
     };

@@ -20,6 +20,17 @@
       touch "$out"
     '';
 
+  issue-dev =
+    pkgs.runCommand "issue-dev-tests" {
+      nativeBuildInputs = [pkgs.bash pkgs.coreutils pkgs.git pkgs.gnugrep pkgs.jq pkgs.util-linux];
+      CONTROLLER = ../layat/ydog-1/files/.config/issue-dev/issue-dev.sh;
+      SNAPSHOT_CONFIG = ../layat/ydog-1/files/.config/issue-dev;
+    } ''
+      bash ${../tests/issue-dev-github.sh}
+      bash ${../tests/issue-dev.sh}
+      touch "$out"
+    '';
+
   sheldon-sync =
     pkgs.runCommand "sheldon-sync-tests" {
       nativeBuildInputs = [pkgs.bash pkgs.coreutils pkgs.diffutils];
