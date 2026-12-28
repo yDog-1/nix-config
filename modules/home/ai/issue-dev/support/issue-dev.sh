@@ -554,12 +554,19 @@ run_event() {
     fi
     return 0
   fi
-  local branch="issue-dev/issue-$id" base head base_head target fetch_status=0
+  local branch="issue-dev/issue-$id" base head base_head target fetch_status=0 fetch_log fetch_output=''
   if [[ $kind == pr ]]; then
-    fetch_tree_refs || fetch_status=$?
+    # Buffer diagnostics until we know whether this preflight counts as an attempt.
+    fetch_log=$(mktemp "$job/.fetch.XXXXXX")
+    fetch_tree_refs > "$fetch_log" 2>&1 || fetch_status=$?
+    fetch_output=$(<"$fetch_log")
+    rm -f -- "$fetch_log"
     # No worktree or attempt changes on a revision race. Other preparation
     # failures still count toward the existing retry limit.
-    if ((fetch_status == 2)); then return 0; fi
+    if ((fetch_status == 2)); then
+      printf '%s\n' "$fetch_output" >&2
+      return 0
+    fi
   fi
   if [[ $role == pr && -f $result_file ]]; then
     # A new review supersedes the pending result; never replay the older Pi run.
@@ -577,6 +584,7 @@ run_event() {
   exec > >(exec 8>&- 9>&-; tee "$job/$event-attempt-$attempts.log") 2>&1
   trap 'status=$?; log "worker exited with status $status"' EXIT
   log "$repo $role#$id event ${event:0:12} attempt $attempts"
+  if [[ -n $fetch_output ]]; then printf '%s\n' "$fetch_output" >&2; fi
   ((fetch_status == 0)) || return "$fetch_status"
   if [[ $kind == issue ]]; then fetch_tree_refs; fi
   prepare_tree

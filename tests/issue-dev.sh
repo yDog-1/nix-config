@@ -860,6 +860,8 @@ test_repair_ref_moved_before_fetch() {
     assert_eq "$base" "$(git -C "$tree" rev-parse HEAD)" 'race changed worktree HEAD'
     assert_eq 'keep this' "$(<"$tree/local-notes")" 'race changed local data'
     compgen -G "$(issue_job)/repair-*.event" >/dev/null && fail 'race consumed a repair attempt'
+    local -a attempt_logs=("$(issue_job)"/*-attempt-*.log)
+    assert_eq "$(issue_job)/$(event_digest initial)-attempt-1.log" "${attempt_logs[*]}" 'only the initial implementation has an attempt log'
 
     # Once the observed refs catch up, the next poll can repair exactly once.
     if [[ $ref == base ]]; then
@@ -880,6 +882,23 @@ test_repair_ref_moved_before_fetch() {
       [[ $(pi_value 1 prompt) == *"default base is main at $next_base."* ]] || fail 'stable repair used old base'
     fi
   done
+}
+
+test_repair_fetch_failure_is_logged() {
+  pr_candidate_fixture repair-fetch-failure-is-logged
+  set_ci FAILURE
+  # The PR snapshot has a valid HEAD, but Git cannot fetch its branch.
+  seed push -q "$TEST_URL" ":refs/heads/$TEST_HEAD_REF"
+  local output status=0 journal attempt_log
+  output=$(LC_ALL=C drive run pr 2>&1) || status=$?
+  assert_eq 1 "$status" 'fetch failure status'
+  count pi 0
+  [[ ! -e $(worktree "issue-$TEST_ISSUE") ]] || fail 'failed fetch created a worktree'
+  journal=$(compgen -G "$(issue_job)/repair-*.event")
+  assert_eq '1 started' "$(<"$journal")" 'fetch failure counts as an attempt'
+  attempt_log=$(compgen -G "$(issue_job)/*-attempt-1.log")
+  grep -Fq "couldn't find remote ref refs/heads/$TEST_HEAD_REF" "$attempt_log" ||
+    fail "fetch diagnostic missing from attempt log; worker output: $output"
 }
 
 test_repair_handoff_checks_live_base() {
@@ -1267,7 +1286,7 @@ for test in test_issue_gates test_issue_repeat_and_lock test_issue_no_pr_require
   test_issue_pr_confirmed_while_open test_issue_unverified_pr_requires_retry \
   test_issue_retry_comment_api_failures test_issue_comment_retry_through_pr_review test_pr_ci_and_review \
   test_pr_discovery_and_stale_worker test_repair_with_stale_pr_base test_repair_ref_moved_before_fetch \
-  test_repair_handoff_checks_live_base test_pr_discovery_rejects_invalid_nodes \
+  test_repair_fetch_failure_is_logged test_repair_handoff_checks_live_base test_pr_discovery_rejects_invalid_nodes \
   test_review_result_without_findings test_review_result_withheld \
   test_review_result_retries_without_pi test_review_result_retry_skips_stale_result \
   test_review_result_skips_failed_or_unknown test_review_result_revalidates_target \
