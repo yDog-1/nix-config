@@ -20,10 +20,10 @@ except OSError as exc:
     sys.exit(127 if isinstance(exc, FileNotFoundError) else 126)
 
 # The notification pipe is not Pi's stdout and is not inherited by Pi.
+# Keep it open until Pi exits so the observer can stop retrying on EOF.
 # Notification failure must not change the child's exit status.
 try:
-    with os.fdopen(3, "wb", buffering=0) as receipt:
-        receipt.write(b"started\n")
+    os.write(3, b"started\n")
 except OSError:
     pass
 

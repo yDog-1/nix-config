@@ -218,7 +218,20 @@ if [[ ${1:-} == graphql ]]; then
     printf 'unexpected GraphQL request: %s\n' "$*" >&2
     exit 2
   }
-  jq '{data:{repository:{defaultBranchRef:.repository.defaultBranchRef,pullRequest:.}}}' "$ISSUE_DEV_CONFIG/pr-node.json"
+  if [[ " $* " == *" query=@$ISSUE_DEV_CONFIG/pr-comments.graphql "* ]]; then
+    [[ " $* " == *' --paginate --slurp '* ]] || exit 2
+    jq --arg incomplete "${TEST_INCOMPLETE_COMMENT_PAGES:-0}" '[. as $pr | (.comments.nodes | length) as $count |
+      range(0; $count; 100) as $start |
+      {data:{repository:(.repository + {pullRequest:($pr |
+        .comments = {totalCount:$count,pageInfo:{hasNextPage:($start+100 < $count),endCursor:($start|tostring)},
+          nodes:.comments.nodes[$start:$start+100]})})}}] | if $incomplete == "1" then .[:-1] else . end' \
+      "$ISSUE_DEV_CONFIG/pr-node.json"
+  else
+    jq 'if (.comments.nodes | length) > 100 then
+           .comments |= {totalCount:(.nodes | length),pageInfo:{hasNextPage:true},nodes:.nodes[:100]}
+        else . end | {data:{repository:{defaultBranchRef:.repository.defaultBranchRef,pullRequest:.}}}' \
+      "$ISSUE_DEV_CONFIG/pr-node.json"
+  fi
   exit
 fi
 pr_comments="$TEST_LOG/pr-comments.jsonl"
@@ -233,6 +246,10 @@ if [[ $# == 3 && $1 == --paginate && $2 == --slurp && $3 == "repos/$TEST_REPO/is
 fi
 if [[ $# == 5 && $1 == --method && $4 == -f && $5 == body=* ]]; then
   method=$2 body=${5#body=}
+  if [[ ${TEST_REJECT_FIRST_START:-0} == 1 && $body == *実行中* && ! -f $TEST_LOG/start-rejected ]]; then
+    : > "$TEST_LOG/start-rejected"
+    exit 1
+  fi
   # Older result/stop fixtures exercise delivery after a rejected start. The
   # live-status fixtures exercise both phases against the same stored comment.
   if [[ ${TEST_LIVE_STATUS:-0} != 1 && $body != *issue-dev:review-result:* &&
@@ -366,7 +383,7 @@ pr_candidate_fixture() {
 }
 
 enable_pr_candidate_fixture() {
-  cp -- "$snapshot_config/"{github.sh,github.jq,pr.graphql} "$ISSUE_DEV_CONFIG/"
+  cp -- "$snapshot_config/"{github.sh,github.jq,pr.graphql,pr-comments.graphql} "$ISSUE_DEV_CONFIG/"
   jq -n --arg repo "$TEST_REPO" --argjson number "$TEST_PR" --argjson issue "$TEST_ISSUE" \
     --arg head "$head1" --arg base "$base" --arg branch "$TEST_HEAD_REF" '
     def conn($nodes): {pageInfo:{hasNextPage:false},nodes:$nodes};
@@ -1491,6 +1508,57 @@ test_live_review_status() {
   assert_review_write 1 PATCH 1 "$head1" $'判定: **指摘なし・承認保留**\n\n不足している検証: 実機検証'
 }
 
+test_live_start_retries_notification_only() {
+  pr_candidate_fixture live-start-retry
+  set_ci SUCCESS
+  local live_worker
+  TEST_REJECT_FIRST_START=1 TEST_REVIEW_RESULT="REVIEW-RESULT $head1 NO-FINDINGS" start_live_worker pr
+  [[ -f $TEST_LOG/start-rejected ]] || fail 'mock did not reject the first start write'
+  count pi 1
+  count launcher 1
+  count pr-comments 1
+  jq -e '.body | contains("実行中")' "$TEST_LOG/pr-comments.jsonl" >/dev/null
+  finish_live_worker
+  count launcher 1
+  count pr-comments 1
+  count review-writes 2
+  assert_review_write 1 PATCH 1 "$head1" '判定: **指摘なし**'
+}
+
+test_live_status_overflows_pr_comments() {
+  pr_candidate_fixture live-status-comment-pagination
+  set_ci SUCCESS
+  jq -cn 'range(1;101) | {id:.,body:"Pre-existing comment",user:{login:"yDog-1",type:"User"},
+    created_at:"2026-01-02T00:00:00Z",updated_at:"2026-01-02T00:00:00Z"}' > "$TEST_LOG/pr-comments.jsonl"
+  update_pr_node --slurpfile comments "$TEST_LOG/pr-comments.jsonl" '.comments.nodes = ($comments |
+    map({id:("result-" + (.id | tostring)),body,createdAt:.created_at,lastEditedAt:null,
+      isMinimized:false,author:{__typename:"User",login:.user.login}}))'
+  local live_worker
+  TEST_REVIEW_RESULT="REVIEW-RESULT $head1 NO-FINDINGS" start_live_worker pr
+  count pr-comments 101
+  jq -se '.[100].id == 101 and (.[100].body | contains("実行中"))' "$TEST_LOG/pr-comments.jsonl" >/dev/null
+  finish_live_worker
+  count pr-comments 101
+  count review-writes 2
+  assert_review_write 1 PATCH 101 "$head1" '判定: **指摘なし**'
+
+  # A late owner command beyond the first page must still reach detection.
+  update_pr_node '.comments.nodes += [{id:"late-command",body:"/agent re-review",createdAt:"2026-01-03T00:00:00Z",
+    lastEditedAt:null,isMinimized:false,author:{__typename:"User",login:"yDog-1"}}]'
+  jq '.comments |= {totalCount:(.nodes | length),pageInfo:{hasNextPage:true},nodes:.nodes[:100]}' \
+    "$ISSUE_DEV_CONFIG/pr-node.json" > "$TEST_LOG/comment-pr-candidate.json"
+  local rc=0
+  TEST_INCOMPLETE_COMMENT_PAGES=1 TEST_QUEUE_ONLY=1 timeout 25 bash "$CONTROLLER" detect-pr "$TEST_REPO" \
+    < "$TEST_LOG/comment-pr-candidate.json" || rc=$?
+  assert_eq 2 "$rc" 'partial Conversation snapshot rejected'
+  count hc 1
+  TEST_QUEUE_ONLY=1 timeout 25 bash "$CONTROLLER" detect-pr "$TEST_REPO" < "$TEST_LOG/comment-pr-candidate.json"
+  count hc 2
+  count launcher 1
+  count pi 1
+  count review-writes 2
+}
+
 test_live_review_stop() {
   pr_candidate_fixture live-review-stop
   set_ci SUCCESS
@@ -1597,7 +1665,8 @@ test_status_without_exec() {
 # Preserve errexit inside each scenario while still reporting independent failures.
 set +e
 failed=0
-for test in test_live_issue_status test_live_review_status test_live_review_stop test_live_repair_revision_change \
+for test in test_live_issue_status test_live_review_status test_live_start_retries_notification_only \
+  test_live_status_overflows_pr_comments test_live_review_stop test_live_repair_revision_change \
   test_live_review_unmanaged test_status_without_exec \
   test_issue_gates test_issue_repeat_and_lock test_issue_no_pr_requires_retry \
   test_issue_pr_confirmed_while_open test_issue_unverified_pr_requires_retry \

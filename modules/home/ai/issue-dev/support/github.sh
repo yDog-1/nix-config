@@ -8,8 +8,61 @@ _issue_dev_snapshot() {
   _issue_dev_normalize "$kind" "$requested" <<<"$response"
 } 2>/dev/null
 
+# Complete an overflowing Conversation connection without dropping owner
+# commands or changing their GraphQL IDs and edit timestamps. Other incomplete
+# connections still fail closed in the normalizer.
+_issue_dev_complete_pr_comments() {
+  local kind=$1 requested=$2 original page_number pages
+  original=$(jq -ces 'select(length == 1) | .[0]') || return
+  page_number=$(jq -er --arg kind "$kind" --arg repo "$repo" --arg requested "$requested" '
+    if $kind == "pr" then .data.repository.pullRequest else . end
+    | if .comments.pageInfo.hasNextPage == true then
+        select((.repository.nameWithOwner | ascii_downcase) == ($repo | ascii_downcase))
+        | .number | select(type == "number" and floor == . and . >= 1 and . <= 9999999999)
+        | tostring | select($requested == "" or . == $requested)
+      else "" end
+  ' <<< "$original") || return
+  if [[ -z $page_number ]]; then
+    printf '%s\n' "$original"
+    return
+  fi
+  pages=$(gh api graphql --paginate --slurp -F "query=@$config_dir/pr-comments.graphql" \
+    -f "owner=${repo%%/*}" -f "name=${repo#*/}" -F "number=$page_number") || return
+  printf '%s\n%s\n' "$original" "$pages" | jq -ces --arg kind "$kind" --arg repo "$repo" '
+    def require($ok): if $ok then . else error("incomplete PR comment pagination") end;
+    def identity: [.number, .state, .headRefOid, .headRefName, .baseRefOid, .baseRefName];
+    def pr: if $kind == "pr" then .data.repository.pullRequest else . end;
+    def write_comments($complete):
+      if $kind == "pr" then .data.repository.pullRequest.comments = $complete else .comments = $complete end;
+    require(length == 2 and (.[1] | type == "array" and length > 1))
+    | (.[0] | pr) as $original
+    | (.[1] | map(
+        require((has("errors") | not) or .errors == [])
+        | .data.repository
+        | require((.nameWithOwner | ascii_downcase) == ($repo | ascii_downcase)
+            and .defaultBranchRef == $original.repository.defaultBranchRef)
+        | .pullRequest
+        | require(identity == ($original | identity))
+        | .comments
+        | require(.totalCount == $original.comments.totalCount and (.nodes | type == "array" and length > 0))
+      )) as $pages
+    | require($pages[0].nodes == $original.comments.nodes and $pages[-1].pageInfo.hasNextPage == false
+        and all($pages[:-1][]; .pageInfo.hasNextPage == true))
+    | ($pages | map(.nodes) | add) as $nodes
+    | require(($nodes | length) == $original.comments.totalCount
+        and ($nodes | group_by(.id) | all(.[]; length == 1)))
+    | .[0] | write_comments({pageInfo:{hasNextPage:false},nodes:$nodes})
+  '
+}
+
 _issue_dev_normalize() {
-  jq -ces --arg kind "$1" --arg repo "$repo" --arg number "$2" --arg head "issue-dev/issue-$2" \
+  local kind=$1 requested=$2
+  if [[ $kind == pr || $kind == pr-candidate ]]; then
+    _issue_dev_complete_pr_comments "$kind" "$requested" || return
+  else
+    # No fallback is needed for Issue snapshots.
+    jq -ces 'select(length == 1) | .[0]'
+  fi | jq -ces --arg kind "$kind" --arg repo "$repo" --arg number "$requested" --arg head "issue-dev/issue-$requested" \
     -f "$config_dir/github.jq"
 } 2>/dev/null
 

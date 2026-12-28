@@ -109,6 +109,7 @@ in {
     "issue-dev/github.jq".source = ./support/github.jq;
     "issue-dev/issue.graphql".source = ./support/issue.graphql;
     "issue-dev/pr.graphql".source = prQuery ./support/pr.graphql;
+    "issue-dev/pr-comments.graphql".source = ./support/pr-comments.graphql;
   };
 
   systemd.user.services.issue-dev-poll = {

@@ -41,10 +41,22 @@ publish_task_status() {
     [[ $(gh api user --jq .login 2>/dev/null) == yDog-1 ]] || return 1
     fresh=$(pr_snapshot "$number") || return
     [[ $fresh == "$snap" ]] || return 1
-  elif [[ ${5:-} == running ]]; then
+  elif [[ ${5:-} == running || ${5:-} == retry-running ]]; then
     fresh=$(issue_snapshot "$number") && issue_needs_pr "$fresh" || return 1
   fi
+  if [[ ${5:-} == retry-running ]]; then
+    # Revalidation can take time. Don't resend once Pi has closed the pipe.
+    start_pipe_open 0.01 || return 0
+  fi
   status_write "$existing" "$body"
+}
+
+# Only Bash's read timeout (status > 128) indicates that the pipe is still
+# open with no further data. EOF means the launcher has exited.
+start_pipe_open() {
+  local rc=0
+  read -r -t "$1" _ || rc=$?
+  ((rc > 128))
 }
 
 # This observer runs alongside Pi. The pipe is written only after successful
@@ -81,8 +93,14 @@ observe_pi_start() (
     read -r key _ < "$pr_job/$task-stop"
     if [[ $key =~ ^[a-f0-9]{64}$ ]]; then legacy="<!-- issue-dev:pr-stop:$key -->"; fi
   fi
-  publish_task_status "$task" "$body" "$legacy" create running ||
+  local delivery=running delay=2
+  until publish_task_status "$task" "$body" "$legacy" create "$delivery"; do
     log "$repo $kind #$number: start notification unconfirmed"
+    # Re-read the marker on every retry, including after a lost response.
+    # This timer runs only after a delivery failure and wakes early on EOF.
+    start_pipe_open "$delay" && [[ -f $state/enabled ]] || return 0
+    delivery=retry-running delay=15
+  done
 )
 
 status_revision() {

@@ -1,0 +1,42 @@
+query IssueDevPullRequestComments(
+  $owner: String!
+  $name: String!
+  $number: Int!
+  $endCursor: String
+) {
+  repository(owner: $owner, name: $name) {
+    nameWithOwner
+    defaultBranchRef {
+      name
+      target {
+        oid
+      }
+    }
+    pullRequest(number: $number) {
+      number
+      state
+      headRefOid
+      headRefName
+      baseRefOid
+      baseRefName
+      comments(first: 100, after: $endCursor) {
+        totalCount
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          id
+          body
+          createdAt
+          lastEditedAt
+          isMinimized
+          author {
+            __typename
+            login
+          }
+        }
+      }
+    }
+  }
+}
