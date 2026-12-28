@@ -36,10 +36,6 @@
       url = "github:Mic92/sops-nix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    bootvine = {
-      url = "git+https://codeberg.org/wvhulle/bootvine";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
     nixos-hardware.url = "github:NixOS/nixos-hardware/master";
     nix-index-database = {
       url = "github:nix-community/nix-index-database";
@@ -56,9 +52,6 @@
     };
     llm-agents.url = "github:numtide/llm-agents.nix";
     ghron.url = "github:yDog-1/ghron/main";
-    mcp-servers-nix = {
-      url = "github:natsukium/mcp-servers-nix";
-    };
     layat = {
       url = "github:yasunori0418/layat";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -137,7 +130,6 @@
       '';
 
     packages.${system} = {
-      inherit (pkgs) ai-usagebar;
       layat = inputs.layat.packages.${system}.layat;
     };
 
@@ -164,7 +156,6 @@
       modules =
         [
           cfg.hostPath
-          inputs.bootvine.nixosModules.default
           inputs.nix-index-database.nixosModules.default
         ]
         ++ (with nixos-hardware.nixosModules; [

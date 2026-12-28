@@ -9,7 +9,6 @@
 - Neovim dotfiles belong to layat; Home Manager provides the wrapped executable and generated `nvim/after/lsp/nixd.lua`. Place local LSP overrides in `after/lsp/` so they take precedence over nvim-lspconfig defaults.
 - When adding a command, check whether shell completions are provided automatically or require explicit configuration. If no completions are provided by default, check whether Carapace supports the command. Add completion setup when needed.
 - Sheldon configuration belongs to Home Manager at `modules/home/shell/sheldon/plugins.toml`, not layat. Activation runs `sheldon-sync` after `linkGeneration` to prepare plugin dependencies; interactive startup must not repeat that preparation.
-- OpenCode's editable base config is `modules/home/ai/opencode/opencode.json`; Home Manager generates the live config and merges MCP settings. Do not edit the generated target. `cli.json` is managed by layat under `layat/ydog-1/files/.config/opencode/`.
 - Flake overlays apply to Home Manager, checks, packages, and the dev shell, but not the separately constructed NixOS `pkgs`.
 
 ## Directory conventions
@@ -31,7 +30,7 @@
 - `nix flake check --print-build-logs` runs repository hooks and builds the NixOS closure and Home Manager activation package.
 - `nix fmt` runs all hooks over all files (actionlint, alejandra, deadnix, prettier, statix, stylua), not just formatters.
 - For focused builds, use `nix build .#nixosConfigurations.ydog-1.config.system.build.toplevel` or `nix build .#homeConfigurations.ydog-1.activationPackage`.
-- CI's package builds can be checked locally with `nix build --no-link .#ai-usagebar .#layat`. Changes under `layat/` also require `nix build --no-link .#layat.x86_64-linux.ydog-1`.
+- CI's package builds can be checked locally with `nix build --no-link .#layat`. Changes under `layat/` also require `nix build --no-link .#layat.x86_64-linux.ydog-1`.
 
 ## Compatibility and secrets
 

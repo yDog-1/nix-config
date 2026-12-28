@@ -3,7 +3,7 @@ setopt no_unset
 
 if [[ ${1-} == --child ]]; then
   setopt err_exit pipe_fail
-  for command in uvx lazygit opencode layat pi fzf rustc rustdoc bunx; do
+  for command in uvx lazygit layat pi fzf rustc rustdoc bunx; do
     if [[ -z ${_comps[$command]-} ]]; then
       print -u2 -r -- "Missing completion registration for $command"
       exit 1
@@ -79,7 +79,6 @@ for startup in fresh cached; do
   check-candidate 'bunx --silen' --silent
   check-candidate 'uvx --ver' --version
   check-candidate 'lazygit --ver' --version
-  check-candidate 'opencode upg' upgrade
   check-candidate 'pi --ver' --version
   check-candidate 'fzf --ver' --version
   check-candidate 'rustc --ver' --version

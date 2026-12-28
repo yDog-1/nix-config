@@ -11,6 +11,5 @@
     ./python.nix
     ./rust.nix
     ./uv.nix
-    ./vde.nix
   ];
 }
