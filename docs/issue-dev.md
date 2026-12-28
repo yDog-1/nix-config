@@ -94,6 +94,8 @@ Piの終了とともにherdrターミナルを削除します。`$state/jobs/<ow
 
 ## 検証と制約
 
+試験時は `systemctl --user status issue-dev-poll.timer` でタイマーの状態を確認できます。
+
 ```bash
 nix build --no-link .#checks.x86_64-linux.issue-dev
 ```
