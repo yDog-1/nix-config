@@ -25,6 +25,7 @@
       pkgs.gnugrep
       pkgs.herdr-core
       pkgs.jq
+      pkgs.python3
       pkgs.util-linux
     ]}:"$PATH"
     unset GH_TOKEN GITHUB_TOKEN GH_REPO GH_DEBUG
@@ -102,6 +103,8 @@ in {
     "issue-dev/repos".text = lib.concatLines repos;
     "issue-dev/issue-dev.sh".source = ./support/issue-dev.sh;
     "issue-dev/pr-stops.sh".source = ./support/pr-stops.sh;
+    "issue-dev/status.sh".source = ./support/status.sh;
+    "issue-dev/start-pi.py".source = ./support/start-pi.py;
     "issue-dev/github.sh".source = ./support/github.sh;
     "issue-dev/github.jq".source = ./support/github.jq;
     "issue-dev/issue.graphql".source = ./support/issue.graphql;

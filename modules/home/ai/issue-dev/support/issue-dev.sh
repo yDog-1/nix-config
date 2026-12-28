@@ -22,6 +22,8 @@ fi
 source "$config_dir/github.sh"
 # shellcheck source=pr-stops.sh
 source "$config_dir/pr-stops.sh"
+# shellcheck source=status.sh
+source "$config_dir/status.sh"
 
 select_record() {
   role=$1 id=$2 event=$(digest "$3")
@@ -145,13 +147,25 @@ reconcile_issue() (
   [[ -f $record ]] || return 0
   exec 9>"$job/lock"
   flock -n 9 || return 0
-  read_initial_record || return 0
+  if ! read_initial_record; then
+    [[ ${attempts:-} == 0 && ${result:-} == started && -f $job/initial-start ]] || return 0
+  fi
   # A dead worker leaves its last attempt marked started. The lock rules out a live one.
   if [[ $result == started && $attempts -eq $attempt_limit ]]; then
     block_initial attempt-limit "${cursor:-0}" || return
     read_initial_record || return 1
   fi
-  [[ $result == blocked ]] || return 0
+  if [[ $result != blocked ]]; then
+    [[ -f $job/initial-start ]] || return 0
+    case $result in
+      done) message='**自動初回実装: 完了**'$'\n\n''対応するPRを確認しました。' ;;
+      started) message='**自動初回実装: 停止（実行終了、結果未確認）**' ;;
+      *) return 0 ;;
+    esac
+    publish_task_status initial "$message" '' || return
+    rm -f -- "$job/initial-start"
+    return
+  fi
   case $reason in
     attempt-limit) message='初回実装が試行上限に達したため停止しました。' ;;
     no-associated-pr) message='初回実装を停止しました。対応するPRがまだありません。' ;;
@@ -165,18 +179,20 @@ reconcile_issue() (
   [[ $nonce =~ ^[a-f0-9]{32}$ ]] || return 1
   marker="<!-- issue-dev:blocked:$nonce -->"
   comments=$(issue_comments "$number") || return
-  notice=$(jq -c --arg marker "$marker" '
-    def owner: .user.type == "User" and (.user.login | ascii_downcase) == "ydog-1";
-    map(select(owner and (.body | split("\n") | last == $marker))) | min_by(.id)
-  ' <<< "$comments") || return
-  if [[ $notice == null ]]; then
+  notice=$(status_comment initial "$marker" "$comments") || return
+  if ! jq -e --arg marker "$marker" '.body // "" | split("\n") | index($marker) != null' <<< "$notice" >/dev/null; then
     [[ $delivery == - ]] || return 0
-    [[ -f $state/enabled ]] || return 0
+    # An updated comment keeps its old ID. Record the pre-write high-water
+    # mark before attempting delivery so older commands cannot authorize retry.
+    cursor=$(jq -r --argjson cursor "${cursor:-0}" '[ $cursor, .[].id ] | max' <<< "$comments") || return
+    record_result blocked "$reason" "$nonce" - "$cursor" || return
     message+=$'\n\nIssueがOpenで `agent:ready` が付き、対応PRがなければ、新しいコメントの先頭行に `/agent retry` と書いて再開できます。'
-    post_issue_comment "$number" "$message"$'\n\n'"$marker" || return
-    record_result blocked "$reason" "$nonce" sent "${cursor:-0}"
+    status_write "$notice" "$message"$'\n\n'"$marker"$'\n'"$(status_marker initial)" || return
+    record_result blocked "$reason" "$nonce" sent "$cursor" || return
+    rm -f -- "$job/initial-start"
     return
   fi
+  rm -f -- "$job/initial-start" || return
   notice_id=$(jq -r '.id' <<< "$notice") || return
   case $delivery in
     -|sent) record_result blocked "$reason" "$nonce" "$notice_id" "${cursor:-0}" || return ;;
@@ -184,7 +200,7 @@ reconcile_issue() (
     *) return 0 ;;
   esac
   command_id=$(jq -r --argjson notice "$notice" --argjson cursor "${cursor:-0}" '
-    map(select(.id > $notice.id and .id > $cursor and .created_at >= $notice.created_at and
+    map(select(.id > $notice.id and .id > $cursor and .created_at >= $notice.updated_at and
       .created_at == .updated_at and .user.type == "User" and (.user.login | ascii_downcase) == "ydog-1" and
       (.body | split("\n") | first | sub("\r$"; "") == "/agent retry"))) | max_by(.id) | .id // empty
   ' <<< "$comments") || return
@@ -447,7 +463,7 @@ render_review_result() {
   local line=$1 prefix="REVIEW-RESULT $head " verdict message gaps
   [[ $line == "$prefix"* ]] || return 0
   verdict=${line#"$prefix"}
-  message="レビュー対象: \`$head\`"$'\n\n'
+  message='**自動レビュー: 完了**'$'\n\n'"レビュー対象: \`$head\`"$'\n\n'
   case $verdict in
     NO-FINDINGS) message+='判定: **指摘なし**' ;;
     WITHHELD\ *)
@@ -493,26 +509,20 @@ finish_saved_review() {
 }
 
 publish_review_result() {
-  local reviewed=$1 reviewed_head marker message comments existing fresh comment_id
+  local reviewed=$1 reviewed_head marker message comments existing fresh started_event
   reviewed_head=$(jq -er '.head | select(test("^[a-f0-9]{40}$"))' <<< "$reviewed") || return
   message=$(jq -er '.body | select(type == "string")' <<< "$reviewed") || return
   marker="<!-- issue-dev:review-result:$reviewed_head -->"
   [[ -f $state/enabled ]] || return 1
   comments=$(issue_comments "$number") || return
-  existing=$(jq -c --arg marker "$marker" '
-    map(select(.user.type == "User" and (.user.login | ascii_downcase) == "ydog-1"
-      and (.body | split("\n") | last == $marker))) | min_by(.id)
-  ' <<< "$comments") || return
-  if jq -e --arg body "$message" '.body == $body' <<< "$existing" >/dev/null; then return 0; fi
-  if [[ $existing != null ]]; then comment_id=$(jq -r '.id | tostring' <<< "$existing") || return; fi
+  existing=$(status_comment review "$marker" "$comments") || return
   # Do this after listing comments, immediately before the GitHub write.
   fresh=$(pr_snapshot "$number") || return
   review_result_matches "$reviewed" "$fresh" || return 0
-  [[ -f $state/enabled ]] || return 1
-  if [[ $existing == null ]]; then
-    post_issue_comment "$number" "$message"
-  else
-    update_issue_comment "$comment_id" "$message"
+  status_write "$existing" "$message"$'\n\n'"$(status_marker review)" || return
+  if [[ -f $job/review-start ]]; then
+    read -r started_event _ < "$job/review-start" || return
+    if [[ $started_event == "$(jq -r '.event' <<< "$reviewed")" ]]; then rm -f -- "$job/review-start"; fi
   fi
 }
 
@@ -599,7 +609,7 @@ run_event() {
   if [[ $kind == issue ]]; then fetch_tree_refs; fi
   prepare_tree
 
-  local prompt role_prompt session sessions
+  local prompt role_prompt session sessions pi_path
   session="${repo//\//-}-$role-$id"
   sessions=$state/sessions/$repo/$role-$id
   mkdir -p "$sessions"
@@ -621,15 +631,13 @@ run_event() {
   # Non-interactive Pi has no scheduler and never owns the retry/merge decision.
   (
     cd "$tree"
-    if [[ $kind == pr ]]; then
-      command -v pi >/dev/null && command -v timeout >/dev/null || exit 127
-      record_result started pi "$head"
-    fi
-    timeout --kill-after=20s "${ISSUE_DEV_TIMEOUT:-60m}" pi -p --no-approve --no-extensions --no-mcp \
+    pi_path=$(type -P pi) && command -v timeout >/dev/null || exit 127
+    if [[ $kind == pr ]]; then record_result started pi "$head"; fi
+    timeout --kill-after=20s "${ISSUE_DEV_TIMEOUT:-60m}" python3 "$config_dir/start-pi.py" "$pi_path" -p --no-approve --no-extensions --no-mcp \
       --no-skills --no-prompt-templates --no-themes --no-context-files \
       --session-dir "$sessions" --session-id "$session" --name "$repo/$role#$id" \
       --append-system-prompt "$config_dir/$role_prompt.md" -- "$prompt"
-  ) | tee "$job/last.log"
+  ) 3> >(observe_pi_start) | tee "$job/last.log"
   if [[ $kind == issue ]]; then
     finish_initial "${cursor:-0}"
     return
@@ -698,7 +706,10 @@ case ${1:-} in
   reconcile-issues)
     repo=${2:-}
     allowed "$repo" || { log 'repository is not allowed'; exit 2; }
-    reconcile_issues
+    rc=0
+    reconcile_issues || rc=1
+    reconcile_pr_receipts || rc=1
+    exit "$rc"
     ;;
   reap)
     repo=${2:-}

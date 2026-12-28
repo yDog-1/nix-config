@@ -20,7 +20,8 @@ export TEST_REPO=yDog-1/widget TEST_ISSUE=42 TEST_PR=87 TEST_SEED="$scratch/seed
 export TEST_URL="https://github.com/$TEST_REPO.git"
 export TEST_HEAD_REF="issue-dev/issue-$TEST_ISSUE"
 mkdir -p "$HOME" "$scratch/bin" "$scratch/config"
-cp -- "$(dirname -- "$CONTROLLER")/pr-stops.sh" "$scratch/config/"
+support=$(dirname -- "$CONTROLLER")
+cp -- "$support"/{pr-stops.sh,status.sh,start-pi.py} "$scratch/config/"
 export PATH="$scratch/bin:$PATH"
 
 fail() {
@@ -68,10 +69,26 @@ append_issue_comment() {
 }
 post_issue_comment() {
   [[ $# == 2 && $1 == "$TEST_ISSUE" ]] || return 2
+  if [[ $2 == *実行中* && ${TEST_LIVE_STATUS:-0} != 1 ]]; then return 1; fi
   jq -cn --argjson number "$1" --arg body "$2" '{number:$number,body:$body}' >> "$TEST_LOG/comment-post.jsonl"
   if [[ ${TEST_POST_RESULT:-} == rejected ]]; then return 1; fi
   local timestamp=${TEST_COMMENT_TIME:-2026-01-02T00:00:00Z}
   append_issue_comment yDog-1 User "$timestamp" "$2"
+  if [[ $2 == *実行中* && -n ${TEST_STATUS_PIPE:-} ]]; then printf 'posted\n' > "$TEST_STATUS_PIPE"; fi
+  if [[ ${TEST_RETRY_DURING_POST:-0} == 1 ]]; then
+    append_issue_comment yDog-1 User "$timestamp" '/agent retry'
+  fi
+  [[ ${TEST_POST_RESULT:-} != ambiguous ]]
+}
+update_issue_comment() {
+  if [[ $2 == *実行中* && ${TEST_LIVE_STATUS:-0} != 1 ]]; then return 1; fi
+  local timestamp=${TEST_COMMENT_TIME:-2026-01-02T00:00:00Z}
+  jq -cn --argjson id "$1" --arg body "$2" '{id:$id,body:$body}' >> "$TEST_LOG/comment-patch.jsonl"
+  [[ ${TEST_POST_RESULT:-} != rejected ]] || return 1
+  jq -c --argjson id "$1" --arg body "$2" --arg timestamp "$timestamp" '
+    if .id == $id then .body = $body | .updated_at = $timestamp else . end
+  ' "$TEST_LOG/comments.jsonl" > "$TEST_LOG/updated-comments.jsonl"
+  mv -- "$TEST_LOG/updated-comments.jsonl" "$TEST_LOG/comments.jsonl"
   if [[ ${TEST_RETRY_DURING_POST:-0} == 1 ]]; then
     append_issue_comment yDog-1 User "$timestamp" '/agent retry'
   fi
@@ -216,6 +233,10 @@ if [[ $# == 3 && $1 == --paginate && $2 == --slurp && $3 == "repos/$TEST_REPO/is
 fi
 if [[ $# == 5 && $1 == --method && $4 == -f && $5 == body=* ]]; then
   method=$2 body=${5#body=}
+  # Older result/stop fixtures exercise delivery after a rejected start. The
+  # live-status fixtures exercise both phases against the same stored comment.
+  if [[ ${TEST_LIVE_STATUS:-0} != 1 && $body != *issue-dev:review-result:* &&
+        ( $body == *実行中* || $body == *結果未確認* || $body == *': 完了**'* ) ]]; then exit 1; fi
   [[ ${TEST_RESULT_WRITE_FAILURE:-} != rejected ]] || exit 1
   timestamp=2026-01-02T00:00:00Z
   case $method in
@@ -242,6 +263,7 @@ if [[ $# == 5 && $1 == --method && $4 == -f && $5 == body=* ]]; then
     isMinimized:false,author:{__typename:"User",login:.user.login}})))' \
     "$pr_node" > "$TEST_LOG/pr-with-result.json"
   mv -- "$TEST_LOG/pr-with-result.json" "$pr_node"
+  if [[ $body == *実行中* && -n ${TEST_STATUS_PIPE:-} ]]; then printf 'posted\n' > "$TEST_STATUS_PIPE"; fi
   [[ ${TEST_RESULT_WRITE_FAILURE:-} != ambiguous ]] || exit 1
   exit
 fi
@@ -315,7 +337,7 @@ fixture() {
   seed push -q "$TEST_URL" main
   : > "$ISSUE_DEV_STATE/enabled"
   local log
-  for log in hc launcher pi gh merged comments comment-post review-writes pr-comments; do : > "$TEST_LOG/$log.jsonl"; done
+  for log in hc launcher pi gh merged comments comment-post comment-patch review-writes pr-comments; do : > "$TEST_LOG/$log.jsonl"; done
   issue_snapshot_file true false
 }
 
@@ -580,13 +602,15 @@ test_issue_no_pr_requires_retry() {
   assert_eq 'first attempt notes' "$(< "$tree/local-notes")" 'local work preserved on retry'
   assert_eq "$(pi_value 0 session)" "$(pi_value 1 session)" 'same issue Pi session ID on retry'
 
-  # The old command has the same timestamp as the new notice but a lower ID.
+  # The old command has the same timestamp as the updated notice, but was
+  # already present before the PATCH and cannot rearm another attempt.
   second_nonce=$(blocked_nonce no-associated-pr) || fail 'missing second blocked nonce'
   [[ $second_nonce != "$first_nonce" ]] || fail 'blocked nonce was reused'
   TEST_COMMENT_TIME=$retry_time reconcile_ok
   reconcile_ok
   assert_retry_notice "$second_nonce"
-  count comment-post 2
+  count comment-post 1
+  count comment-patch 1
   run_ok detect issue
   count hc 2
   count pi 2
@@ -598,7 +622,8 @@ test_issue_no_pr_requires_retry() {
   mv -- "$TEST_LOG/remaining-comments.jsonl" "$TEST_LOG/comments.jsonl"
   reconcile_ok
   run_ok detect issue
-  count comment-post 2
+  count comment-post 1
+  count comment-patch 1
   count hc 2
   count pi 2
 
@@ -628,7 +653,8 @@ test_issue_pr_confirmed_while_open() {
   issue_snapshot_file true false
   append_issue_comment yDog-1 User 2026-01-02T00:00:00Z '/agent retry'
   reconcile_ok
-  count comment-post 0
+  count comment-post 1
+  jq -e '.body | contains("対応するPRを確認しました")' "$TEST_LOG/comment-post.jsonl" >/dev/null
   run_ok detect issue
   count hc 1
   count pi 1
@@ -771,14 +797,14 @@ test_pr_ci_and_review() {
   : > "$TEST_LOG/gh.jsonl"
   detect_pr
   count hc 2
-  count gh 0
+  count merged 0
   count pi 2
 
   # An implementation reply alone changes the review event, not the PR head.
   add_review_thread true
   detect_pr
   count hc 2
-  count gh 0
+  count merged 0
   reply_and_resolve_review_thread
   detect_pr
   count hc 3
@@ -944,7 +970,7 @@ test_pr_discovery_rejects_invalid_nodes() {
 assert_review_write() {
   local index=$1 method=$2 id=$3 sha=$4 expected=$5
   local marker="<!-- issue-dev:review-result:$sha -->"
-  local body="レビュー対象: \`$sha\`"$'\n\n'"$expected"$'\n\n'"$marker"
+  local body='**自動レビュー: 完了**'$'\n\n'"レビュー対象: \`$sha\`"$'\n\n'"$expected"$'\n\n'"$marker"$'\n\n<!-- issue-dev:status:review -->'
   jq -se --argjson i "$index" --arg method "$method" --argjson id "$id" --arg body "$body" '
     .[$i] == {method:$method,id:$id,body:$body}' "$TEST_LOG/review-writes.jsonl" >/dev/null || fail 'incorrect result write'
 }
@@ -978,8 +1004,8 @@ test_review_result_without_findings() {
   TEST_REVIEW_RESULT="REVIEW-RESULT $head2 NO-FINDINGS" detect_pr
   count pi 3
   count review-writes 2
-  count pr-comments 2
-  assert_review_write 1 POST 2 "$head2" '判定: **指摘なし**'
+  count pr-comments 1
+  assert_review_write 1 PATCH 1 "$head2" '判定: **指摘なし**'
   count merged 0
 }
 
@@ -1115,7 +1141,7 @@ test_merge_disabled() {
   pr_snapshot_file "$head1" false true true
   TEST_PROPOSAL="$head1" run_ok run pr
   count pi 1
-  count gh 0
+  count merged 0
 }
 
 test_revision_race() {
@@ -1128,7 +1154,7 @@ test_revision_race() {
   assert_pi_worktree 0 "pr-$TEST_PR" "$head1"
   count merged 0
   assert_eq "$head2" "$(jq -r .head "$ISSUE_DEV_CONFIG/pr.json")" 'PR head after the race'
-  count gh 0
+  count merged 0
   pr_snapshot_file "$head2" false true true
   TEST_PROPOSAL="$head2" run_ok run pr
   count pi 2
@@ -1150,7 +1176,7 @@ test_dirty_completion() {
   issue_snapshot_file true true
   run_ok run pr
   count pi 2
-  count gh 0
+  count merged 0
   [[ ! -e $(worktree "issue-$TEST_ISSUE") ]] || fail 'completion did not remove a clean merged issue worktree'
   [[ -f $path/.git ]] || fail 'completion removed a dirty linked worktree'
   assert_eq 'uncommitted work' "$(< "$path/local-notes")" 'untracked file after completion'
@@ -1187,7 +1213,7 @@ test_pause_during_merge() {
   pr_snapshot_file "$head1" false true true
   TEST_PAUSE_ON_MERGE_SNAPSHOT=1 TEST_PROPOSAL="$head1" run_ok run pr
   count pi 1
-  count gh 0
+  count merged 0
 }
 
 test_outstanding_repair_blocks_merge() {
@@ -1197,7 +1223,7 @@ test_outstanding_repair_blocks_merge() {
   run_ok run pr
   TEST_PROPOSAL="$head1" run_ok run pr
   count pi 2
-  count gh 0
+  count merged 0
 }
 
 test_reap_unseen_merge() {
@@ -1254,7 +1280,8 @@ test_retry_limit() {
     if TEST_KILL_PI=1 drive run issue; then fail 'expected failed attempt'; fi
     if ((n < 3)); then
       reconcile_ok
-      count comment-post 0
+      count comment-post 1
+      jq -e '.body | contains("結果未確認")' "$TEST_LOG/comment-post.jsonl" >/dev/null
     fi
     read -r attempts result _ < "$record" || fail 'could not read initial journal'
     assert_eq "$n started" "$attempts $result" "initial journal after $n killed attempt(s)"
@@ -1267,7 +1294,8 @@ test_retry_limit() {
     reconcile_ok 2 9>&-
     read -r attempts result _ < "$record" || fail 'could not read initial journal'
     assert_eq '3 started' "$attempts $result" 'initial journal while worker lock is held'
-    count comment-post 0
+    count comment-post 1
+    count comment-patch 0
   )
 
   reconcile_ok
@@ -1276,7 +1304,7 @@ test_retry_limit() {
   assert_retry_notice "$nonce"
   count comment-post 1
   assert_eq '初回実装が試行上限に達したため停止しました。' \
-    "$(jq -r '.body | split("\n") | first' "$TEST_LOG/comment-post.jsonl")" 'attempt-limit notice'
+    "$(jq -r '.body | split("\n") | first' "$TEST_LOG/comment-patch.jsonl")" 'attempt-limit notice'
   run_ok detect issue
   run_ok run issue
   count launcher 0
@@ -1344,6 +1372,7 @@ test_pr_stop_review_reconciliation() {
 
 test_pr_stop_prepare() {
   pr_candidate_fixture pr-stop-prepare
+  export TEST_LIVE_STATUS=1
   set_ci FAILURE
   seed push -q "$TEST_URL" ":refs/heads/$TEST_HEAD_REF"
   local n
@@ -1410,10 +1439,110 @@ test_pr_stop_manual_and_stale() {
   done
 }
 
+# Start the worker against a gated Pi. The mock signals after GitHub has stored
+# the live comment, but Pi cannot exit until the test releases it.
+start_live_worker() {
+  local kind=$1
+  export TEST_LIVE_STATUS=1 TEST_STATUS_PIPE="$TEST_LOG/status-ready"
+  mkfifo -- "$TEST_STATUS_PIPE"
+  exec 7<>"$TEST_STATUS_PIPE"
+  TEST_HOLD_PI=1 drive detect "$kind" > "$TEST_LOG/worker.log" 2>&1 &
+  live_worker=$!
+  local posted
+  if ! read -r -t 8 posted <&7 || [[ $posted != posted ]]; then
+    : > "$TEST_LOG/pi-release"
+    fail 'no status comment while Pi was held open'
+  fi
+  exec 7>&-
+  unset TEST_STATUS_PIPE
+  [[ ! -e $TEST_LOG/pi-release ]] || fail 'Pi was released too early'
+}
+
+finish_live_worker() {
+  : > "$TEST_LOG/pi-release"
+  wait "$live_worker" || fail 'live worker failed'
+  reconcile_ok
+  reconcile_ok
+  count pi 1
+}
+
+test_live_issue_status() {
+  fixture live-issue-status
+  local live_worker
+  TEST_POST_RESULT=ambiguous start_live_worker issue
+  jq -se 'length == 1 and (.[0].body | contains("実行中") and contains("issue-dev:status:initial"))' \
+    "$TEST_LOG/comments.jsonl" >/dev/null
+  finish_live_worker
+  count comment-post 1
+  count comment-patch 1
+  assert_retry_notice "$(blocked_nonce no-associated-pr)"
+}
+
+test_live_review_status() {
+  pr_candidate_fixture live-review-status
+  set_ci SUCCESS
+  local live_worker
+  TEST_REVIEW_RESULT="REVIEW-RESULT $head1 WITHHELD device" start_live_worker pr
+  jq -se --arg head "$head1" 'length == 1 and (.[0].body | contains("実行中") and contains($head))' \
+    "$TEST_LOG/pr-comments.jsonl" >/dev/null
+  finish_live_worker
+  count pr-comments 1
+  count review-writes 2
+  assert_review_write 1 PATCH 1 "$head1" $'判定: **指摘なし・承認保留**\n\n不足している検証: 実機検証'
+}
+
+test_live_review_stop() {
+  pr_candidate_fixture live-review-stop
+  set_ci SUCCESS
+  local live_worker
+  TEST_REVIEW_RESULT="PR-STOP $head1 MANUAL-REQUIRED" start_live_worker pr
+  finish_live_worker
+  count pr-comments 1
+  jq -se 'length == 2 and .[0].id == .[1].id and .[1].method == "PATCH"
+    and (.[1].body | contains("`manual-required`") and contains("issue-dev:status:review"))' \
+    "$TEST_LOG/review-writes.jsonl" >/dev/null
+}
+
+test_live_repair_revision_change() {
+  pr_candidate_fixture live-repair-revision-change
+  set_ci FAILURE
+  local live_worker
+  TEST_REVIEW_RESULT='SECRET_TOKEN=example-private /home/hidden/internal-host' start_live_worker pr
+  jq -se 'length == 1 and (.[0].body | contains("自動修正: 実行中"))' "$TEST_LOG/pr-comments.jsonl" >/dev/null
+  publish_head "$head2"
+  update_pr_node --arg head "$head2" '.headRefOid = $head | .commits.nodes[0].commit.oid = $head'
+  finish_live_worker
+  count pr-comments 1
+  jq -se --arg old "$head1" 'length == 2 and .[0].id == .[1].id and .[1].method == "PATCH"
+    and (.[1].body | contains("対象変更") and (contains($old) | not))
+    and all(.[].body; (test("SECRET_TOKEN|example-private|/home/hidden|internal-host") | not))' \
+    "$TEST_LOG/review-writes.jsonl" >/dev/null
+}
+
+test_status_without_exec() {
+  pr_candidate_fixture status-without-exec
+  export TEST_LIVE_STATUS=1
+  set_ci SUCCESS
+  TEST_QUEUE_ONLY=1 detect_pr
+  count pr-comments 0
+  # An executable path is not proof the kernel can exec Pi.
+  local original="$scratch/bin/pi"
+  mv -- "$original" "$original.saved"
+  printf '#!/nonexistent/issue-dev-test-interpreter\n' > "$original"
+  chmod +x "$original"
+  local status=0
+  detect_pr || status=$?
+  mv -- "$original.saved" "$original"
+  [[ $status == 127 ]] || fail "expected Pi exec failure, got $status"
+  count pr-comments 0
+  count pi 0
+}
+
 # Preserve errexit inside each scenario while still reporting independent failures.
 set +e
 failed=0
-for test in test_issue_gates test_issue_repeat_and_lock test_issue_no_pr_requires_retry \
+for test in test_live_issue_status test_live_review_status test_live_review_stop test_live_repair_revision_change test_status_without_exec \
+  test_issue_gates test_issue_repeat_and_lock test_issue_no_pr_requires_retry \
   test_issue_pr_confirmed_while_open test_issue_unverified_pr_requires_retry \
   test_issue_retry_comment_api_failures test_issue_comment_retry_through_pr_review test_pr_ci_and_review \
   test_pr_discovery_and_stale_worker test_repair_with_stale_pr_base test_repair_ref_moved_before_fetch \
