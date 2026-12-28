@@ -13,19 +13,26 @@ allowed() { [[ $1 =~ ^yDog-1/[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] && grep -Fxq -- "$1
 valid_number() { [[ $1 =~ ^[1-9][0-9]{0,9}$ ]]; }
 digest() { local sum; sum=$(printf '%s' "$1" | sha256sum); printf '%s' "${sum%% *}"; }
 
-[[ -f $state/enabled ]] || exit 0
+if [[ ! -f $state/enabled ]]; then
+  if [[ ${1:-} == retry-issue ]]; then log 'automation is disabled'; exit 1; fi
+  exit 0
+fi
 # shellcheck source=github.sh
 source "$config_dir/github.sh"
+
+select_record() {
+  role=$1 id=$2 event=$(digest "$3")
+  job=$state/jobs/$repo/$role-$id
+  record=$job/${4:-}$event.event
+}
 
 # Keep one journal record per fingerprint, not merely the last event. CI and
 # comment states can oscillate. A start consumes an attempt even if hc dies.
 pending() {
-  role=$1 id=$2 event=$(digest "$3")
-  job=$state/jobs/$repo/$role-$id
-  record=$job/${4:-}$event.event
+  select_record "$@"
   attempts=0 result=started
   if [[ -f $record ]]; then
-    read -r attempts result < "$record" || return 1
+    read -r attempts result _ < "$record" || return 1
   fi
   [[ $attempts =~ ^[0-3]$ && $attempts -lt 3 && $result == started ]] || return 1
   if [[ -n ${4:-} ]]; then
@@ -61,14 +68,53 @@ write_verdict() {
 record_result() {
   local tmp
   tmp=$(mktemp "$job/.event.XXXXXX")
-  printf '%s %s\n' "$attempts" "$1" > "$tmp"
+  printf '%s %s%s\n' "$attempts" "$1" "${2:+ $2}" > "$tmp"
   mv -T -- "$tmp" "$record"
+}
+
+issue_needs_pr() {
+  jq -e '.eligible == true and .hasPR == false' <<< "$1" >/dev/null
+}
+
+finish_initial() {
+  local fresh reason=github-unavailable
+  if fresh=$(issue_snapshot "$number"); then
+    if jq -e '.hasPR == true' <<< "$fresh" >/dev/null; then
+      record_result done
+      log "finished $repo Issue #$number: associated PR confirmed"
+      return
+    fi
+    if jq -e '.hasPR == false' <<< "$fresh" >/dev/null; then reason=no-associated-pr; fi
+  fi
+  record_result blocked "$reason"
+  log "$repo Issue #$number blocked: $reason; use issue-dev retry-issue after checking GitHub"
+}
+
+retry_issue() {
+  local fresh
+  select_record issue "$number" initial
+  [[ -f $record ]] || { log "$repo Issue #$number has no initial run to retry"; return 1; }
+  exec 9>"$job/lock"
+  flock -n 9 || { log "$repo Issue #$number is already running"; return 1; }
+  if ! read -r attempts result _ < "$record" || [[ ! $attempts =~ ^[1-3]$ || $result != blocked ]]; then
+    log "$repo Issue #$number is not blocked"
+    return 1
+  fi
+  fresh=$(issue_snapshot "$number") || { log "$repo Issue #$number could not be verified on GitHub"; return 1; }
+  if ! issue_needs_pr "$fresh"; then
+    log "$repo Issue #$number is not ready or already has an associated PR"
+    return 1
+  fi
+  [[ -f $state/enabled ]] || { log 'automation is disabled'; return 1; }
+  attempts=0
+  record_result started
+  log "$repo Issue #$number scheduled for retry on the next poll"
 }
 
 snapshot_event() {
   role='' id='' event=''
   if [[ $kind == issue ]]; then
-    if jq -e '.eligible == true and .hasPR == false' <<< "$snap" >/dev/null; then
+    if issue_needs_pr "$snap"; then
       pending issue "$number" initial || return 1
       return 0
     fi
@@ -334,6 +380,10 @@ run_event() {
       --session-dir "$sessions" --session-id "$session" --name "$repo/$role#$id" \
       --append-system-prompt "$config_dir/$role_prompt.md" -- "$prompt"
   ) | tee "$job/last.log"
+  if [[ $kind == issue ]]; then
+    finish_initial
+    return
+  fi
   if [[ $role == pr && $(jq -Rrs 'split("\n") | map(select(test("\\S"))) | last // ""' "$job/last.log") == "MERGE $head" ]]; then
     if merge_enabled && jq -e '.issue | type == "number"' <<< "$snap" >/dev/null; then
       write_verdict proposed "$snap"
@@ -375,6 +425,11 @@ reap() {
 }
 
 case ${1:-} in
+  retry-issue)
+    repo=${2:-} number=${3:-}
+    allowed "$repo" && valid_number "$number" || { log 'usage: issue-dev retry-issue OWNER/REPO NUMBER'; exit 2; }
+    retry_issue
+    ;;
   reap)
     repo=${2:-}
     allowed "$repo" || { log 'repository is not allowed'; exit 2; }
@@ -407,5 +462,5 @@ case ${1:-} in
         -- "$launcher" run "$kind" "$repo" "$number" "$role" "$id" "$event"
     fi
     ;;
-  *) log 'usage: issue-dev detect-pr OWNER/REPO < node.json; issue-dev detect|run issue|pr OWNER/REPO NUMBER; issue-dev reap OWNER/REPO'; exit 2 ;;
+  *) log 'usage: issue-dev retry-issue OWNER/REPO NUMBER; issue-dev detect-pr OWNER/REPO < node.json; issue-dev detect|run issue|pr OWNER/REPO NUMBER; issue-dev reap OWNER/REPO'; exit 2 ;;
 esac

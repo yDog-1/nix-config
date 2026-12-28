@@ -30,9 +30,9 @@
     export ISSUE_DEV_CONFIG=${lib.escapeShellArg configDir}
     export ISSUE_DEV_STATE=${lib.escapeShellArg stateDir}
     export ISSUE_DEV_LAUNCHER="$0"
-    if [[ ''${1:-} == run && -f "$ISSUE_DEV_STATE/enabled" ]]; then
+    if [[ ( ''${1:-} == run || ''${1:-} == retry-issue ) && -f "$ISSUE_DEV_STATE/enabled" ]]; then
       if [[ $(GH_HOST=github.com GH_PROMPT_DISABLED=1 gh api user --jq .login 2>/dev/null) != yDog-1 ]]; then
-        echo "issue-dev: worker requires the yDog-1 GitHub CLI account" >&2
+        echo "issue-dev: $1 requires the yDog-1 GitHub CLI account" >&2
         exit 1
       fi
     fi

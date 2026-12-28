@@ -39,7 +39,7 @@ assert_eq() {
 
 cat > "$scratch/config/github.sh" <<'MOCK'
 issue_snapshot() {
-  [[ $# == 1 && $1 == "$TEST_ISSUE" ]] || return 2
+  [[ $# == 1 && $1 == "$TEST_ISSUE" && -f $ISSUE_DEV_CONFIG/issue.json ]] || return 2
   cat "$ISSUE_DEV_CONFIG/issue.json"
 }
 pr_snapshot() {
@@ -145,6 +145,11 @@ if [[ -n ${TEST_NEXT_HEAD:-} ]]; then
   git -C "$TEST_SEED" push -q "$TEST_URL" "$TEST_NEXT_HEAD:refs/heads/$TEST_HEAD_REF"
   jq --arg head "$TEST_NEXT_HEAD" '.head = $head' "$ISSUE_DEV_CONFIG/pr.json" > "$TEST_LOG/next-pr.json"
   mv -- "$TEST_LOG/next-pr.json" "$ISSUE_DEV_CONFIG/pr.json"
+fi
+if [[ -f $TEST_LOG/issue-after-pi.json ]]; then
+  mv -- "$TEST_LOG/issue-after-pi.json" "$ISSUE_DEV_CONFIG/issue.json"
+elif [[ ${TEST_DROP_ISSUE_SNAPSHOT:-0} == 1 ]]; then
+  rm -- "$ISSUE_DEV_CONFIG/issue.json"
 fi
 printf 'Pi finished\n'
 if [[ -n ${TEST_PROPOSAL:-} ]]; then
@@ -301,6 +306,10 @@ run_ok() {
   drive "$@" || fail "controller exited $? for $*"
 }
 
+retry_issue() {
+  timeout "${1:-25}" bash "$CONTROLLER" retry-issue "$TEST_REPO" "$TEST_ISSUE"
+}
+
 count() {
   local actual
   actual=$(jq -s length "$TEST_LOG/$1.jsonl")
@@ -386,6 +395,107 @@ test_issue_repeat_and_lock() {
   assert_pi_worktree 1 "issue-$TEST_ISSUE" "$head1"
   assert_eq "$TEST_HEAD_REF" "$(pi_value 1 branch)" 'same issue branch during repair'
   assert_eq "$(pi_value 0 session)" "$(pi_value 1 session)" 'same issue Pi session ID'
+}
+
+test_issue_no_pr_requires_retry() {
+  fixture issue-no-pr-requires-retry
+  local output
+  output=$(run_ok detect issue 2>&1) || fail "$output"
+  [[ $output == *'blocked: no-associated-pr'* ]] || fail "expected no-associated-pr, got: $output"
+  run_ok detect issue
+  run_ok run issue
+  count hc 1
+  count pi 1
+
+  # Retry must check the current eligibility and PR association, not the old snapshot.
+  issue_snapshot_file false false
+  retry_issue || :
+  issue_snapshot_file true true
+  retry_issue || :
+  issue_snapshot_file true false
+  run_ok detect issue
+  count hc 1
+  count pi 1
+
+  # Even a blocked record cannot be rearmed while its worker lock is held.
+  (
+    exec 9> "$ISSUE_DEV_STATE/jobs/$TEST_REPO/issue-$TEST_ISSUE/lock"
+    flock -n 9 || fail 'could not hold the issue worker lock'
+    retry_issue 2 9>&- || :
+  )
+  run_ok detect issue
+  count hc 1
+  count pi 1
+
+  local tree
+  tree=$(worktree "issue-$TEST_ISSUE")
+  printf 'first attempt notes\n' > "$tree/local-notes"
+  retry_issue || fail 'could not authorize retry for the still-eligible issue without a PR'
+  count hc 1
+  count pi 1
+  run_ok detect issue
+  count hc 2
+  count pi 2
+  assert_pi_worktree 1 "issue-$TEST_ISSUE" "$base"
+  assert_eq 'first attempt notes' "$(< "$tree/local-notes")" 'local work preserved on retry'
+  assert_eq "$(pi_value 0 session)" "$(pi_value 1 session)" 'same issue Pi session ID on retry'
+
+  # This retry also produced no PR: one authorization must not enable a loop.
+  run_ok detect issue
+  count hc 2
+  count pi 2
+}
+
+test_issue_pr_confirmed_while_open() {
+  fixture issue-pr-confirmed-while-open
+  issue_snapshot_file true true
+  mv -- "$ISSUE_DEV_CONFIG/issue.json" "$TEST_LOG/issue-after-pi.json"
+  issue_snapshot_file true false
+  local output
+  output=$(run_ok detect issue 2>&1) || fail "$output"
+  [[ $output == *'associated PR confirmed'* ]] || fail "expected PR confirmation, got: $output"
+  run_ok detect issue
+  run_ok run issue
+  count hc 1
+  count pi 1
+
+  # If GitHub later stops reporting the association, a confirmed completion
+  # still cannot be retried: retry only authorizes blocked initial work.
+  issue_snapshot_file true false
+  retry_issue || :
+  run_ok detect issue
+  count hc 1
+  count pi 1
+}
+
+test_issue_unverified_pr_requires_retry() {
+  local failure output
+  for failure in unavailable malformed; do
+    fixture "issue-snapshot-$failure"
+    if [[ $failure == unavailable ]]; then
+      output=$(TEST_DROP_ISSUE_SNAPSHOT=1 drive detect issue 2>&1) || :
+    else
+      jq '.hasPR = "false"' "$ISSUE_DEV_CONFIG/issue.json" > "$TEST_LOG/issue-after-pi.json"
+      output=$(drive detect issue 2>&1) || :
+    fi
+    [[ $output == *'blocked: github-unavailable'* ]] || fail "expected github-unavailable, got: $output"
+    count hc 1
+    count pi 1
+
+    retry_issue || :
+    issue_snapshot_file true false
+    run_ok detect issue
+    count hc 1
+    count pi 1
+
+    # Recovery alone must not run Pi, but a fresh valid snapshot allows retry.
+    retry_issue || fail "could not authorize retry after $failure snapshot recovered"
+    count hc 1
+    count pi 1
+    run_ok detect issue
+    count hc 2
+    count pi 2
+  done
 }
 
 test_pr_ci_and_review() {
@@ -597,6 +707,9 @@ test_abnormal_exit() {
   fixture abnormal-exit
   if TEST_KILL_PI=1 drive run issue; then fail 'SIGKILL was treated as success'; fi
   count pi 1
+  issue_snapshot_file true true
+  mv -- "$ISSUE_DEV_CONFIG/issue.json" "$TEST_LOG/issue-after-pi.json"
+  issue_snapshot_file true false
   run_ok detect issue
   count pi 2
   assert_eq "$(pi_value 0 session)" "$(pi_value 1 session)" 'stable session after abnormal exit'
@@ -617,7 +730,8 @@ test_retry_limit() {
 # Preserve errexit inside each scenario while still reporting independent failures.
 set +e
 failed=0
-for test in test_issue_gates test_issue_repeat_and_lock test_pr_ci_and_review \
+for test in test_issue_gates test_issue_repeat_and_lock test_issue_no_pr_requires_retry \
+  test_issue_pr_confirmed_while_open test_issue_unverified_pr_requires_retry test_pr_ci_and_review \
   test_pr_discovery_and_stale_worker test_pr_discovery_rejects_invalid_nodes \
   test_merge_disabled test_revision_race test_dirty_completion test_merge_final_nonempty_line \
   test_merge_reconciles_without_pi test_pause_during_merge test_outstanding_repair_blocks_merge \
