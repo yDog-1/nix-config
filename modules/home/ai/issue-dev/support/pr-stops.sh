@@ -123,13 +123,16 @@ reconcile_pr_stops() (
   exec 8>"$pr_job/reconcile.lock"
   flock -n 8 || return 0
   if [[ -z $snap ]]; then snap=$(pr_snapshot "$number") || return; fi
-  jq -e '.trusted == true' <<< "$snap" >/dev/null || return 0
+  # An unmanaged PR is never eligible for normal stop notifications, but an
+  # execution receipt can still retire its own already published live status.
+  jq -e --argjson number "$number" '.number == $number and (.trusted | type == "boolean")' \
+    <<< "$snap" >/dev/null || return 1
   head=$(jq -er '.head | select(test("^[a-f0-9]{40}$"))' <<< "$snap") || return
   issue=$(jq -r '.issue // empty' <<< "$snap") || return
   repair_signal=$(jq -r '.repair // empty' <<< "$snap") || return
   review_signal=$(jq -r '.review // empty' <<< "$snap") || return
   for task in repair review; do
-    if jq -e '.state == "OPEN"' <<< "$snap" >/dev/null; then
+    if jq -e '.trusted == true and .state == "OPEN"' <<< "$snap" >/dev/null; then
       if [[ $task == repair ]]; then signal=$repair_signal; else signal=$review_signal; fi
       reconcile_pr_stop "$task" "$head" "$issue" "$signal" || { rc=1; continue; }
     fi

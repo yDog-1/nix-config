@@ -632,7 +632,6 @@ run_event() {
   (
     cd "$tree"
     pi_path=$(type -P pi) && command -v timeout >/dev/null || exit 127
-    if [[ $kind == pr ]]; then record_result started pi "$head"; fi
     timeout --kill-after=20s "${ISSUE_DEV_TIMEOUT:-60m}" python3 "$config_dir/start-pi.py" "$pi_path" -p --no-approve --no-extensions --no-mcp \
       --no-skills --no-prompt-templates --no-themes --no-context-files \
       --session-dir "$sessions" --session-id "$session" --name "$repo/$role#$id" \

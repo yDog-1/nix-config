@@ -1519,6 +1519,53 @@ test_live_repair_revision_change() {
     "$TEST_LOG/review-writes.jsonl" >/dev/null
 }
 
+test_live_review_unmanaged() {
+  pr_candidate_fixture live-review-unmanaged
+  set_ci SUCCESS
+  update_pr_node '.labels.nodes = [{name:"agent:review"}] | .closingIssuesReferences.nodes = []'
+  local live_worker receipt="$ISSUE_DEV_STATE/jobs/$TEST_REPO/pr-$TEST_PR/review-start"
+  TEST_REVIEW_RESULT="REVIEW-RESULT $head1 NO-FINDINGS" start_live_worker pr
+  cp -- "$ISSUE_DEV_CONFIG/pr-node.json" "$TEST_LOG/managed-pr.json"
+  update_pr_node '.labels.nodes = []'
+  reconcile_ok
+  detect_pr
+  count pi 1
+  count review-writes 1
+
+  : > "$TEST_LOG/pi-release"
+  wait "$live_worker" || fail 'live worker failed'
+  [[ -f $receipt ]] || fail 'missing review start receipt'
+  cp -- "$receipt" "$TEST_LOG/saved-start"
+  # Don't PATCH based on the stale offboarding snapshot if the label is
+  # restored while listing comments.
+  cp -- "$TEST_LOG/managed-pr.json" "$TEST_LOG/pr-during-comment-list.json"
+  if reconcile_issues; then fail 'expected revalidation to defer the PATCH'; fi
+  count review-writes 1
+  [[ -f $receipt ]] || fail 'receipt lost before revalidation succeeded'
+
+  update_pr_node '.labels.nodes = []'
+  jq -c '.id = 2 | .user.login = "outsider"' "$TEST_LOG/pr-comments.jsonl" > "$TEST_LOG/foreign-comment"
+  cat "$TEST_LOG/foreign-comment" >> "$TEST_LOG/pr-comments.jsonl"
+  reconcile_ok
+  reconcile_ok
+  detect_pr
+  count pi 1
+  count launcher 1
+  count pr-comments 2
+  jq -se 'length == 2 and .[0].id == .[1].id and .[1].method == "PATCH"
+    and (.[1].body | contains("管理対象外になったため追跡終了") and contains("issue-dev:status:review"))' \
+    "$TEST_LOG/review-writes.jsonl" >/dev/null
+  [[ ! -e $receipt ]] || fail 'retired receipt remained'
+
+  # If an earlier write never landed (or the owner deleted the comment), a
+  # receipt and a copied marker by another user still cannot create a comment.
+  cp -- "$TEST_LOG/saved-start" "$receipt"
+  cp -- "$TEST_LOG/foreign-comment" "$TEST_LOG/pr-comments.jsonl"
+  reconcile_ok
+  count review-writes 2
+  [[ ! -e $receipt ]] || fail 'receipt remained without an owned comment'
+}
+
 test_status_without_exec() {
   pr_candidate_fixture status-without-exec
   export TEST_LIVE_STATUS=1
@@ -1530,18 +1577,28 @@ test_status_without_exec() {
   mv -- "$original" "$original.saved"
   printf '#!/nonexistent/issue-dev-test-interpreter\n' > "$original"
   chmod +x "$original"
-  local status=0
-  detect_pr || status=$?
+  local status=0 n
+  for n in 1 2 3; do
+    status=0
+    detect_pr || status=$?
+    [[ $status == 127 ]] || fail "expected Pi exec failure, got $status"
+    count pr-comments 0
+  done
   mv -- "$original.saved" "$original"
-  [[ $status == 127 ]] || fail "expected Pi exec failure, got $status"
-  count pr-comments 0
+  detect_pr
+  detect_pr
   count pi 0
+  count launcher 3
+  count pr-comments 1
+  jq -se 'length == 1 and (.[0].body | contains("Pi未起動") and contains("`attempt-limit`")
+    and contains("試行回数: 3") and (contains("実行中") | not))' "$TEST_LOG/pr-comments.jsonl" >/dev/null
 }
 
 # Preserve errexit inside each scenario while still reporting independent failures.
 set +e
 failed=0
-for test in test_live_issue_status test_live_review_status test_live_review_stop test_live_repair_revision_change test_status_without_exec \
+for test in test_live_issue_status test_live_review_status test_live_review_stop test_live_repair_revision_change \
+  test_live_review_unmanaged test_status_without_exec \
   test_issue_gates test_issue_repeat_and_lock test_issue_no_pr_requires_retry \
   test_issue_pr_confirmed_while_open test_issue_unverified_pr_requires_retry \
   test_issue_retry_comment_api_failures test_issue_comment_retry_through_pr_review test_pr_ci_and_review \

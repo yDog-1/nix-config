@@ -25,10 +25,15 @@ status_write() {
 }
 
 publish_task_status() {
-  local task=$1 body=$2 existing comments fresh
+  local task=$1 body=$2 mode=${4:-create} existing comments fresh
   comments=$(issue_comments "$number") || return
   existing=$(status_comment "$task" "$3" "$comments") || return
-  [[ $existing != null || ${4:-create} == create ]] || return 0
+  [[ $existing != null || $mode == create ]] || return 0
+  if [[ $mode == running-only ]]; then
+    # Offboarding can only replace an existing, account-owned live status.
+    jq -e '.body | split("\n") | first | IN("**自動修正: 実行中**", "**自動レビュー: 実行中**")' \
+      <<< "$existing" >/dev/null || return 0
+  fi
   body+=$'\n\n'"$(status_marker "$task")"
   jq -e --arg body "$body" '.body == $body' <<< "$existing" >/dev/null && return 0
   # Revalidate after listing; a result for a previous revision must not be posted.
@@ -54,6 +59,10 @@ observe_pi_start() (
   if [[ $kind == issue ]]; then
     task=initial label=初回実装
   else
+    # Leave the attempt in prepare until exec actually succeeds. The observer
+    # completes before the worker processes Pi's exit, so it cannot overwrite
+    # a terminal journal entry.
+    record_result started pi "$head" || log "$repo PR #$number: Pi start phase not recorded"
     pr_job=$state/jobs/$repo/pr-$number
     if [[ $role == pr ]]; then task=review label=レビュー; else task=repair label=修正; fi
     revision=$(status_revision "$snap") || return
@@ -89,10 +98,17 @@ reconcile_pr_status() {
   read -r event started_count revision extra < "$file" || return
   [[ $event =~ ^[a-f0-9]{64}$ && $started_count =~ ^[1-9]$ && $started_count -le $attempt_limit &&
      $revision =~ ^[a-f0-9]{64}$ && -z $extra ]] || return 1
+  if [[ $task == repair ]]; then label=修正; else label=レビュー; fi
+  if jq -e '.trusted == false' <<< "$snap" >/dev/null; then
+    # The receipt ties this to a previously managed repository/PR. Do not
+    # upload a result, a stop reason, or even a new comment for this PR.
+    publish_task_status "$task" "**自動$label: 管理対象外になったため追跡終了**" '' running-only || return
+    rm -f -- "$file"
+    return
+  fi
   current=$(status_revision "$snap") || return
   state_name=$(jq -r '.state' <<< "$snap") || return
   head=$(jq -er '.head | select(test("^[a-f0-9]{40}$"))' <<< "$snap") || return
-  if [[ $task == repair ]]; then label=修正; else label=レビュー; fi
   if [[ $revision != "$current" || $state_name != OPEN ]]; then
     body="**自動$label: 対象変更またはPR終了を確認**"
     publish_task_status "$task" "$body" '' existing || return
