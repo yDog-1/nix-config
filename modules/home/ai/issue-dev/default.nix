@@ -64,22 +64,22 @@
   '';
   prQuery = query: pkgs.writeText (baseNameOf query) (builtins.readFile query + builtins.readFile ./support/pr-fields.graphql);
   openPRs = prQuery ./support/open-prs.graphql;
-  jobsFor = repo: [
-    {
-      query = ''repo:${repo} is:issue is:open author:yDog-1 label:"agent:ready"'';
-      command = [(lib.getExe runner) "detect" "issue" repo "{{.Number}}"];
-    }
-    {
-      command = [(lib.getExe runner) "detect-pr" repo];
+  openIssues = pkgs.writeText "open-issues.graphql" (builtins.readFile ./support/open-issues.graphql);
+  jobsFor = repo: let
+    job = command: query: connection: {
+      command = [(lib.getExe runner) command repo];
       graphql = {
-        query_file = "${openPRs}";
-        connection = "repository.pullRequests";
+        query_file = "${query}";
+        inherit connection;
         variables = {
           owner = lib.head (lib.splitString "/" repo);
           name = lib.last (lib.splitString "/" repo);
         };
       };
-    }
+    };
+  in [
+    (job "detect-issue" openIssues "repository.issues")
+    (job "detect-pr" openPRs "repository.pullRequests")
   ];
 in {
   assertions = [
@@ -108,6 +108,7 @@ in {
     "issue-dev/github.sh".source = ./support/github.sh;
     "issue-dev/github.jq".source = ./support/github.jq;
     "issue-dev/issue.graphql".source = ./support/issue.graphql;
+    "issue-dev/issue-dependencies.graphql".source = ./support/issue-dependencies.graphql;
     "issue-dev/pr.graphql".source = prQuery ./support/pr.graphql;
     "issue-dev/pr-comments.graphql".source = ./support/pr-comments.graphql;
   };

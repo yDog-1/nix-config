@@ -25,7 +25,7 @@
     runtime = pkgs.linkFarm "issue-dev-runtime" (map (name: {
       inherit name;
       path = configFile."issue-dev/${name}".source;
-    }) ["issue-dev.sh" "pr-stops.sh" "status.sh" "start-pi.py" "github.sh" "github.jq" "issue.graphql" "pr.graphql" "pr-comments.graphql" "repos"]);
+    }) ["issue-dev.sh" "pr-stops.sh" "status.sh" "start-pi.py" "github.sh" "github.jq" "issue.graphql" "issue-dependencies.graphql" "pr.graphql" "pr-comments.graphql" "repos"]);
   in
     pkgs.runCommand "issue-dev-tests" {
       nativeBuildInputs = [pkgs.bash pkgs.coreutils pkgs.git pkgs.gnugrep pkgs.jq pkgs.python3 pkgs.util-linux];
@@ -58,10 +58,18 @@
       for repo, issue, pr in zip(repos, jobs[::2], jobs[1::2], strict=True):
           runner = issue["command"][0]
           assert Path(runner).is_absolute() and Path(runner).name == "issue-dev", runner
+          issue_query = Path(issue["graphql"]["query_file"])
+          variables = dict(zip(("owner", "name"), repo.split("/"), strict=True))
           assert issue == {
-              "query": f'repo:{repo} is:issue is:open author:yDog-1 label:"agent:ready"',
-              "command": [runner, "detect", "issue", repo, "{{.Number}}"],
+              "command": [runner, "detect-issue", repo],
+              "graphql": {
+                  "query_file": str(issue_query),
+                  "connection": "repository.issues",
+                  "variables": variables,
+              },
           }, issue
+          assert issue_query.is_absolute() and issue_query.is_file(), issue_query
+          assert 'createdBy: "yDog-1", labels: ["agent:ready"]' in issue_query.read_text()
           graphql = pr["graphql"]
           query = Path(graphql["query_file"])
           assert pr == {
@@ -69,7 +77,7 @@
               "graphql": {
                   "query_file": str(query),
                   "connection": "repository.pullRequests",
-                  "variables": dict(zip(("owner", "name"), repo.split("/"), strict=True)),
+                  "variables": variables,
               },
           }, pr
           assert query.is_absolute() and query.is_file(), query

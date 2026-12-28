@@ -21,7 +21,8 @@ export TEST_URL="https://github.com/$TEST_REPO.git"
 export TEST_HEAD_REF="issue-dev/issue-$TEST_ISSUE"
 mkdir -p "$HOME" "$scratch/bin" "$scratch/config"
 support=$(dirname -- "$CONTROLLER")
-cp -- "$support"/{pr-stops.sh,status.sh,start-pi.py} "$scratch/config/"
+cp -- "$support"/{pr-stops.sh,status.sh,start-pi.py,issue-dependencies.graphql} "$scratch/config/"
+cp -- "$support/github.sh" "$scratch/config/github-base.sh"
 export PATH="$scratch/bin:$PATH"
 
 fail() {
@@ -40,6 +41,7 @@ assert_eq() {
 }
 
 cat > "$scratch/config/github.sh" <<'MOCK'
+if [[ -n ${config_dir:-} ]]; then source "$config_dir/github-base.sh"; fi
 issue_snapshot() {
   [[ $# == 1 && $1 == "$TEST_ISSUE" && -f $ISSUE_DEV_CONFIG/issue.json ]] || return 2
   cat "$ISSUE_DEV_CONFIG/issue.json"
@@ -214,6 +216,22 @@ if [[ $# == 3 && $1 == user && $2 == --jq && $3 == .login ]]; then
   exit
 fi
 if [[ ${1:-} == graphql ]]; then
+  if [[ " $* " == *" query=@$ISSUE_DEV_CONFIG/issue-dependencies.graphql "* ]]; then
+    [[ $* == *" -f owner=${TEST_REPO%%/*} -f name=${TEST_REPO#*/} -F number=$TEST_ISSUE" ]] || exit 2
+    [[ ${TEST_DEPENDENCIES_UNAVAILABLE:-0} != 1 ]] || { echo 'private diagnostic' >&2; exit 1; }
+    if [[ -f $TEST_LOG/dependencies-after-checkout.json &&
+          -f $ISSUE_DEV_STATE/worktrees/$TEST_REPO/issue-$TEST_ISSUE/.git ]]; then
+      mv -- "$TEST_LOG/dependencies-after-checkout.json" "$ISSUE_DEV_CONFIG/dependencies.json"
+    fi
+    if [[ -f $ISSUE_DEV_CONFIG/dependencies.json ]]; then
+      cat "$ISSUE_DEV_CONFIG/dependencies.json"
+    else
+      jq -n --arg repo "$TEST_REPO" --argjson number "$TEST_ISSUE" '
+        {data:{repository:{issue:{number:$number,repository:{nameWithOwner:$repo},
+          blockedBy:{nodes:[],totalCount:0,pageInfo:{hasNextPage:false,endCursor:null}}}}}}'
+    fi
+    exit
+  fi
   [[ -f $ISSUE_DEV_CONFIG/pr-node.json && " $* " == *" number=$TEST_PR "* ]] || {
     printf 'unexpected GraphQL request: %s\n' "$*" >&2
     exit 2
@@ -514,6 +532,98 @@ test_issue_gates() {
   count pi 0
 }
 
+test_issue_dependencies() {
+  fixture issue-dependencies
+  local candidate data deps="$ISSUE_DEV_CONFIG/dependencies.json" ready output
+  candidate=$(jq -cn --arg repo "$TEST_REPO" --argjson number "$TEST_ISSUE" \
+    '{number:$number, repository:{nameWithOwner:$repo}}')
+  detect_issue() {
+    timeout 25 bash "$CONTROLLER" detect-issue "$TEST_REPO" <<< "$candidate"
+  }
+  if candidate='{"number":42,"repository":{"nameWithOwner":"elsewhere/widget"}}' detect_issue; then
+    fail 'candidate from another repository accepted'
+  fi
+  count gh 0
+  output=$(TEST_DEPENDENCIES_UNAVAILABLE=1 TEST_LOGIN=someone-else detect_issue 2>&1)
+  [[ $output != *'private diagnostic'* ]] || fail 'API diagnostic leaked'
+  count comment-post 0
+  TEST_DEPENDENCIES_UNAVAILABLE=1 detect_issue
+  TEST_DEPENDENCIES_UNAVAILABLE=1 detect_issue
+  count comment-post 1
+  count comment-patch 0
+
+  data=$(jq -n --arg repo "$TEST_REPO" --argjson number "$TEST_ISSUE" '
+    def ref($repo; $id; $state; $reason):
+      {number:9, id:$id, repository:{nameWithOwner:$repo,id:$repo},
+       url:"https://github.com/\($repo)/issues/9",state:$state,stateReason:$reason};
+    {data:{repository:{issue:{number:$number,repository:{nameWithOwner:$repo},
+      blockedBy:{nodes:[ref("other/repo"; "issue-a"; "OPEN"; null),
+                        ref("other/second"; "issue-b"; "CLOSED"; "NOT_PLANNED")],
+        totalCount:2,pageInfo:{hasNextPage:false,endCursor:"end"}}}}}}')
+  jq . <<< "$data" > "$deps"
+  detect_issue
+  detect_issue
+  count hc 0
+  count pi 0
+  count comments 1
+  count comment-patch 1
+  jq -e '.body | contains("<https://github.com/other/repo/issues/9>") and
+    contains("<https://github.com/other/second/issues/9>")' "$TEST_LOG/comments.jsonl" >/dev/null
+
+  ready=$(jq '.data.repository.issue.blockedBy.nodes[] |= (.state = "CLOSED" | .stateReason = "COMPLETED")' <<< "$data")
+  jq '.data.repository.issue.blockedBy.pageInfo.hasNextPage = true' <<< "$ready" > "$deps"
+  detect_issue
+  count hc 0
+  count comment-patch 2
+  [[ ! -e $(issue_job)/$(event_digest initial).event ]] || fail 'waiting consumed a journal attempt'
+
+  # Discovery sees all prerequisites completed; one reopens after checkout.
+  jq '.data.repository.issue.blockedBy.nodes[0] |= (.state = "OPEN" | .stateReason = "REOPENED")' \
+    <<< "$ready" > "$TEST_LOG/dependencies-after-checkout.json"
+  jq . <<< "$ready" > "$deps"
+  detect_issue
+  count hc 1
+  count pi 0
+  [[ ! -e $(issue_job)/$(event_digest initial).event ]] || fail 'dependency race consumed a journal attempt'
+  assert_eq "$base" "$(git -C "$(worktree "issue-$TEST_ISSUE")" rev-parse HEAD)" 'checkout before prerequisite completes'
+
+  # GitHub merges the prerequisite into main and marks it completed again.
+  local prerequisite_head
+  seed switch -q --detach "$base"
+  printf '%s\n' 'Prerequisite implementation' > "$TEST_SEED/prerequisite.txt"
+  seed add prerequisite.txt
+  seed commit -qm 'Merge prerequisite implementation'
+  prerequisite_head=$(seed rev-parse HEAD)
+  seed push -q "$TEST_URL" "$prerequisite_head:refs/heads/main"
+  jq . <<< "$ready" > "$deps"
+
+  # Do not start on the stale checkout while a local edit prevents updating it.
+  local tree
+  tree=$(worktree "issue-$TEST_ISSUE")
+  printf '%s\n' 'Keep this local edit' > "$tree/local-edit.txt"
+  detect_issue
+  count hc 2
+  count pi 0
+  [[ ! -e $(issue_job)/$(event_digest initial).event ]] || fail 'stale checkout wait consumed a journal attempt'
+  assert_eq "$base" "$(git -C "$tree" rev-parse HEAD)" 'dirty checkout still at old base'
+  assert_eq 'Keep this local edit' "$(<"$tree/local-edit.txt")" 'local edit preserved'
+  count comments 1
+  jq -e '.body | contains("自動初回実装: worktreeの更新待ち")' "$TEST_LOG/comments.jsonl" >/dev/null
+  rm -- "$tree/local-edit.txt"
+
+  issue_snapshot_file true true
+  mv -- "$ISSUE_DEV_CONFIG/issue.json" "$TEST_LOG/issue-after-pi.json"
+  issue_snapshot_file true false
+  TEST_LIVE_STATUS=1 detect_issue
+  detect_issue
+  reconcile_ok
+  count hc 3
+  count pi 1
+  assert_pi_worktree 0 "issue-$TEST_ISSUE" "$prerequisite_head"
+  count comments 1
+  jq -e '.body | contains("自動初回実装: 完了")' "$TEST_LOG/comments.jsonl" >/dev/null
+}
+
 test_issue_repeat_and_lock() {
   fixture issue-repeat-and-lock
   local first i
@@ -572,9 +682,11 @@ test_issue_no_pr_requires_retry() {
   append_issue_comment yDog-1 Bot "$notice_time" "<!-- issue-dev:blocked:$first_nonce -->"
   append_issue_comment yDog-1 User "$notice_time" '/agent retry'
 
-  # No Search results or issue number are passed to reconciliation.
+  # No discovery results or issue number are passed to reconciliation.
+  local gh_before
+  gh_before=$(jq -s length "$TEST_LOG/gh.jsonl")
   reconcile_ok
-  count gh 0
+  count gh "$gh_before"
   count comment-post 1
   assert_retry_notice "$first_nonce"
   append_issue_comment outsider User "$notice_time" '/agent retry'
@@ -1668,7 +1780,7 @@ failed=0
 for test in test_live_issue_status test_live_review_status test_live_start_retries_notification_only \
   test_live_status_overflows_pr_comments test_live_review_stop test_live_repair_revision_change \
   test_live_review_unmanaged test_status_without_exec \
-  test_issue_gates test_issue_repeat_and_lock test_issue_no_pr_requires_retry \
+  test_issue_gates test_issue_dependencies test_issue_repeat_and_lock test_issue_no_pr_requires_retry \
   test_issue_pr_confirmed_while_open test_issue_unverified_pr_requires_retry \
   test_issue_retry_comment_api_failures test_issue_comment_retry_through_pr_review test_pr_ci_and_review \
   test_pr_discovery_and_stale_worker test_repair_with_stale_pr_base test_repair_ref_moved_before_fetch \

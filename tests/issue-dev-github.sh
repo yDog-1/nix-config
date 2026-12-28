@@ -177,6 +177,41 @@ issue_snapshot 42 | jq -e '.hasPR' >/dev/null
 fixture=$(jq '.data.repository.issue.closedByPullRequestsReferences.nodes[0].state = "CLOSED"' <<< "$fixture")
 issue_snapshot 42 | jq -e '.hasPR | not' >/dev/null
 
+empty=$(jq -cn '{data:{repository:{issue:{number:42,repository:{nameWithOwner:"yDog-1/widget"},
+  blockedBy:{nodes:[],totalCount:0,pageInfo:{hasNextPage:false,endCursor:null}}}}}}')
+fixture=$empty
+issue_dependencies 42 | jq -e '.ready and .complete and .links == []' >/dev/null
+fixture=$(jq '.data.repository.issue |= (.parent = {state:"OPEN"} | .subIssues = {nodes:[{state:"OPEN"}]})' <<< "$empty")
+issue_dependencies 42 | jq -e '.ready and .complete' >/dev/null
+for mutation in 'del(.blockedBy)' 'del(.blockedBy.nodes)' '.blockedBy.nodes = null' \
+  '.blockedBy.totalCount = 1' 'del(.blockedBy.totalCount)' 'del(.blockedBy.pageInfo.hasNextPage)' \
+  'del(.blockedBy.pageInfo.endCursor)' '.blockedBy.nodes = [null]'; do
+  fixture=$(jq ".data.repository.issue |= ($mutation)" <<< "$empty")
+  issue_dependencies 42 | jq -e '.ready == false and .complete == false' >/dev/null
+done
+complete=$(jq '.data.repository.issue.blockedBy |= (.totalCount = 1 | .pageInfo.endCursor="end" | .nodes =
+  [{id:"issue-a",number:42,repository:{id:"repo-a",nameWithOwner:"other/repo"},
+    url:"https://github.com/other/repo/issues/42",state:"CLOSED",stateReason:"COMPLETED"}])' <<< "$empty")
+fixture=$complete
+issue_dependencies 42 | jq -e '.ready and .complete and .links == []' >/dev/null
+for reason in NOT_PLANNED DUPLICATE; do
+  fixture=$(jq --arg reason "$reason" '.data.repository.issue.blockedBy.nodes[0].stateReason = $reason' <<< "$complete")
+  issue_dependencies 42 | jq -e '(.ready | not) and .complete and (.links | length == 1)' >/dev/null
+done
+for mutation in 'del(.nodes[0].repository.id)' 'del(.nodes[0].stateReason)' 'del(.nodes[0].state)' \
+  '.nodes[0].url = "https://elsewhere.example"' '.nodes += [.nodes[0]] | .totalCount = 2'; do
+  fixture=$(jq ".data.repository.issue.blockedBy |= ($mutation)" <<< "$complete")
+  issue_dependencies 42 | jq -e '.ready == false and .complete == false' >/dev/null
+done
+for mutation in '.errors = [{message:"not authorized"}]' '.data.repository.issue = null' \
+  '.data.repository.issue.number = 41' '.data.repository.issue.repository.nameWithOwner = "other/repo"'; do
+  fixture=$(jq "$mutation" <<< "$complete")
+  if output=$(issue_dependencies 42 2>&1) || [[ -n $output ]]; then
+    printf 'FAIL: dependency response not rejected: %s\n' "$mutation" >&2
+    exit 1
+  fi
+done
+
 pages=$(jq -n '[
   [{id:267875,created_at:"2026-01-02T03:04:05Z",updated_at:"2026-01-02T03:04:05Z",
     body:"first\ncomment",author_association:"OWNER",user:{type:"User",login:"yDog-1",id:123}}],

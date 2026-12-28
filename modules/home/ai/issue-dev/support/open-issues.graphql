@@ -1,0 +1,21 @@
+query OpenIssues($owner: String!, $name: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    issues(
+      first: 20
+      after: $cursor
+      states: OPEN
+      filterBy: { createdBy: "yDog-1", labels: ["agent:ready"] }
+    ) {
+      nodes {
+        number
+        repository {
+          nameWithOwner
+        }
+      }
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
+    }
+  }
+}

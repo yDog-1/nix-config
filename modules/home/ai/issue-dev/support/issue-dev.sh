@@ -90,6 +90,30 @@ issue_needs_pr() {
   jq -e '.eligible == true and .hasPR == false' <<< "$1" >/dev/null
 }
 
+# Hold the initial job lock while checking and publishing so concurrent
+# detectors/workers cannot post the same waiting comment twice.
+initial_dependencies_ready() {
+  local dependencies reason links=''
+  if ! dependencies=$(issue_dependencies "$number"); then
+    reason='GitHubで前提Issueを取得できませんでした。'
+  elif jq -e '.ready == true' <<< "$dependencies" >/dev/null; then
+    return 0
+  else
+    if jq -e '.complete == true' <<< "$dependencies" >/dev/null; then
+      reason='完了（CLOSED / COMPLETED）していない前提Issueがあります。'
+    else
+      reason='前提Issueの一覧が不完全なため、すべての完了を確認できませんでした。'
+    fi
+    links=$(jq -r '.links[] | "- <\(.)>"' <<< "$dependencies") || links=''
+  fi
+  log "$repo Issue #$number: $reason"
+  local body='**自動初回実装: 前提Issueの確認待ち**'$'\n\n'"$reason"
+  if [[ -n $links ]]; then body+=$'\n\n'"$links"; fi
+  publish_task_status initial "$body" '' create initial-wait ||
+    log "$repo Issue #$number: dependency wait notification deferred"
+  return 1
+}
+
 block_initial() {
   local nonce
   nonce=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n') || return
@@ -331,41 +355,49 @@ fetch_tree_refs() {
   fi
 }
 
+# Status 3 means an unstarted initial checkout cannot safely include the base yet.
 prepare_tree() {
   local local_head
   tree=$(worktree_path "$role" "$id")
   if [[ ! -f $job/owned ]]; then
-    [[ ! -e $tree && ! -L $tree ]]
+    [[ ! -e $tree && ! -L $tree ]] || return 1
     if [[ $role == issue ]] && git_local -C "$clone" show-ref --verify --quiet "refs/heads/$branch"; then
       log "$repo already has $branch; refusing to adopt it"
       return 1
     fi
-    touch "$job/owned"
+    touch "$job/owned" || return
   fi
   if [[ ! -e $tree && ! -L $tree ]]; then
-    mkdir -p "$(dirname "$tree")"
+    mkdir -p "$(dirname "$tree")" || return
     if [[ $role == pr ]]; then
-      git_local -C "$clone" worktree add --detach "$tree" "$target"
+      git_local -C "$clone" worktree add --detach "$tree" "$target" || return
     elif git_local -C "$clone" show-ref --verify --quiet "refs/heads/$branch"; then
-      git_local -C "$clone" worktree add "$tree" "$branch"
+      git_local -C "$clone" worktree add "$tree" "$branch" || return
     else
-      git_local -C "$clone" worktree add -b "$branch" "$tree" "$target"
+      git_local -C "$clone" worktree add -b "$branch" "$tree" "$target" || return
     fi
   fi
-  owned_tree "$job" "$tree"
-  local_head=$(git_local -C "$tree" rev-parse HEAD)
+  owned_tree "$job" "$tree" || return
+  local_head=$(git_local -C "$tree" rev-parse HEAD) || return
   if [[ $role == pr ]]; then
-    [[ -z $(git_local -C "$tree" branch --show-current) ]]
+    [[ -z $(git_local -C "$tree" branch --show-current) ]] || return 1
     if [[ $local_head != "$target" ]]; then
       clean_tree "$tree" || { log "review worktree is not clean: $tree"; return 1; }
-      git_local -C "$tree" switch --detach "$target"
+      git_local -C "$tree" switch --detach "$target" || return
     fi
     clean_tree "$tree" || { log "review worktree is not clean: $tree"; return 1; }
   else
-    [[ $(git_local -C "$tree" symbolic-ref --short HEAD) == "$branch" ]]
+    [[ $(git_local -C "$tree" symbolic-ref --short HEAD) == "$branch" ]] || return 1
     if [[ $kind == pr ]] && ! git_local -C "$tree" merge-base --is-ancestor "$target" "$local_head"; then
       clean_tree "$tree" || { log "implementation worktree is not clean: $tree"; return 1; }
       git_local -C "$tree" merge --ff-only "$target"
+    elif [[ $kind == issue && ! -e $record ]] &&
+      ! git_local -C "$tree" merge-base --is-ancestor "$target" "$local_head"; then
+      # A dependency wait can leave a checkout but no initial attempt. Do not
+      # start on a stale base, and do not overwrite local work to update it.
+      clean_tree "$tree" &&
+        git_local -C "$tree" merge-base --is-ancestor "$local_head" "$target" &&
+        git_local -C "$tree" merge --ff-only "$target" || return 3
     fi
   fi
 }
@@ -573,18 +605,36 @@ run_event() {
     fi
     return 0
   fi
-  local branch="issue-dev/issue-$id" base head base_head target fetch_status=0 fetch_log fetch_output=''
+  local branch="issue-dev/issue-$id" base head base_head target fetch_status=0 prepare_status=0 fetch_log fetch_output=''
   if [[ $kind == pr ]]; then
     head=$(jq -er '.head | select(test("^[a-f0-9]{40}$"))' <<< "$snap")
-    # Buffer diagnostics until we know whether this preflight counts as an attempt.
-    fetch_log=$(mktemp "$job/.fetch.XXXXXX")
-    fetch_tree_refs > "$fetch_log" 2>&1 || fetch_status=$?
-    fetch_output=$(<"$fetch_log")
-    rm -f -- "$fetch_log"
-    # No worktree or attempt changes on a revision race. Other preparation
-    # failures still count toward the existing retry limit.
-    if ((fetch_status == 2)); then
-      printf '%s\n' "$fetch_output" >&2
+  fi
+  # Buffer diagnostics until we know whether this preflight counts as an attempt.
+  fetch_log=$(mktemp "$job/.fetch.XXXXXX")
+  fetch_tree_refs > "$fetch_log" 2>&1 || fetch_status=$?
+  if [[ $kind == issue ]] && ((fetch_status == 0)); then
+    prepare_tree >> "$fetch_log" 2>&1 || prepare_status=$?
+  fi
+  fetch_output=$(<"$fetch_log")
+  rm -f -- "$fetch_log"
+  if [[ $kind == pr ]] && ((fetch_status == 2)); then
+    printf '%s\n' "$fetch_output" >&2
+    return 0
+  fi
+  if [[ $kind == issue ]]; then
+    # Checkout can take time. Verify eligibility and dependencies again while
+    # holding the job lock, before journaling an attempt or executing Pi.
+    local fresh
+    fresh=$(issue_snapshot "$number") || return 1
+    issue_needs_pr "$fresh" || return 0
+    [[ $(jq -r '.base' <<< "$fresh") == "$(jq -r '.base' <<< "$snap")" ]] || return 0
+    initial_dependencies_ready || return 0
+    [[ -f $state/enabled ]] || return 0
+    if ((prepare_status == 3)); then
+      local reason='未試行のworktreeに最新ベースが含まれず、安全にfast-forwardできません。既存の作業は保持しました。'
+      log "$repo Issue #$number: $reason"
+      publish_task_status initial "**自動初回実装: worktreeの更新待ち**"$'\n\n'"$reason" '' create initial-wait ||
+        log "$repo Issue #$number: worktree wait notification deferred"
       return 0
     fi
   fi
@@ -606,8 +656,8 @@ run_event() {
   log "$repo $role#$id event ${event:0:12} attempt $attempts"
   if [[ -n $fetch_output ]]; then printf '%s\n' "$fetch_output" >&2; fi
   ((fetch_status == 0)) || return "$fetch_status"
-  if [[ $kind == issue ]]; then fetch_tree_refs; fi
-  prepare_tree
+  ((prepare_status == 0)) || return "$prepare_status"
+  if [[ $kind == pr ]]; then prepare_tree; fi
 
   local prompt role_prompt session sessions pi_path
   session="${repo//\//-}-$role-$id"
@@ -715,9 +765,14 @@ case ${1:-} in
     allowed "$repo" || { log 'repository is not allowed'; exit 2; }
     reap
     ;;
-  detect-pr|detect|run)
+  detect-issue|detect-pr|detect|run)
     action=$1 rc=0
-    if [[ $action == detect-pr ]]; then
+    if [[ $action == detect-issue ]]; then
+      repo=${2:-} kind=issue
+      allowed "$repo" || { log 'repository is not allowed'; exit 2; }
+      number=$(issue_candidate_number) && valid_number "$number" || { log "invalid Issue candidate for $repo"; exit 2; }
+      select_event || rc=$?
+    elif [[ $action == detect-pr ]]; then
       repo=${2:-} kind=pr
       allowed "$repo" || { log 'repository is not allowed'; exit 2; }
       candidate=$(pr_candidate_snapshot) || { log "invalid or incomplete PR candidate for $repo"; exit 2; }
@@ -737,7 +792,13 @@ case ${1:-} in
       run_event "${5:-}" "${6:-}" "${7:-}"
     else
       mkdir -p "$job"
-      flock -n "$job/lock" true || exit 0
+      if [[ $kind == issue ]]; then
+        (
+          flock -n 9 && pending issue "$number" initial && initial_dependencies_ready
+        ) 9>"$job/lock" || exit 0
+      else
+        flock -n "$job/lock" true || exit 0
+      fi
       name=$(digest "$repo/$role#$id")
       repo_dir
       hc run --bg --rm --no-parent --no-notify --name "id-${name:0:24}" --cwd "$clone" \
@@ -745,5 +806,5 @@ case ${1:-} in
         -- "$launcher" run "$kind" "$repo" "$number" "$role" "$id" "$dispatch"
     fi
     ;;
-  *) log 'usage: issue-dev retry-issue OWNER/REPO NUMBER; issue-dev detect-pr OWNER/REPO < node.json; issue-dev detect|run issue|pr OWNER/REPO NUMBER; issue-dev reap OWNER/REPO'; exit 2 ;;
+  *) log 'usage: issue-dev retry-issue OWNER/REPO NUMBER; issue-dev detect-issue|detect-pr OWNER/REPO < node.json; issue-dev detect|run issue|pr OWNER/REPO NUMBER; issue-dev reap OWNER/REPO'; exit 2 ;;
 esac
