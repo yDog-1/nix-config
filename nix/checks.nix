@@ -20,6 +20,69 @@
       touch "$out"
     '';
 
+  issue-dev = let
+    inherit (self.homeConfigurations.ydog-1.config.xdg) configFile;
+    runtime = pkgs.linkFarm "issue-dev-runtime" (map (name: {
+      inherit name;
+      path = configFile."issue-dev/${name}".source;
+    }) ["issue-dev.sh" "github.sh" "github.jq" "issue.graphql" "pr.graphql" "repos"]);
+  in
+    pkgs.runCommand "issue-dev-tests" {
+      nativeBuildInputs = [pkgs.bash pkgs.coreutils pkgs.git pkgs.gnugrep pkgs.jq pkgs.python3 pkgs.util-linux];
+      CONTROLLER = "${runtime}/issue-dev.sh";
+      SNAPSHOT_CONFIG = runtime;
+    } ''
+      GH_TOKEN= python3 - "${runtime}" "${configFile."ghron/config.toml".source}" <<'PY'
+      import subprocess
+      import sys
+      import tomllib
+      from pathlib import Path
+
+      runtime = Path(sys.argv[1])
+      repos = (runtime / "repos").read_text().splitlines()
+      config_path = Path(sys.argv[2])
+      config = tomllib.loads(config_path.read_text())
+      # ghron parses the configuration and GraphQL documents before checking for a token.
+      startup = subprocess.run(
+          ["${pkgs.lib.getExe inputs.ghron.packages.${system}.ghron}", "--once", "--dry-run", "--config", config_path],
+          capture_output=True,
+          text=True,
+      )
+      assert (startup.returncode, startup.stderr.strip()) == (1, "ghron: GH_TOKEN is required"), startup
+      jobs = config["jobs"]
+      assert repos and len(jobs) == 2 * len(repos), (repos, jobs)
+      single_pr = (runtime / "pr.graphql").read_text()
+      spread = "...IssueDevPullRequest"
+      fragment = "fragment IssueDevPullRequest on PullRequest"
+      assert spread in single_pr and fragment in single_pr
+      for repo, issue, pr in zip(repos, jobs[::2], jobs[1::2], strict=True):
+          runner = issue["command"][0]
+          assert Path(runner).is_absolute() and Path(runner).name == "issue-dev", runner
+          assert issue == {
+              "query": f'repo:{repo} is:issue is:open author:yDog-1 label:"agent:ready"',
+              "command": [runner, "detect", "issue", repo, "{{.Number}}"],
+          }, issue
+          graphql = pr["graphql"]
+          query = Path(graphql["query_file"])
+          assert pr == {
+              "command": [runner, "detect-pr", repo],
+              "graphql": {
+                  "query_file": str(query),
+                  "connection": "repository.pullRequests",
+                  "variables": dict(zip(("owner", "name"), repo.split("/"), strict=True)),
+              },
+          }, pr
+          assert query.is_absolute() and query.is_file(), query
+          batch = query.read_text()
+          assert spread in batch and fragment in batch
+          assert batch.partition(fragment)[2] == single_pr.partition(fragment)[2], query
+      print("issue-dev generated repository config and PR queries passed")
+      PY
+      bash ${../tests/issue-dev-github.sh}
+      bash ${../tests/issue-dev.sh}
+      touch "$out"
+    '';
+
   sheldon-sync =
     pkgs.runCommand "sheldon-sync-tests" {
       nativeBuildInputs = [pkgs.bash pkgs.coreutils pkgs.diffutils];

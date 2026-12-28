@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+config_dir=${SNAPSHOT_CONFIG:-$root/modules/home/ai/issue-dev/support}
+repo=yDog-1/widget
+source "$config_dir/github.sh"
+
+gh() {
+  if [[ -v post_calls ]]; then
+    ((post_calls += 1))
+    [[ $# == 6 && $1 == api && $2 == --method && $3 == POST &&
+       $4 == repos/yDog-1/widget/issues/42/comments && $5 == -f && $6 == "body=$body" ]] || return 2
+    printf 'private comment response\n'
+    printf 'private diagnostic\n' >&2
+    return "$post_status"
+  fi
+  if [[ $# == 4 && $1 == api && $2 == --paginate && $3 == --slurp &&
+        $4 == repos/yDog-1/widget/issues/42/comments ]]; then
+    printf '%s\n' "$fixture"
+    if ((list_status)); then printf 'private diagnostic\n' >&2; fi
+    return "$list_status"
+  fi
+  [[ $1 == api && $2 == graphql && $3 == -F && $4 == query=@* ]] || return 2
+  [[ -s ${4#query=@} ]] || return 2
+  printf '%s\n' "$fixture"
+}
+
+assert_pr() {
+  local scenario=$1 output candidate
+  output=$(pr_snapshot 87) || { printf 'FAIL [%s]: snapshot failed\n' "$scenario" >&2; exit 1; }
+  jq -e ".number == 87 and ($2)" <<< "$output" >/dev/null || {
+    printf 'FAIL [%s]: %s\n' "$scenario" "$output" >&2
+    exit 1
+  }
+  candidate=$(jq -c '.data.repository.pullRequest' <<< "$fixture" | pr_candidate_snapshot) || {
+    printf 'FAIL [%s]: raw candidate snapshot failed\n' "$scenario" >&2
+    exit 1
+  }
+  jq -e --argjson fresh "$output" '. == $fresh' <<< "$candidate" >/dev/null || {
+    printf 'FAIL [%s]: candidate %s differs from fresh snapshot %s\n' "$scenario" "$candidate" "$output" >&2
+    exit 1
+  }
+}
+
+pr=$(jq -n '
+  def conn($nodes): {pageInfo:{hasNextPage:false},nodes:$nodes};
+  def owner: {__typename:"User",login:"yDog-1"};
+  ("a" * 40) as $head |
+  {data:{repository:{defaultBranchRef:{name:"main"},pullRequest:{
+    number:87,repository:{nameWithOwner:"yDog-1/widget",defaultBranchRef:{name:"main"}},
+    author:owner,state:"OPEN",isDraft:false,headRefOid:$head,
+    headRefName:"issue-dev/issue-42",baseRefName:"main",baseRefOid:("b" * 40),
+    headRepository:{nameWithOwner:"yDog-1/widget"},mergeable:"MERGEABLE",mergeStateStatus:"CLEAN",reviewDecision:null,
+    labels:conn([]), closingIssuesReferences:conn([{number:42,state:"OPEN",author:owner,repository:{nameWithOwner:"yDog-1/widget"}}]),
+    commits:{nodes:[{commit:{oid:$head,committedDate:"2026-01-01T00:00:00Z",statusCheckRollup:{
+      state:"SUCCESS",contexts:conn([{__typename:"CheckRun",status:"COMPLETED",conclusion:"SUCCESS"}])}}}]},
+    comments:conn([]), reviewThreads:conn([])
+  }}}}')
+
+fixture=$pr
+assert_pr 'managed PR ready' '.trusted and .issue == 42 and .linkedIssue == 42 and .issueState == "OPEN" and .mergeReady and .repair == null and .review != null'
+original_review=$(pr_snapshot 87 | jq -r .review)
+fixture=$(jq '.data.repository.pullRequest.headRepository.nameWithOwner = "elsewhere/widget" |
+  .data.repository.pullRequest.labels.nodes = [{name:"agent:review"}]' <<< "$pr")
+assert_pr 'fork cannot opt into trusted review' '(.trusted | not) and .review == null and (.mergeReady | not)'
+fixture=$(jq '.data.repository.pullRequest.closingIssuesReferences.nodes[0].state = "CLOSED"' <<< "$pr")
+assert_pr 'closed linked issue blocks merge' '.issueState == "CLOSED" and (.mergeReady | not)'
+fixture=$(jq '.data.repository.pullRequest |= (.headRefName = "manual-branch" | .labels.nodes = [{name:"agent:review"}])' <<< "$pr")
+assert_pr 'opt-in PR has context but no managed issue' '.trusted and .linkedIssue == 42 and .issue == null'
+fixture=$(jq '.data.repository.pullRequest.closingIssuesReferences.nodes |= (. + [.[0] | .number = 43])' <<< "$fixture")
+assert_pr 'opt-in PR with ambiguous closing references has no issue context' '.trusted and .linkedIssue == null and .issue == null'
+
+feedback=$(jq '.data.repository.pullRequest.reviewThreads.nodes = [{id:"t",isResolved:false,comments:{
+  pageInfo:{hasNextPage:false},nodes:[{id:"c",body:"<!-- issue-dev:review -->\nHandle empty input",createdAt:"2026-01-02T00:00:00Z",
+  lastEditedAt:null,isMinimized:false,state:"SUBMITTED",author:{__typename:"User",login:"yDog-1"},replyTo:null}]
+}}]' <<< "$pr")
+fixture=$feedback
+assert_pr 'unanswered feedback' '.repair != null and (.mergeReady | not)'
+[[ $(pr_snapshot 87 | jq -r .review) == "$original_review" ]]
+
+answered=$(jq '.data.repository.pullRequest |= (
+  .headRefOid = ("c" * 40) | .commits.nodes[0].commit |= (.oid = ("c" * 40) | .committedDate = "2026-01-03T00:00:00Z") |
+  .reviewThreads.nodes[0].comments.nodes |= (. + [.[0] | .id="reply" | .createdAt="2026-01-04T00:00:00Z" |
+    .replyTo={id:"c"} | .body="<!-- issue-dev:implementation --> Fixed on the new head"])
+)' <<< "$feedback")
+fixture=$answered
+assert_pr 'answered feedback needs re-review, not a second repair' '.repair == null and .review != null and (.mergeReady | not)'
+
+fixture=$(jq '.data.repository.pullRequest.reviewThreads.nodes[0].comments.nodes[1].author.login = "someone-else"' <<< "$answered")
+assert_pr 'untrusted reply cannot retire trusted feedback' '.repair != null'
+fixture=$(jq '.data.repository.pullRequest.reviewThreads.nodes[0].comments.nodes |= (. + [.[0] | .id="later" |
+  .replyTo={id:"c"} | .createdAt="2026-01-05T00:00:00Z" | .body="Please also handle whitespace"])' <<< "$answered")
+assert_pr 'new feedback after reply can request repair' '.repair != null'
+
+fixture=$(jq '.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup = null' <<< "$feedback")
+assert_pr 'comment-only repair with no CI' '.repair != null and .review == null and (.mergeReady | not)'
+fixture=$(jq '.data.repository.pullRequest.mergeStateStatus = "BEHIND"' <<< "$pr")
+assert_pr 'required base update needs repair' '.repair != null and .review == null and (.mergeReady | not)'
+fixture=$(jq '.data.repository.pullRequest.isDraft = true' <<< "$feedback")
+assert_pr 'draft feedback is not an implicit repair request' '.repair == null and .review == null and (.mergeReady | not)'
+fixture=$(jq '.data.repository.pullRequest |= (.isDraft = true | .comments.nodes = [
+  {id:"fix",body:"/agent fix",createdAt:"2026-01-03T00:00:00Z",lastEditedAt:null,isMinimized:false,
+   author:{__typename:"User",login:"yDog-1"}}])' <<< "$pr")
+assert_pr 'draft can opt into repair' '.repair != null and .review == null and (.mergeReady | not)'
+
+fixture=$(jq '.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup |=
+  (.state="FAILURE" | .contexts.nodes[0].conclusion="FAILURE")' <<< "$pr")
+assert_pr 'terminal CI failure' '.repair != null and .review == null and (.mergeReady | not)'
+first_failure=$(pr_snapshot 87 | jq -r .repair)
+fixture=$(jq '.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[0].id = "rerun"' <<< "$fixture")
+[[ $(pr_snapshot 87 | jq -r .repair) == "$first_failure" ]]
+fixture=$(jq '.data.repository.pullRequest.isDraft = true' <<< "$fixture")
+assert_pr 'draft failing CI is not an implicit repair request' '.repair == null and .review == null and (.mergeReady | not)'
+
+assert_unavailable() {
+  local output
+  if output=$(pr_snapshot 87 2>&1) || [[ -n $output ]]; then
+    printf 'FAIL: expected a silent snapshot failure\n' >&2
+    exit 1
+  fi
+}
+fixture=$(jq '.data.repository.pullRequest.reviewThreads.pageInfo.hasNextPage = true' <<< "$pr")
+assert_unavailable
+fixture=$(jq '.errors = [{message:"private API error"}]' <<< "$pr")
+assert_unavailable
+for mutation in 'del(.repository)' 'del(.repository.defaultBranchRef)' '.repository.nameWithOwner = "elsewhere/widget"' 'del(.number)'; do
+  fixture=$(jq ".data.repository.pullRequest |= ($mutation)" <<< "$pr")
+  assert_unavailable
+done
+
+node=$(jq -c '.data.repository.pullRequest' <<< "$pr")
+assert_bad_candidate() {
+  local scenario=$1 output
+  if output=$(pr_candidate_snapshot <<< "$2" 2>/dev/null) || [[ -n $output ]]; then
+    printf 'FAIL [%s]: expected candidate rejection, got <%s>\n' "$scenario" "$output" >&2
+    exit 1
+  fi
+}
+assert_bad_candidate 'invalid JSON' '{'
+assert_bad_candidate 'two nodes' "$node"$'\n'"$node"
+assert_bad_candidate 'response envelope instead of a node' "$pr"
+for mutation in 'del(.number)' '.number = "87"' '.number = 1.5' '.number = 0' '.number = -1' \
+  '.number = 10000000000' '.state = "MERGED"' '.state = "CLOSED"' \
+  'del(.repository)' 'del(.repository.defaultBranchRef)' '.repository.nameWithOwner = "elsewhere/widget"' \
+  '.reviewThreads.pageInfo.hasNextPage = true'; do
+  assert_bad_candidate "$mutation" "$(jq -c "$mutation" <<< "$node")"
+done
+for number in 1 9999999999; do
+  jq -c --argjson number "$number" '.number = $number' <<< "$node" | pr_candidate_snapshot |
+    jq -e --argjson number "$number" '.number == $number' >/dev/null || {
+      printf 'FAIL: rejected valid candidate number %s\n' "$number" >&2
+      exit 1
+    }
+done
+
+fixture=$(jq -n '
+  def conn($nodes): {pageInfo:{hasNextPage:false},nodes:$nodes};
+  {data:{repository:{defaultBranchRef:{name:"main"}, issue:{state:"OPEN",author:{__typename:"User",login:"ydog-1"},
+    labels:conn([{name:"agent:ready"}]),closedByPullRequestsReferences:conn([{state:"OPEN"}])},
+    branchPRs:conn([{number:87,state:"MERGED",headRefName:"issue-dev/issue-42",baseRefName:"main",
+      headRepository:{nameWithOwner:"yDog-1/widget"},author:{__typename:"User",login:"ydog-1"}}])}}}')
+issue_snapshot 42 | jq -e '.eligible and .hasPR and .base == "main"' >/dev/null
+[[ $(merged_pr_for_issue 42) == 87 && -z $(merged_pr_for_issue 43) ]]
+fixture=$(jq '.data.repository.branchPRs.nodes = []' <<< "$fixture")
+issue_snapshot 42 | jq -e '.hasPR' >/dev/null
+fixture=$(jq '.data.repository.issue.closedByPullRequestsReferences.nodes[0].state = "CLOSED"' <<< "$fixture")
+issue_snapshot 42 | jq -e '.hasPR | not' >/dev/null
+
+pages=$(jq -n '[
+  [{id:267875,created_at:"2026-01-02T03:04:05Z",updated_at:"2026-01-02T03:04:05Z",
+    body:"first\ncomment",author_association:"OWNER",user:{type:"User",login:"yDog-1",id:123}}],
+  [{id:267876,created_at:"2026-01-02T03:04:06Z",updated_at:"2026-01-02T03:04:06Z",body:"",user:null},
+   {id:267877,created_at:"2026-01-02T03:04:07Z",updated_at:"2026-01-02T03:04:08Z",
+    body:"edited bot comment",user:{type:"Bot",login:"widget[bot]"}}]
+]')
+list_status=0
+fixture=$pages
+output=$(issue_comments 42) || { printf 'FAIL: valid comment pages rejected\n' >&2; exit 1; }
+[[ $output == "$(jq -c '.[0] + .[1]' <<< "$pages")" ]]
+fixture='[[]]'
+[[ $(issue_comments 42) == '[]' ]]
+
+assert_comments_unavailable() {
+  local output
+  if output=$(issue_comments 42 2>&1) || [[ -n $output ]]; then
+    printf 'FAIL [%s]: expected silent issue comments failure, got <%s>\n' "$1" "$output" >&2
+    exit 1
+  fi
+}
+for fixture in '' '[]' '[[{' '[[]] [[]]' '{"message":"private API error"}' '[[],null]'; do
+  assert_comments_unavailable "invalid pages: $fixture"
+done
+for mutation in '. = null' 'del(.id)' '.id = 0' '.id = -1' '.id = 1.5' '.id = "267877"' '.id = 267875' \
+  '.created_at = null' '.created_at = "yesterday"' '.created_at = "2026-02-30T03:04:07Z"' \
+  'del(.updated_at)' '.updated_at = 42' '.updated_at = "yesterday"' '.updated_at = "2026-02-30T03:04:08Z"' \
+  'del(.body)' '.body = 42' 'del(.user)' '.user = "widget[bot]"' '.user = {}' \
+  '.user.type = null' '.user.login = 42'; do
+  fixture=$(jq ".[1][1] |= ($mutation)" <<< "$pages")
+  assert_comments_unavailable "$mutation"
+done
+fixture=$pages
+list_status=23
+assert_comments_unavailable 'failed request after receiving valid pages'
+
+body=$'@comment.txt\nwith spaces, = signs, and trailing newlines\n\n'
+for post_status in 0 23; do
+  actual_status=0
+  output=$(
+    post_calls=0 status=0
+    post_issue_comment 42 "$body" 2>&1 || status=$?
+    [[ $post_calls == 1 ]] || exit 99
+    exit "$status"
+  ) || actual_status=$?
+  if [[ $actual_status != "$post_status" || -n $output ]]; then
+    printf 'FAIL: expected one silent POST returning %s, got %s and <%s>\n' "$post_status" "$actual_status" "$output" >&2
+    exit 1
+  fi
+done
+
+printf 'issue-dev GitHub snapshots and comments passed\n'

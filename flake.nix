@@ -51,6 +51,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     llm-agents.url = "github:numtide/llm-agents.nix";
+    ghron.url = "github:yDog-1/ghron/main";
     layat = {
       url = "github:yasunori0418/layat";
       inputs.nixpkgs.follows = "nixpkgs";

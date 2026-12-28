@@ -1,0 +1,566 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+config_dir=${ISSUE_DEV_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/issue-dev}
+state=${ISSUE_DEV_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/issue-dev}
+launcher=${ISSUE_DEV_LAUNCHER:-issue-dev}
+readonly attempt_limit=3
+export GH_HOST=github.com GH_PROMPT_DISABLED=1 GIT_TERMINAL_PROMPT=0
+unset GH_DEBUG GIT_TRACE GIT_TRACE_CURL GIT_CURL_VERBOSE
+
+log() { printf 'issue-dev %s\n' "$*" >&2; }
+allowed() { [[ $1 =~ ^yDog-1/[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] && grep -Fxq -- "$1" "$config_dir/repos"; }
+valid_number() { [[ $1 =~ ^[1-9][0-9]{0,9}$ ]]; }
+digest() { local sum; sum=$(printf '%s' "$1" | sha256sum); printf '%s' "${sum%% *}"; }
+
+if [[ ! -f $state/enabled ]]; then
+  if [[ ${1:-} == retry-issue ]]; then log 'automation is disabled'; exit 1; fi
+  exit 0
+fi
+# shellcheck source=github.sh
+source "$config_dir/github.sh"
+
+select_record() {
+  role=$1 id=$2 event=$(digest "$3")
+  job=$state/jobs/$repo/$role-$id
+  record=$job/${4:-}$event.event
+}
+
+# Keep one journal record per fingerprint, not merely the last event. CI and
+# comment states can oscillate. A start consumes an attempt even if hc dies.
+pending() {
+  select_record "$@"
+  attempts=0 result=started
+  if [[ -f $record ]]; then
+    read -r attempts result _ < "$record" || return 1
+  fi
+  [[ $attempts =~ ^[0-9]$ && $attempts -lt $attempt_limit && $result == started ]] || return 1
+  if [[ -n ${4:-} ]]; then
+    local total=0 file count
+    for file in "$job/$4"*.event; do
+      [[ -f $file ]] || continue
+      read -r count _ < "$file" || return 1
+      [[ $count =~ ^[0-9]$ && $count -le $attempt_limit ]] || return 1
+      total=$((total + count))
+    done
+    ((total < 8))
+  fi
+}
+
+merge_enabled() { [[ -f $state/enabled && -f $state/merge-enabled ]]; }
+
+merge_pending() {
+  role=pr id=$number event=$(digest "review:$1")
+  job=$state/jobs/$repo/pr-$id
+  record=$job/$event.event
+  [[ -f $record.merge ]] || return 1
+  merge_enabled && jq -e '.mergeReady == true and .repair == null' <<< "$snap" >/dev/null &&
+    jq -e '.status == "proposed"' "$record.merge" >/dev/null
+}
+
+write_verdict() {
+  local tmp
+  tmp=$(mktemp "$job/.merge.XXXXXX")
+  jq -c --arg status "$1" '. + {status:$status}' <<< "$2" > "$tmp"
+  mv -T -- "$tmp" "$record.merge"
+}
+
+record_result() {
+  local tmp
+  tmp=$(mktemp "$job/.event.XXXXXX") || return
+  if ! { printf '%s' "$attempts" && printf ' %s' "$@" && printf '\n'; } > "$tmp" ||
+    ! mv -T -- "$tmp" "$record"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+}
+
+issue_needs_pr() {
+  jq -e '.eligible == true and .hasPR == false' <<< "$1" >/dev/null
+}
+
+block_initial() {
+  local nonce
+  nonce=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n') || return
+  [[ $nonce =~ ^[a-f0-9]{32}$ ]] || return 1
+  record_result blocked "$1" "$nonce" - "$2"
+}
+
+finish_initial() {
+  local fresh reason=github-unavailable
+  if fresh=$(issue_snapshot "$number"); then
+    if jq -e '.hasPR == true' <<< "$fresh" >/dev/null; then
+      record_result done
+      log "finished $repo Issue #$number: associated PR confirmed"
+      return
+    fi
+    if jq -e '.hasPR == false' <<< "$fresh" >/dev/null; then reason=no-associated-pr; fi
+  fi
+  block_initial "$reason" "$1"
+  log "$repo Issue #$number blocked: $reason"
+}
+
+read_initial_record() {
+  read -r attempts result reason nonce delivery cursor < "$record" &&
+    [[ $attempts =~ ^[1-9]$ && $attempts -le $attempt_limit && ${cursor:-0} =~ ^[0-9]+$ ]]
+}
+
+rearm_initial() {
+  [[ -f $state/enabled ]] || { log 'automation is disabled'; return 1; }
+  attempts=0
+  record_result started - - - "$1" || return
+  log "$repo Issue #$number scheduled for retry on the next poll"
+}
+
+retry_issue() {
+  local fresh reason nonce delivery cursor
+  select_record issue "$number" initial
+  [[ -f $record ]] || { log "$repo Issue #$number has no initial run to retry"; return 1; }
+  exec 9>"$job/lock"
+  flock -n 9 || { log "$repo Issue #$number is already running"; return 1; }
+  if ! read_initial_record || [[ $result != blocked ]]; then
+    log "$repo Issue #$number is not blocked"
+    return 1
+  fi
+  fresh=$(issue_snapshot "$number") || { log "$repo Issue #$number could not be verified on GitHub"; return 1; }
+  if ! issue_needs_pr "$fresh"; then
+    log "$repo Issue #$number is not ready or already has an associated PR"
+    return 1
+  fi
+  rearm_initial "${cursor:-0}"
+}
+
+reconcile_issue() (
+  local reason nonce delivery cursor comments marker message fresh notice notice_id command_id
+  select_record issue "$number" initial
+  [[ -f $record ]] || return 0
+  exec 9>"$job/lock"
+  flock -n 9 || return 0
+  read_initial_record || return 0
+  # A dead worker leaves its last attempt marked started. The lock rules out a live one.
+  if [[ $result == started && $attempts -eq $attempt_limit ]]; then
+    block_initial attempt-limit "${cursor:-0}" || return
+    read_initial_record || return 1
+  fi
+  [[ $result == blocked ]] || return 0
+  case $reason in
+    attempt-limit) message='初回実装が試行上限に達したため停止しました。' ;;
+    no-associated-pr) message='初回実装を停止しました。対応するPRがまだありません。' ;;
+    github-unavailable) message='初回実装を停止しました。GitHubで対応PRの有無を確認できませんでした。' ;;
+    *) return 1 ;;
+  esac
+  if [[ -z $nonce ]]; then
+    block_initial "$reason" "${cursor:-0}" || return
+    read_initial_record || return 1
+  fi
+  [[ $nonce =~ ^[a-f0-9]{32}$ ]] || return 1
+  marker="<!-- issue-dev:blocked:$nonce -->"
+  comments=$(issue_comments "$number") || return
+  notice=$(jq -c --arg marker "$marker" '
+    def owner: .user.type == "User" and (.user.login | ascii_downcase) == "ydog-1";
+    map(select(owner and (.body | split("\n") | last == $marker))) | min_by(.id)
+  ' <<< "$comments") || return
+  if [[ $notice == null ]]; then
+    [[ $delivery == - ]] || return 0
+    [[ -f $state/enabled ]] || return 0
+    message+=$'\n\nIssueがOpenで `agent:ready` が付き、対応PRがなければ、新しいコメントの先頭行に `/agent retry` と書いて再開できます。'
+    post_issue_comment "$number" "$message"$'\n\n'"$marker" || return
+    record_result blocked "$reason" "$nonce" sent "${cursor:-0}"
+    return
+  fi
+  notice_id=$(jq -r '.id' <<< "$notice") || return
+  case $delivery in
+    -|sent) record_result blocked "$reason" "$nonce" "$notice_id" "${cursor:-0}" || return ;;
+    "$notice_id") ;;
+    *) return 0 ;;
+  esac
+  command_id=$(jq -r --argjson notice "$notice" --argjson cursor "${cursor:-0}" '
+    map(select(.id > $notice.id and .id > $cursor and .created_at >= $notice.created_at and
+      .created_at == .updated_at and .user.type == "User" and (.user.login | ascii_downcase) == "ydog-1" and
+      (.body | split("\n") | first | sub("\r$"; "") == "/agent retry"))) | max_by(.id) | .id // empty
+  ' <<< "$comments") || return
+  [[ -n $command_id ]] || return 0
+  fresh=$(issue_snapshot "$number") || return
+  issue_needs_pr "$fresh" || return 0
+  # Store consumption and permission to run in the same journal replacement.
+  rearm_initial "$command_id"
+)
+
+reconcile_issues() {
+  local dir number failed=0
+  for dir in "$state/jobs/$repo/issue-"*; do
+    number=${dir##*/issue-}
+    valid_number "$number" || continue
+    if ! reconcile_issue; then
+      log "$repo Issue #$number: GitHub retry reconciliation deferred"
+      failed=1
+    fi
+  done
+  return "$failed"
+}
+
+snapshot_event() {
+  role='' id='' event=''
+  if [[ $kind == issue ]]; then
+    if issue_needs_pr "$snap"; then
+      pending issue "$number" initial || return 1
+      return 0
+    fi
+  else
+    jq -e '.trusted == true' <<< "$snap" >/dev/null || return 1
+    case $(jq -r '.state' <<< "$snap") in
+      MERGED) return 3 ;;
+      OPEN) ;;
+      *) return 1 ;;
+    esac
+    local issue repair review
+    issue=$(jq -r '.issue // empty' <<< "$snap")
+    repair=$(jq -r '.repair // empty' <<< "$snap")
+    review=$(jq -r '.review // empty' <<< "$snap")
+    if valid_number "$issue" && [[ -n $repair ]] && pending issue "$issue" "pr:$number:repair:$repair" "repair-$number-"; then
+      return 0
+    fi
+    if [[ -n $review ]]; then
+      if merge_pending "$review"; then return 0; fi
+      if [[ ! -f $record.merge ]] && pending pr "$number" "review:$review"; then return 0; fi
+    fi
+  fi
+  return 1
+}
+
+worktree_path() { printf '%s/worktrees/%s/%s-%s' "$state" "$repo" "$1" "$2"; }
+
+git_local() { git -c core.hooksPath=/dev/null "$@"; }
+
+repo_dir() {
+  local root origin
+  root=$(ghq root) || return
+  clone=$root/github.com/$repo
+  url=https://github.com/$repo.git
+  origin=$(git_local -C "$clone" config --get remote.origin.url) || return
+  case $origin in
+    "$url"|"${url%.git}"|"git@github.com:$repo.git"|"git@github.com:$repo"|"ssh://git@github.com/$repo.git"|"ssh://git@github.com/$repo") ;;
+    *) log "unexpected origin for $repo"; return 1 ;;
+  esac
+  common=$(git_local -C "$clone" rev-parse --path-format=absolute --git-common-dir) || return
+}
+
+owned_tree() {
+  local top shared
+  [[ -f $1/owned && -d $2 && ! -L $2 ]] || return 1
+  top=$(git_local -C "$2" rev-parse --show-toplevel) || return
+  shared=$(git_local -C "$2" rev-parse --path-format=absolute --git-common-dir) || return
+  [[ $top == "$2" && $shared == "$common" ]]
+}
+
+clean_tree() {
+  local status
+  status=$(git_local -C "$1" status --porcelain --untracked-files=all --ignored) || return
+  [[ -z $status ]]
+}
+
+prepare_tree() {
+  repo_dir
+  tree=$(worktree_path "$role" "$id")
+  local branch="issue-dev/issue-$id" ref target local_head expected_base
+  base=$(jq -er '.base' <<< "$snap")
+  head=$(jq -r '.head // empty' <<< "$snap")
+  ref=$base
+  if [[ $kind == pr ]]; then
+    ref=$(jq -er '.headRef' <<< "$snap")
+    [[ $head =~ ^[a-f0-9]{40}$ ]]
+    [[ $role == pr || $ref == "$branch" ]]
+  fi
+  git check-ref-format "refs/heads/$ref"
+  git check-ref-format "refs/heads/$base"
+  # Do not use the shared FETCH_HEAD across worktrees.
+  local fetched="refs/issue-dev/fetched/$role-$id"
+  git_local -C "$clone" fetch --no-tags --no-write-fetch-head "$url" \
+    "+refs/heads/$ref:$fetched/head" "+refs/heads/$base:$fetched/base"
+  target=$(git_local -C "$clone" rev-parse "$fetched/head^{commit}")
+  base_head=$(git_local -C "$clone" rev-parse "$fetched/base^{commit}")
+  expected_base=$(jq -r '.baseOid // empty' <<< "$snap")
+  if [[ -n $expected_base && $expected_base != "$base_head" ]]; then
+    log "$repo base $base moved before checkout; skip"
+    return 1
+  fi
+  if [[ $kind == pr && $head != "$target" ]]; then
+    log "$repo PR #$number moved before checkout; skip"
+    return 1
+  fi
+
+  if [[ ! -f $job/owned ]]; then
+    [[ ! -e $tree && ! -L $tree ]]
+    if [[ $role == issue ]] && git_local -C "$clone" show-ref --verify --quiet "refs/heads/$branch"; then
+      log "$repo already has $branch; refusing to adopt it"
+      return 1
+    fi
+    touch "$job/owned"
+  fi
+  if [[ ! -e $tree && ! -L $tree ]]; then
+    mkdir -p "$(dirname "$tree")"
+    if [[ $role == pr ]]; then
+      git_local -C "$clone" worktree add --detach "$tree" "$target"
+    elif git_local -C "$clone" show-ref --verify --quiet "refs/heads/$branch"; then
+      git_local -C "$clone" worktree add "$tree" "$branch"
+    else
+      git_local -C "$clone" worktree add -b "$branch" "$tree" "$target"
+    fi
+  fi
+  owned_tree "$job" "$tree"
+  local_head=$(git_local -C "$tree" rev-parse HEAD)
+  if [[ $role == pr ]]; then
+    [[ -z $(git_local -C "$tree" branch --show-current) ]]
+    if [[ $local_head != "$target" ]]; then
+      clean_tree "$tree" || { log "review worktree is not clean: $tree"; return 1; }
+      git_local -C "$tree" switch --detach "$target"
+    fi
+    clean_tree "$tree" || { log "review worktree is not clean: $tree"; return 1; }
+  else
+    [[ $(git_local -C "$tree" symbolic-ref --short HEAD) == "$branch" ]]
+    if [[ $kind == pr ]] && ! git_local -C "$tree" merge-base --is-ancestor "$target" "$local_head"; then
+      clean_tree "$tree" || { log "implementation worktree is not clean: $tree"; return 1; }
+      git_local -C "$tree" merge --ff-only "$target"
+    fi
+  fi
+}
+
+cleanup_one() (
+  local type=$1 item=$2 merged_head=$3 dir path local_head
+  dir=$state/jobs/$repo/$type-$item
+  path=$(worktree_path "$type" "$item")
+  [[ -f $dir/owned && -d $path ]] || return 0
+  exec 9>"$dir/lock"
+  flock -n 9 || return 0
+  owned_tree "$dir" "$path" || return 1
+  local_head=$(git_local -C "$path" rev-parse HEAD) || return
+  if ! clean_tree "$path" || ! git_local -C "$path" merge-base --is-ancestor "$local_head" "$merged_head"; then
+    log "preserving dirty or divergent worktree: $path"
+    return 0
+  fi
+  git_local -C "$clone" worktree remove "$path" || return
+  log "removed merged worktree: $path"
+)
+
+cleanup_merged() {
+  local issue merged_head
+  issue=$(jq -r '.issue // empty' <<< "$snap")
+  merged_head=$(jq -r '.head // empty' <<< "$snap")
+  [[ $merged_head =~ ^[a-f0-9]{40}$ ]] || return 1
+  repo_dir || return
+  if ! git_local -C "$clone" cat-file -e "$merged_head^{commit}" 2>/dev/null; then
+    git_local -C "$clone" fetch --no-tags --no-write-fetch-head "$url" "refs/pull/$number/head" || return
+    git_local -C "$clone" cat-file -e "$merged_head^{commit}" || return
+  fi
+  cleanup_one pr "$number" "$merged_head" || return
+  if valid_number "$issue"; then
+    log "linked $repo Issue #$issue: $(jq -r '.issueState // "unknown"' <<< "$snap")"
+    cleanup_one issue "$issue" "$merged_head"
+  fi
+}
+
+select_event() {
+  local rc=0
+  if (($#)); then
+    snap=$1
+  elif [[ $kind == issue ]]; then
+    snap=$(issue_snapshot "$number") || rc=2
+  else
+    snap=$(pr_snapshot "$number") || rc=2
+  fi
+  if ((rc == 0)); then snapshot_event || rc=$?; fi
+  case $rc in
+    0) return 0 ;;
+    1) return 1 ;;
+    3) cleanup_merged >&2 || log "cleanup failed for $repo PR #$number"; return 1 ;;
+    *) log "snapshot unavailable: $repo $kind #$number"; return 2 ;;
+  esac
+}
+
+try_merge() {
+  local fresh response approved approved_head
+  merge_enabled || return 0
+  approved=$(<"$record.merge")
+  fresh=$(pr_snapshot "$number") || { log "merge deferred: snapshot unavailable"; return 0; }
+  if ! jq -e --argjson approved "$approved" '
+    .trusted == true and .state == "OPEN" and .draft == false and .mergeReady == true and .repair == null
+    and (.issue | type == "number") and $approved.status == "proposed"
+    and ([.head, .base, .baseOid, .headRef, .issue, .review] ==
+      ($approved | [.head, .base, .baseOid, .headRef, .issue, .review]))' <<< "$fresh" >/dev/null; then
+    log "merge deferred: GitHub gates or revision changed for $repo PR #$number"
+    return 0
+  fi
+  approved_head=$(jq -r '.head' <<< "$approved")
+  [[ $approved_head =~ ^[a-f0-9]{40}$ ]] || return 1
+  merge_enabled || return 0
+  # A merge request can succeed even if the network drops the response. Never
+  # automatically send a second PUT for this same decision.
+  write_verdict sent "$approved"
+  merge_enabled || { write_verdict proposed "$approved"; return 0; }
+  if response=$(gh api --method PUT "repos/$repo/pulls/$number/merge" -f "sha=$approved_head" -f merge_method=squash 2>/dev/null) &&
+    jq -e '.merged == true' <<< "$response" >/dev/null; then
+    log "merged $repo PR #$number at $approved_head"
+  else
+    log "merge not confirmed for $repo PR #$number; check GitHub (no automatic retry of this verdict)"
+  fi
+}
+
+run_event() {
+  local want_role=$1 want_id=$2 want_event=$3
+  local first_role=$role first_id=$id first_event=$event
+  if [[ -n $want_role ]]; then
+    [[ $role == "$want_role" && $id == "$want_id" && $event == "$want_event" ]] || return 0
+  fi
+  if [[ $kind == pr ]]; then
+    local pr_job=$state/jobs/$repo/pr-$number
+    mkdir -p "$pr_job"
+    exec 8>"$pr_job/reconcile.lock"
+    flock -n 8 || return 0
+  fi
+  mkdir -p "$job"
+  exec 9>"$job/lock"
+  flock -n 9 || return 0
+  # Re-read after claiming the stable role lock, not just when the poller saw it.
+  local rc=0
+  select_event || rc=$?
+  if ((rc != 0)); then
+    return "$((rc == 2))"
+  fi
+  [[ $role == "$first_role" && $id == "$first_id" && $event == "$first_event" ]] || return 0
+  [[ -f $state/enabled ]] || return 0
+  if [[ $role == pr && -f $record.merge ]]; then
+    exec > >(exec 8>&- 9>&-; tee -a "$job/$event-merge.log") 2>&1
+    try_merge
+    exec 9>&-
+    if snap=$(pr_snapshot "$number") && jq -e '.trusted == true and .state == "MERGED"' <<< "$snap" >/dev/null; then
+      cleanup_merged
+    fi
+    return 0
+  fi
+  local cursor=0
+  attempts=$((attempts + 1))
+  if [[ $kind == issue ]]; then
+    if [[ -f $record ]]; then read -r _ _ _ _ _ cursor < "$record"; fi
+    record_result started - - - "${cursor:-0}"
+  else
+    record_result started
+  fi
+  exec > >(exec 8>&- 9>&-; tee "$job/$event-attempt-$attempts.log") 2>&1
+  trap 'status=$?; log "worker exited with status $status"' EXIT
+  log "$repo $role#$id event ${event:0:12} attempt $attempts"
+  prepare_tree
+
+  local prompt role_prompt session sessions
+  session="${repo//\//-}-$role-$id"
+  sessions=$state/sessions/$repo/$role-$id
+  mkdir -p "$sessions"
+  if [[ $role == pr ]]; then
+    role_prompt=review
+    prompt="Review $repo PR #$number at HEAD $head against base $base at $base_head. Linked Issue: $(jq -r '.linkedIssue // .issue // "none"' <<< "$snap"). Review only this revision."
+  else
+    role_prompt=implement
+    prompt="Work on $repo Issue #$id on branch issue-dev/issue-$id; default base is $base at $base_head."
+    if [[ $kind == pr ]]; then
+      prompt+=" Resume work for PR #$number (observed HEAD $head); inspect current trusted feedback, CI failures and mergeability, then address what is actionable now."
+    else
+      prompt+=" Implement the issue and open its linked PR."
+    fi
+  fi
+  # Non-interactive Pi has no scheduler and never owns the retry/merge decision.
+  (
+    cd "$tree"
+    timeout --kill-after=20s "${ISSUE_DEV_TIMEOUT:-60m}" pi -p --no-approve --no-extensions --no-mcp \
+      --no-skills --no-prompt-templates --no-themes --no-context-files \
+      --session-dir "$sessions" --session-id "$session" --name "$repo/$role#$id" \
+      --append-system-prompt "$config_dir/$role_prompt.md" -- "$prompt"
+  ) | tee "$job/last.log"
+  if [[ $kind == issue ]]; then
+    finish_initial "${cursor:-0}"
+    return
+  fi
+  if [[ $role == pr && $(jq -Rrs 'split("\n") | map(select(test("\\S"))) | last // ""' "$job/last.log") == "MERGE $head" ]]; then
+    if merge_enabled && jq -e '.issue | type == "number"' <<< "$snap" >/dev/null; then
+      write_verdict proposed "$snap"
+    else
+      log "merge proposed but disabled or not linked to a managed Issue"
+    fi
+  fi
+  record_result done
+  if [[ -f $record.merge ]]; then try_merge; fi
+  log "finished $repo $role#$id event ${event:0:12}"
+  if [[ $role == pr ]]; then
+    exec 9>&-
+    if snap=$(pr_snapshot "$number") && jq -e '.trusted == true and .state == "MERGED"' <<< "$snap" >/dev/null; then
+      cleanup_merged
+    fi
+  fi
+}
+
+reap() {
+  local path item issue merged failed=0
+  shopt -s nullglob
+  for path in "$state/worktrees/$repo/"{issue,pr}-*; do
+    item=${path##*/}
+    issue=${item#*-}
+    valid_number "$issue" || continue
+    if [[ $item == issue-* ]]; then
+      merged=$(merged_pr_for_issue "$issue") || { failed=1; continue; }
+      valid_number "$merged" || continue
+      number=$merged
+    else
+      number=$issue
+    fi
+    snap=$(pr_snapshot "$number") || { failed=1; continue; }
+    if jq -e '.trusted == true and .state == "MERGED"' <<< "$snap" >/dev/null; then
+      cleanup_merged || failed=1
+    fi
+  done
+  return "$failed"
+}
+
+case ${1:-} in
+  retry-issue)
+    repo=${2:-} number=${3:-}
+    allowed "$repo" && valid_number "$number" || { log 'usage: issue-dev retry-issue OWNER/REPO NUMBER'; exit 2; }
+    retry_issue
+    ;;
+  reconcile-issues)
+    repo=${2:-}
+    allowed "$repo" || { log 'repository is not allowed'; exit 2; }
+    reconcile_issues
+    ;;
+  reap)
+    repo=${2:-}
+    allowed "$repo" || { log 'repository is not allowed'; exit 2; }
+    reap
+    ;;
+  detect-pr|detect|run)
+    action=$1 rc=0
+    if [[ $action == detect-pr ]]; then
+      repo=${2:-} kind=pr
+      allowed "$repo" || { log 'repository is not allowed'; exit 2; }
+      candidate=$(pr_candidate_snapshot) || { log "invalid or incomplete PR candidate for $repo"; exit 2; }
+      number=$(jq -er '.number' <<< "$candidate")
+      valid_number "$number" || { log 'invalid PR number'; exit 2; }
+      select_event "$candidate" || rc=$?
+    else
+      kind=${2:-} repo=${3:-} number=${4:-}
+      [[ $kind == issue || $kind == pr ]] && allowed "$repo" && valid_number "$number" || { log 'invalid event'; exit 2; }
+      select_event || rc=$?
+    fi
+    if ((rc != 0)); then exit "$((rc == 2))"; fi
+    if [[ $action == run ]]; then
+      run_event "${5:-}" "${6:-}" "${7:-}"
+    else
+      mkdir -p "$job"
+      flock -n "$job/lock" true || exit 0
+      name=$(digest "$repo/$role#$id")
+      repo_dir
+      hc run --bg --rm --no-parent --no-notify --name "id-${name:0:24}" --cwd "$clone" \
+        --label "herdr.space=$repo" --label "herdr.tab=$repo/$role#$id" --label 'issue-dev.managed=true' \
+        -- "$launcher" run "$kind" "$repo" "$number" "$role" "$id" "$event"
+    fi
+    ;;
+  *) log 'usage: issue-dev retry-issue OWNER/REPO NUMBER; issue-dev detect-pr OWNER/REPO < node.json; issue-dev detect|run issue|pr OWNER/REPO NUMBER; issue-dev reap OWNER/REPO'; exit 2 ;;
+esac

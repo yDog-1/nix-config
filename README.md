@@ -76,6 +76,10 @@ GTKブックマーク（`~/.config/gtk-3.0/bookmarks`）は`method = "copy"`で�
 
 これでNixOS、Home Manager、dotfilesの復旧は完了です。これらは独立しているため、必要なものをそれぞれ適用します。
 
+## GitHub Issue駆動の開発
+
+[Issue駆動の開発を運用する](docs/issue-dev.md)を参照してください。GitHubへの自動実行と自動マージはどちらも初期状態では無効です。
+
 ## Piの親エージェント向けルールの編集
 
 [`parent-delegation/sections/`](layat/ydog-1/files/.pi/agent/extensions/parent-delegation/sections/)のMarkdownを編集します。拡張は`.md`を除いたファイル名をシステムプロンプトのセクション名にし、本文を親エージェントにだけ渡します。ファイル名は英字で始め、拡張子の前には半角英数字、`-`、`_`だけを使います。

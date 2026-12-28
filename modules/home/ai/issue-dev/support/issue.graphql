@@ -1,0 +1,52 @@
+query ($owner: String!, $name: String!, $number: Int!, $head: String!) {
+  repository(owner: $owner, name: $name) {
+    defaultBranchRef {
+      name
+    }
+    issue(number: $number) {
+      state
+      author {
+        __typename
+        login
+      }
+      labels(first: 100) {
+        pageInfo {
+          hasNextPage
+        }
+        nodes {
+          name
+        }
+      }
+      closedByPullRequestsReferences(first: 100, includeClosedPrs: true) {
+        pageInfo {
+          hasNextPage
+        }
+        nodes {
+          state
+        }
+      }
+    }
+    branchPRs: pullRequests(
+      first: 100
+      headRefName: $head
+      states: [OPEN, MERGED]
+    ) {
+      pageInfo {
+        hasNextPage
+      }
+      nodes {
+        number
+        state
+        author {
+          __typename
+          login
+        }
+        baseRefName
+        headRefName
+        headRepository {
+          nameWithOwner
+        }
+      }
+    }
+  }
+}
