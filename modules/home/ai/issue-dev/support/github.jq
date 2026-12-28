@@ -37,9 +37,10 @@ def issue($base):
   | ($branch | map(select((.author | owner) and .baseRefName == $base))) as $managed
   | ([ $managed[] | select(.state == "MERGED") | .number ]) as $merged
   | (.author | owner) as $owned
-  | {eligible: (.state == "OPEN" and $owned and ($labels | index("agent:ready") != null)),
+  | ($labels | index("agent:autopilot") != null) as $autopilot
+  | {eligible: (.state == "OPEN" and $owned and ($autopilot | not) and ($labels | index("agent:ready") != null)),
      owned: $owned, open: (.state == "OPEN"), issueId: .id,
-     leaf: (.subIssues.totalCount == 0 and ($labels | index("agent:autopilot") == null)),
+     leaf: (.subIssues.totalCount == 0 and ($autopilot | not)),
      parent: (if (.parent.repository.nameWithOwner | same_repo) then (.parent | {id,number}) else null end),
      base: $base, hasPR: (($linked | any(active_pr)) or ($branch | any(active_pr))),
      implementation: (if any($managed[]; .state == "OPEN") then "open"

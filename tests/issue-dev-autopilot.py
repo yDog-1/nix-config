@@ -248,6 +248,33 @@ def test(root):
     edit(lambda d: d["issues"]["50"]["subIssues"]["pageInfo"].update(hasNextPage=False))
     assert starts() == []
 
+    # An autopilot parent is never a manual initial candidate, even when
+    # agent:ready was also applied. Its approved child is still selectable.
+    edit(lambda d: d["issues"]["50"].update(labels=conn([label("agent:autopilot"), label("agent:ready")])))
+    run("run", "issue", REPO, "50")
+    assert starts() == [], "agent:ready must not launch an autopilot parent"
+    schedule(QUEUE_ONLY="1")
+    queued_child = logs("queued")[-1]
+    assert queued_child[4] == "1" and queued_child[-1] == "50"
+    edit(lambda d: d["issues"]["50"].update(labels=conn([label("agent:autopilot")])))
+
+    # If the selected child becomes a parent, neither the queued child nor a
+    # grandchild named in the original parent's approval can start.
+    original = model(REPO)
+    nested = model(REPO)
+    issues = nested["issues"]
+    issues["7"]["parent"]["id"] = issues["1"]["id"]
+    issues["7"]["parent"]["number"] = 1
+    issues["1"]["subIssues"] = conn([issues["7"]])
+    issues["51"]["labels"] = conn([])
+    write(model_file(REPO), nested)
+    run(*queued_child[1:])
+    before = logs("queued")
+    schedule()
+    assert starts() == [] and logs("queued") == before
+    assert not list((root / "state/jobs").rglob("*.event"))
+    write(model_file(REPO), original)
+
     # Authorization or dependencies can change after the worker has its slot
     # and prepared a checkout. Neither invalidation consumes an attempt.
     schedule(CHECKOUT_RACE="parent")
