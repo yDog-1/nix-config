@@ -20,7 +20,6 @@
 
     heroic
     discord
-    llm-agents.chatgpt
     (proton-authenticator.overrideAttrs (old: {
       nativeBuildInputs = old.nativeBuildInputs ++ [makeWrapper];
       postFixup =

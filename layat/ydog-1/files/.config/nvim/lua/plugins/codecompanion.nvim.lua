@@ -101,22 +101,8 @@ return {
 		},
 	},
 	opts = {
-		adapters = {
-			acp = {
-				opencode = function()
-					return require("codecompanion.adapters").extend("opencode", {
-						defaults = {
-							model = "openai/gpt-6-luna",
-						},
-					})
-				end,
-			},
-		},
 		interactions = {
 			chat = {
-				adapter = {
-					name = "opencode",
-				},
 				keymaps = {
 					next_session_mode = {
 						callback = function(chat)

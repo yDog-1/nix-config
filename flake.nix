@@ -51,9 +51,6 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     llm-agents.url = "github:numtide/llm-agents.nix";
-    mcp-servers-nix = {
-      url = "github:natsukium/mcp-servers-nix";
-    };
     layat = {
       url = "github:yasunori0418/layat";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -132,7 +129,6 @@
       '';
 
     packages.${system} = {
-      inherit (pkgs) ai-usagebar;
       layat = inputs.layat.packages.${system}.layat;
     };
 
