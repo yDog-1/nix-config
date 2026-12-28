@@ -61,3 +61,12 @@ jobs:
             exit 1
           fi
           nix build --accept-flake-config --no-link --print-build-logs "${packages[@]}"
+
+      - name: Retain ai-usagebar in Cachix
+        if: inputs.push-cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          path=$(nix path-info --accept-flake-config .#ai-usagebar)
+          cachix push ydog-1-nix-config "$path"
+          cachix pin ydog-1-nix-config ci-ai-usagebar "$path" --keep-revisions 2
