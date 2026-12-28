@@ -406,6 +406,51 @@ try_merge() {
   fi
 }
 
+publish_review_result() {
+  local line=$1 prefix="REVIEW-RESULT $head " verdict marker message gaps comments existing fresh comment_id
+  [[ $line == "$prefix"* ]] || return 0
+  verdict=${line#"$prefix"}
+  marker="<!-- issue-dev:review-result:$head -->"
+  message="レビュー対象: \`$head\`"$'\n\n'
+  case $verdict in
+    NO-FINDINGS) message+='判定: **指摘なし**' ;;
+    WITHHELD\ *)
+      # Publish only fixed labels, never text copied from Pi's response or logs.
+      gaps=$(jq -nr --arg gaps "${verdict#WITHHELD }" '
+        {deployment:"デプロイ検証", device:"実機検証", "end-to-end":"E2E検証",
+         tests:"必要なテスト", "head-evidence":"対象HEADでの検証証拠"} as $labels
+        | ($gaps | split(",") | unique) as $keys
+        | if ($keys | length) > 0 and all($keys[]; $labels[.] != null)
+          then $keys | map($labels[.]) | join("、") else empty end
+      ') || return
+      [[ -n $gaps ]] || return 0
+      message+="判定: **指摘なし・承認保留**"$'\n\n'"不足している検証: $gaps"
+      ;;
+    *) return 0 ;;
+  esac
+  message+=$'\n\n'"$marker"
+  [[ -f $state/enabled ]] || return 0
+  comments=$(issue_comments "$number") || return
+  existing=$(jq -c --arg marker "$marker" '
+    map(select(.user.type == "User" and (.user.login | ascii_downcase) == "ydog-1"
+      and (.body | split("\n") | last == $marker))) | min_by(.id)
+  ' <<< "$comments") || return
+  if jq -e --arg body "$message" '.body == $body' <<< "$existing" >/dev/null; then return 0; fi
+  if [[ $existing != null ]]; then comment_id=$(jq -r '.id | tostring' <<< "$existing") || return; fi
+  # Do this after listing comments, immediately before the GitHub write.
+  fresh=$(pr_snapshot "$number") || return
+  jq -e --argjson reviewed "$snap" '
+    .trusted == true and .state == "OPEN" and
+    ([.head, .base, .baseOid, .headRef] == ($reviewed | [.head, .base, .baseOid, .headRef]))
+  ' <<< "$fresh" >/dev/null || return 0
+  [[ -f $state/enabled ]] || return 0
+  if [[ $existing == null ]]; then
+    post_issue_comment "$number" "$message"
+  else
+    update_issue_comment "$comment_id" "$message"
+  fi
+}
+
 run_event() {
   local want_role=$1 want_id=$2 want_event=$3
   local first_role=$role first_id=$id first_event=$event
@@ -479,12 +524,21 @@ run_event() {
     finish_initial "${cursor:-0}"
     return
   fi
-  if [[ $role == pr && $(jq -Rrs 'split("\n") | map(select(test("\\S"))) | last // ""' "$job/last.log") == "MERGE $head" ]]; then
-    if merge_enabled && jq -e '.issue | type == "number"' <<< "$snap" >/dev/null; then
-      write_verdict proposed "$snap"
-    else
-      log "merge proposed but disabled or not linked to a managed Issue"
+  if [[ $role == pr ]]; then
+    local lines last_line result_line
+    lines=$(jq -Rrs 'split("\n") | map(select(test("\\S"))) | .[-2:] | join("\n")' "$job/last.log")
+    last_line=${lines##*$'\n'}
+    result_line=$last_line
+    if [[ $last_line == "MERGE $head" ]]; then
+      result_line=${lines%$'\n'*}
+      [[ $result_line == "REVIEW-RESULT $head NO-FINDINGS" ]] || result_line=''
+      if merge_enabled && jq -e '.issue | type == "number"' <<< "$snap" >/dev/null; then
+        write_verdict proposed "$snap"
+      else
+        log "merge proposed but disabled or not linked to a managed Issue"
+      fi
     fi
+    publish_review_result "$result_line" || log "review result comment not confirmed for $repo PR #$number at $head"
   fi
   record_result done
   if [[ -f $record.merge ]]; then try_merge; fi

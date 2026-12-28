@@ -41,6 +41,10 @@ post_issue_comment() {
   gh api --method POST "repos/$repo/issues/$1/comments" -f "body=$2" >/dev/null 2>&1
 }
 
+update_issue_comment() {
+  gh api --method PATCH "repos/$repo/issues/comments/$1" -f "body=$2" >/dev/null 2>&1
+}
+
 merged_pr_for_issue() {
   local snapshot
   snapshot=$(_issue_dev_snapshot merged "$1" -f "head=issue-dev/issue-$1") || return

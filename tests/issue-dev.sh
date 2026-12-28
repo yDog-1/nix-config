@@ -24,7 +24,7 @@ export PATH="$scratch/bin:$PATH"
 
 fail() {
   printf 'FAIL [%s]: %s\n' "${scenario:-setup}" "$*" >&2
-  for log in hc launcher pi gh merged comments comment-post; do
+  for log in hc launcher pi gh merged comments comment-post review-writes; do
     if [[ -s ${TEST_LOG:-/dev/null}/$log.jsonl ]]; then
       printf '%s calls:\n' "$log" >&2
       jq -c . "$TEST_LOG/$log.jsonl" >&2 || :
@@ -176,6 +176,8 @@ elif [[ ${TEST_DROP_ISSUE_SNAPSHOT:-0} == 1 ]]; then
   rm -- "$ISSUE_DEV_CONFIG/issue.json"
 fi
 printf 'Pi finished\n'
+if [[ -n ${TEST_REVIEW_RESULT:-} ]]; then printf '%s\n' "$TEST_REVIEW_RESULT"; fi
+if [[ ${TEST_FAIL_REVIEW:-0} == 1 ]]; then exit 1; fi
 if [[ -n ${TEST_PROPOSAL:-} ]]; then
   : > "$TEST_LOG/pi-verdict"
   printf 'MERGE %s\n' "$TEST_PROPOSAL"
@@ -195,6 +197,43 @@ if [[ ${1:-} == graphql ]]; then
     exit 2
   }
   jq '{data:{repository:{defaultBranchRef:.repository.defaultBranchRef,pullRequest:.}}}' "$ISSUE_DEV_CONFIG/pr-node.json"
+  exit
+fi
+pr_comments="$TEST_LOG/pr-comments.jsonl"
+pr_node="$ISSUE_DEV_CONFIG/pr-node.json"
+if [[ $# == 3 && $1 == --paginate && $2 == --slurp && $3 == "repos/$TEST_REPO/issues/$TEST_PR/comments" ]]; then
+  if [[ -f $TEST_LOG/pr-during-comment-list.json ]]; then
+    mv -- "$TEST_LOG/pr-during-comment-list.json" "$pr_node"
+  fi
+  jq -s '[.]' "$pr_comments"
+  exit
+fi
+if [[ $# == 5 && $1 == --method && $4 == -f && $5 == body=* ]]; then
+  method=$2 body=${5#body=}
+  timestamp=2026-01-02T00:00:00Z
+  case $method in
+    POST)
+      [[ $3 == "repos/$TEST_REPO/issues/$TEST_PR/comments" ]]
+      id=$(jq -s '(map(.id) | max // 0) + 1' "$pr_comments")
+      jq -cn --argjson id "$id" --arg body "$body" --arg time "$timestamp" '
+        {id:$id,body:$body,user:{login:"yDog-1",type:"User"},created_at:$time,updated_at:$time}' >> "$pr_comments"
+      ;;
+    PATCH)
+      id=${3##*/}
+      [[ $id =~ ^[0-9]+$ && $3 == "repos/$TEST_REPO/issues/comments/$id" ]]
+      jq -se --argjson id "$id" 'any(.[]; .id == $id)' "$pr_comments" >/dev/null
+      jq -c --argjson id "$id" --arg body "$body" 'if .id == $id then .body = $body else . end' \
+        "$pr_comments" > "$TEST_LOG/pr-comments-next.jsonl"
+      mv -- "$TEST_LOG/pr-comments-next.jsonl" "$pr_comments"
+      ;;
+    *) exit 2 ;;
+  esac
+  jq -cn --arg method "$method" --argjson id "$id" --arg body "$body" '{method:$method,id:$id,body:$body}' \
+    >> "$TEST_LOG/review-writes.jsonl"
+  jq --slurpfile comments "$pr_comments" '.comments.nodes = ($comments | map({id:("result-" + (.id | tostring)),
+    body,createdAt:.created_at,lastEditedAt:null,isMinimized:false,author:{__typename:"User",login:.user.login}}))' \
+    "$pr_node" > "$TEST_LOG/pr-with-result.json"
+  mv -- "$TEST_LOG/pr-with-result.json" "$pr_node"
   exit
 fi
 method= path= sha= merge_method=
@@ -267,7 +306,7 @@ fixture() {
   seed push -q "$TEST_URL" main
   : > "$ISSUE_DEV_STATE/enabled"
   local log
-  for log in hc launcher pi gh merged comments comment-post; do : > "$TEST_LOG/$log.jsonl"; done
+  for log in hc launcher pi gh merged comments comment-post review-writes pr-comments; do : > "$TEST_LOG/$log.jsonl"; done
   issue_snapshot_file true false
 }
 
@@ -793,6 +832,108 @@ test_pr_discovery_rejects_invalid_nodes() {
   done
 }
 
+assert_review_write() {
+  local index=$1 method=$2 id=$3 sha=$4 expected=$5
+  local marker="<!-- issue-dev:review-result:$sha -->"
+  local body="レビュー対象: \`$sha\`"$'\n\n'"$expected"$'\n\n'"$marker"
+  jq -se --argjson i "$index" --arg method "$method" --argjson id "$id" --arg body "$body" '
+    .[$i] == {method:$method,id:$id,body:$body}' "$TEST_LOG/review-writes.jsonl" >/dev/null || fail 'incorrect result write'
+}
+
+test_review_result_without_findings() {
+  pr_candidate_fixture review-result-without-findings
+  set_ci SUCCESS
+  : > "$ISSUE_DEV_STATE/merge-enabled"
+  TEST_REVIEW_RESULT="REVIEW-RESULT $head1 NO-FINDINGS" detect_pr
+  count review-writes 1
+  assert_review_write 0 POST 1 "$head1" '判定: **指摘なし**'
+  count merged 0
+  count pi 1
+
+  # The posted GitHub comment is now visible to GraphQL detection.
+  detect_pr
+  count hc 1
+  count pi 1
+  count merged 0
+
+  # A real re-review trigger on the same head must not post a duplicate.
+  add_review_thread true
+  reply_and_resolve_review_thread
+  TEST_REVIEW_RESULT="REVIEW-RESULT $head1 NO-FINDINGS" detect_pr
+  count pi 2
+  count review-writes 1
+  count pr-comments 1
+
+  publish_head "$head2"
+  update_pr_node --arg head "$head2" '.headRefOid = $head | .commits.nodes[0].commit.oid = $head'
+  TEST_REVIEW_RESULT="REVIEW-RESULT $head2 NO-FINDINGS" detect_pr
+  count pi 3
+  count review-writes 2
+  count pr-comments 2
+  assert_review_write 1 POST 2 "$head2" '判定: **指摘なし**'
+  count merged 0
+}
+
+test_review_result_withheld() {
+  pr_candidate_fixture review-result-withheld
+  set_ci SUCCESS
+  : > "$ISSUE_DEV_STATE/merge-enabled"
+  TEST_REVIEW_RESULT="REVIEW-RESULT $head1 WITHHELD deployment,device" detect_pr
+  count review-writes 1
+  assert_review_write 0 POST 1 "$head1" $'判定: **指摘なし・承認保留**\n\n不足している検証: デプロイ検証、実機検証'
+  detect_pr
+  count pi 1
+  count merged 0
+
+  add_review_thread true
+  reply_and_resolve_review_thread
+  TEST_REVIEW_RESULT="REVIEW-RESULT $head1 NO-FINDINGS" detect_pr
+  count pi 2
+  count review-writes 2
+  count pr-comments 1
+  assert_review_write 1 PATCH 1 "$head1" '判定: **指摘なし**'
+  detect_pr
+  count pi 2
+  count merged 0
+}
+
+test_review_result_skips_failed_or_unknown() {
+  pr_candidate_fixture review-result-failed-or-unknown
+  set_ci SUCCESS
+  if TEST_REVIEW_RESULT="REVIEW-RESULT $head1 NO-FINDINGS" TEST_FAIL_REVIEW=1 detect_pr; then
+    fail 'failed review was treated as successful'
+  fi
+  count review-writes 0
+  TEST_REVIEW_RESULT="REVIEW-RESULT $head1 WITHHELD unexpected-text" detect_pr
+  count pi 2
+  count review-writes 0
+
+  # Existing findings still trigger repair, not a zero-findings comment.
+  add_review_thread false
+  detect_pr
+  assert_pi_worktree 2 "issue-$TEST_ISSUE" "$head1"
+  count review-writes 0
+  count merged 0
+}
+
+test_review_result_revalidates_target() {
+  local change
+  for change in head closed; do
+    pr_candidate_fixture "review-result-race-$change"
+    set_ci SUCCESS
+    if [[ $change == head ]]; then
+      jq --arg head "$head2" '.headRefOid = $head | .commits.nodes[0].commit.oid = $head' \
+        "$ISSUE_DEV_CONFIG/pr-node.json" > "$TEST_LOG/pr-during-comment-list.json"
+    else
+      jq '.state = "CLOSED"' "$ISSUE_DEV_CONFIG/pr-node.json" > "$TEST_LOG/pr-during-comment-list.json"
+    fi
+    TEST_REVIEW_RESULT="REVIEW-RESULT $head1 NO-FINDINGS" detect_pr
+    count pi 1
+    count review-writes 0
+    [[ ! -e $TEST_LOG/pr-during-comment-list.json ]] || fail 'did not request Conversation comments'
+  done
+}
+
 test_merge_disabled() {
   fixture merge-disabled
   pr_snapshot_file "$head1" false true true
@@ -853,9 +994,11 @@ test_merge_reconciles_without_pi() {
   : > "$ISSUE_DEV_STATE/merge-enabled"
   set_ci SUCCESS
   update_pr_node '.mergeStateStatus = "BLOCKED"'
-  TEST_PROPOSAL="$head1" detect_pr
+  TEST_REVIEW_RESULT="REVIEW-RESULT $head1 NO-FINDINGS" TEST_PROPOSAL="$head1" detect_pr
   count pi 1
   count merged 0
+  count review-writes 1
+  assert_review_write 0 POST 1 "$head1" '判定: **指摘なし**'
   update_pr_node '.mergeStateStatus = "CLEAN"'
   detect_pr
   count pi 1
@@ -974,6 +1117,8 @@ for test in test_issue_gates test_issue_repeat_and_lock test_issue_no_pr_require
   test_issue_pr_confirmed_while_open test_issue_unverified_pr_requires_retry \
   test_issue_retry_comment_api_failures test_issue_comment_retry_through_pr_review test_pr_ci_and_review \
   test_pr_discovery_and_stale_worker test_pr_discovery_rejects_invalid_nodes \
+  test_review_result_without_findings test_review_result_withheld \
+  test_review_result_skips_failed_or_unknown test_review_result_revalidates_target \
   test_merge_disabled test_revision_race test_dirty_completion test_merge_final_nonempty_line \
   test_merge_reconciles_without_pi test_pause_during_merge test_outstanding_repair_blocks_merge \
   test_reap_unseen_merge test_repair_budget test_abnormal_exit test_retry_limit; do
