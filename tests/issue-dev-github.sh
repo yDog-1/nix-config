@@ -48,7 +48,7 @@ pr=$(jq -n '
   def owner: {__typename:"User",login:"yDog-1"};
   ("a" * 40) as $head |
   {data:{repository:{defaultBranchRef:{name:"main"},pullRequest:{
-    number:87,repository:{nameWithOwner:"yDog-1/widget",defaultBranchRef:{name:"main"}},
+    number:87,repository:{nameWithOwner:"yDog-1/widget",defaultBranchRef:{name:"main",target:{oid:("b" * 40)}}},
     author:owner,state:"OPEN",isDraft:false,headRefOid:$head,
     headRefName:"issue-dev/issue-42",baseRefName:"main",baseRefOid:("b" * 40),
     headRepository:{nameWithOwner:"yDog-1/widget"},mergeable:"MERGEABLE",mergeStateStatus:"CLEAN",reviewDecision:null,
@@ -97,6 +97,14 @@ fixture=$(jq '.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRo
 assert_pr 'comment-only repair with no CI' '.repair != null and .review == null and (.mergeReady | not)'
 fixture=$(jq '.data.repository.pullRequest.mergeStateStatus = "BEHIND"' <<< "$pr")
 assert_pr 'required base update needs repair' '.repair != null and .review == null and (.mergeReady | not)'
+original_repair=$(pr_snapshot 87 | jq -r .repair)
+fixture=$(jq '.data.repository.pullRequest.repository.defaultBranchRef.target.oid = ("d" * 40)' <<< "$fixture")
+assert_pr 'base repair uses current tip' '.prBaseOid == ("b" * 40) and .baseOid == ("d" * 40) and .repair != null'
+[[ $(pr_snapshot 87 | jq -r .repair) != "$original_repair" ]]
+fixture=$(jq '.data.repository.pullRequest.baseRefOid = ("d" * 40) | .data.repository.pullRequest.mergeStateStatus = "CLEAN"' <<< "$pr")
+assert_pr 'stale PR base cannot authorize merge' '(.mergeReady | not) and .baseOid == ("b" * 40)'
+fixture=$(jq '.data.repository.pullRequest.baseRefName = "other"' <<< "$pr")
+assert_pr 'default tip cannot stand in for another branch' '(.trusted | not) and .baseOid == null and .repair == null and .review == null'
 fixture=$(jq '.data.repository.pullRequest.isDraft = true' <<< "$feedback")
 assert_pr 'draft feedback is not an implicit repair request' '.repair == null and .review == null and (.mergeReady | not)'
 fixture=$(jq '.data.repository.pullRequest |= (.isDraft = true | .comments.nodes = [
@@ -124,7 +132,8 @@ fixture=$(jq '.data.repository.pullRequest.reviewThreads.pageInfo.hasNextPage = 
 assert_unavailable
 fixture=$(jq '.errors = [{message:"private API error"}]' <<< "$pr")
 assert_unavailable
-for mutation in 'del(.repository)' 'del(.repository.defaultBranchRef)' '.repository.nameWithOwner = "elsewhere/widget"' 'del(.number)'; do
+for mutation in 'del(.repository)' 'del(.repository.defaultBranchRef)' 'del(.repository.defaultBranchRef.target)' \
+  '.repository.defaultBranchRef.target.oid = "bad"' '.repository.nameWithOwner = "elsewhere/widget"' 'del(.number)'; do
   fixture=$(jq ".data.repository.pullRequest |= ($mutation)" <<< "$pr")
   assert_unavailable
 done
@@ -142,7 +151,8 @@ assert_bad_candidate 'two nodes' "$node"$'\n'"$node"
 assert_bad_candidate 'response envelope instead of a node' "$pr"
 for mutation in 'del(.number)' '.number = "87"' '.number = 1.5' '.number = 0' '.number = -1' \
   '.number = 10000000000' '.state = "MERGED"' '.state = "CLOSED"' \
-  'del(.repository)' 'del(.repository.defaultBranchRef)' '.repository.nameWithOwner = "elsewhere/widget"' \
+  'del(.repository)' 'del(.repository.defaultBranchRef)' 'del(.repository.defaultBranchRef.target)' \
+  '.repository.defaultBranchRef.target.oid = "bad"' '.repository.nameWithOwner = "elsewhere/widget"' \
   '.reviewThreads.pageInfo.hasNextPage = true'; do
   assert_bad_candidate "$mutation" "$(jq -c "$mutation" <<< "$node")"
 done

@@ -103,6 +103,7 @@ def signals($result):
                      ($resolved | sort), .reviewDecision == "APPROVED"] else null end),
       mergeReady: ((.isDraft | not) and $ci.success and .mergeable == "MERGEABLE"
         and .mergeStateStatus == "CLEAN" and $result.issueState == "OPEN"
+        and $result.prBaseOid == $result.baseOid
         and ($fix | length) == 0 and all($threads[]; .isResolved)
         and (.reviewDecision | oneof([null, "APPROVED"])))
     };
@@ -111,14 +112,16 @@ def pr:
   require((.number | pr_number) and (.repository.nameWithOwner | same_repo)
     and (.state | pr_state) and (.isDraft | bool)
     and (.headRefOid | oid) and (.baseRefOid | oid) and (.baseRefName | text) and (.headRefName | text))
-  | (.repository.defaultBranchRef.name | require(text)) as $base
-  | ((.author | owner) and (.headRepository.nameWithOwner | same_repo) and .baseRefName == $base) as $local
+  | (.repository.defaultBranchRef | require((.name | text) and (.target.oid | oid))) as $default
+  # The live tip is only the PR's checkout base if the branch names match.
+  | ((.author | owner) and (.headRepository.nameWithOwner | same_repo) and .baseRefName == $default.name) as $local
   | (if $local then linked_issue else null end) as $linked
   | (if $linked != null and .headRefName == "issue-dev/issue-\($linked.number)" then $linked.number else null end) as $issue
   | ($local and (has_label("agent:review") or $issue != null)) as $trusted
   | {number: .number, trusted: $trusted, issue: $issue, linkedIssue: (if $trusted then $linked.number else null end),
      issueState: (if $trusted then $linked.state else null end),
-     head: .headRefOid, base: .baseRefName, baseOid: .baseRefOid, headRef: .headRefName,
+     head: .headRefOid, base: .baseRefName, headRef: .headRefName,
+     prBaseOid: .baseRefOid, baseOid: (if .baseRefName == $default.name then $default.target.oid else null end),
      state: .state, draft: .isDraft, repair: null, review: null, mergeReady: false} as $result
   | if $result.trusted and .state == "OPEN" then signals($result) else $result end;
 

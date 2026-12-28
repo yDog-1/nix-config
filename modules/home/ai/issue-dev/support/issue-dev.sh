@@ -277,36 +277,39 @@ clean_tree() {
   [[ -z $status ]]
 }
 
-prepare_tree() {
-  repo_dir
-  tree=$(worktree_path "$role" "$id")
-  local branch="issue-dev/issue-$id" ref target local_head expected_base
-  base=$(jq -er '.base' <<< "$snap")
-  head=$(jq -r '.head // empty' <<< "$snap")
+# Status 2 means a verified ref moved, not a failed worktree preparation.
+fetch_tree_refs() {
+  local ref expected_base
+  repo_dir || return 1
+  base=$(jq -er '.base' <<< "$snap") || return 1
   ref=$base
   if [[ $kind == pr ]]; then
-    ref=$(jq -er '.headRef' <<< "$snap")
-    [[ $head =~ ^[a-f0-9]{40}$ ]]
-    [[ $role == pr || $ref == "$branch" ]]
+    head=$(jq -er '.head | select(test("^[a-f0-9]{40}$"))' <<< "$snap") || return 1
+    expected_base=$(jq -er '.baseOid | select(test("^[a-f0-9]{40}$"))' <<< "$snap") || return 1
+    ref=$(jq -er '.headRef' <<< "$snap") || return 1
+    [[ $role == pr || $ref == "$branch" ]] || return 1
   fi
-  git check-ref-format "refs/heads/$ref"
-  git check-ref-format "refs/heads/$base"
+  git check-ref-format "refs/heads/$ref" || return 1
+  git check-ref-format "refs/heads/$base" || return 1
   # Do not use the shared FETCH_HEAD across worktrees.
   local fetched="refs/issue-dev/fetched/$role-$id"
   git_local -C "$clone" fetch --no-tags --no-write-fetch-head "$url" \
-    "+refs/heads/$ref:$fetched/head" "+refs/heads/$base:$fetched/base"
-  target=$(git_local -C "$clone" rev-parse "$fetched/head^{commit}")
-  base_head=$(git_local -C "$clone" rev-parse "$fetched/base^{commit}")
-  expected_base=$(jq -r '.baseOid // empty' <<< "$snap")
-  if [[ -n $expected_base && $expected_base != "$base_head" ]]; then
-    log "$repo base $base moved before checkout; skip"
-    return 1
+    "+refs/heads/$ref:$fetched/head" "+refs/heads/$base:$fetched/base" || return 1
+  target=$(git_local -C "$clone" rev-parse "$fetched/head^{commit}") || return 1
+  base_head=$(git_local -C "$clone" rev-parse "$fetched/base^{commit}") || return 1
+  if [[ $kind == pr && $expected_base != "$base_head" ]]; then
+    log "$repo base $base moved before checkout; defer to next poll"
+    return 2
   fi
   if [[ $kind == pr && $head != "$target" ]]; then
-    log "$repo PR #$number moved before checkout; skip"
-    return 1
+    log "$repo PR #$number moved before checkout; defer to next poll"
+    return 2
   fi
+}
 
+prepare_tree() {
+  local local_head
+  tree=$(worktree_path "$role" "$id")
   if [[ ! -f $job/owned ]]; then
     [[ ! -e $tree && ! -L $tree ]]
     if [[ $role == issue ]] && git_local -C "$clone" show-ref --verify --quiet "refs/heads/$branch"; then
@@ -388,7 +391,16 @@ select_event() {
   fi
   if ((rc == 0)); then snapshot_event || rc=$?; fi
   case $rc in
-    0) return 0 ;;
+    0)
+      dispatch=$event
+      if [[ $kind == pr ]]; then
+        # Revalidate checkout identity even for repair signals that don't depend
+        # on the base tip. Don't reset their journal or replay completed repairs.
+        local revision
+        revision=$(jq -c '[.head, .headRef, .base, .baseOid]' <<< "$snap") || return 2
+        dispatch=$(digest "$event:$revision")
+      fi
+      return 0 ;;
     1) return 1 ;;
     3) cleanup_merged >&2 || log "cleanup failed for $repo PR #$number"; return 1 ;;
     *) log "snapshot unavailable: $repo $kind #$number"; return 2 ;;
@@ -506,10 +518,10 @@ deliver_review_result() {
 }
 
 run_event() {
-  local want_role=$1 want_id=$2 want_event=$3
-  local first_role=$role first_id=$id first_event=$event
+  local want_role=$1 want_id=$2 want_dispatch=$3
+  local first_role=$role first_id=$id first_dispatch=$dispatch
   if [[ -n $want_role ]]; then
-    [[ $role == "$want_role" && $id == "$want_id" && $event == "$want_event" ]] || return 0
+    [[ $role == "$want_role" && $id == "$want_id" && $dispatch == "$want_dispatch" ]] || return 0
   fi
   if [[ $kind == pr ]]; then
     local pr_job=$state/jobs/$repo/pr-$number
@@ -526,7 +538,7 @@ run_event() {
   if ((rc != 0)); then
     return "$((rc == 2))"
   fi
-  [[ $role == "$first_role" && $id == "$first_id" && $event == "$first_event" ]] || return 0
+  [[ $role == "$first_role" && $id == "$first_id" && $dispatch == "$first_dispatch" ]] || return 0
   [[ -f $state/enabled ]] || return 0
   if ((delivery_only)); then
     finish_saved_review "$(<"$result_file")"
@@ -541,6 +553,13 @@ run_event() {
       cleanup_merged
     fi
     return 0
+  fi
+  local branch="issue-dev/issue-$id" base head base_head target fetch_status=0
+  if [[ $kind == pr ]]; then
+    fetch_tree_refs || fetch_status=$?
+    # No worktree or attempt changes on a revision race. Other preparation
+    # failures still count toward the existing retry limit.
+    if ((fetch_status == 2)); then return 0; fi
   fi
   if [[ $role == pr && -f $result_file ]]; then
     # A new review supersedes the pending result; never replay the older Pi run.
@@ -558,6 +577,8 @@ run_event() {
   exec > >(exec 8>&- 9>&-; tee "$job/$event-attempt-$attempts.log") 2>&1
   trap 'status=$?; log "worker exited with status $status"' EXIT
   log "$repo $role#$id event ${event:0:12} attempt $attempts"
+  ((fetch_status == 0)) || return "$fetch_status"
+  if [[ $kind == issue ]]; then fetch_tree_refs; fi
   prepare_tree
 
   local prompt role_prompt session sessions
@@ -678,7 +699,7 @@ case ${1:-} in
       repo_dir
       hc run --bg --rm --no-parent --no-notify --name "id-${name:0:24}" --cwd "$clone" \
         --label "herdr.space=$repo" --label "herdr.tab=$repo/$role#$id" --label 'issue-dev.managed=true' \
-        -- "$launcher" run "$kind" "$repo" "$number" "$role" "$id" "$event"
+        -- "$launcher" run "$kind" "$repo" "$number" "$role" "$id" "$dispatch"
     fi
     ;;
   *) log 'usage: issue-dev retry-issue OWNER/REPO NUMBER; issue-dev detect-pr OWNER/REPO < node.json; issue-dev detect|run issue|pr OWNER/REPO NUMBER; issue-dev reap OWNER/REPO'; exit 2 ;;

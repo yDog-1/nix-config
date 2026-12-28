@@ -152,8 +152,8 @@ for ((i=1; i<=$#; i++)); do
 done
 [[ -n $session ]] || { printf 'Pi needs --session-id\n' >&2; exit 2; }
 jq -cn --arg session "$session" --arg cwd "$(pwd -P)" \
-  --arg head "$(git rev-parse HEAD)" --arg branch "$(git branch --show-current)" \
-  '{session:$session,cwd:$cwd,head:$head,branch:$branch}' >> "$TEST_LOG/pi.jsonl"
+  --arg head "$(git rev-parse HEAD)" --arg branch "$(git branch --show-current)" --arg prompt "${!#}" \
+  '{session:$session,cwd:$cwd,head:$head,branch:$branch,prompt:$prompt}' >> "$TEST_LOG/pi.jsonl"
 if [[ ${TEST_HOLD_PI:-0} == 1 ]]; then
   : > "$TEST_LOG/pi-ready"
   for ((i=0; i<1200; i++)); do
@@ -343,7 +343,7 @@ enable_pr_candidate_fixture() {
     --arg head "$head1" --arg base "$base" --arg branch "$TEST_HEAD_REF" '
     def conn($nodes): {pageInfo:{hasNextPage:false},nodes:$nodes};
     def owner: {__typename:"User",login:"yDog-1"};
-    {number:$number, repository:{nameWithOwner:$repo,defaultBranchRef:{name:"main"}},
+    {number:$number, repository:{nameWithOwner:$repo,defaultBranchRef:{name:"main",target:{oid:$base}}},
      author:owner,state:"OPEN",isDraft:false,headRefOid:$head,headRefName:$branch,baseRefName:"main",baseRefOid:$base,
      headRepository:{nameWithOwner:$repo},mergeable:"MERGEABLE",mergeStateStatus:"CLEAN",reviewDecision:null,
      labels:conn([]),closingIssuesReferences:conn([{number:$issue,state:"OPEN",author:owner,repository:{nameWithOwner:$repo}}]),
@@ -821,6 +821,86 @@ test_pr_discovery_and_stale_worker() {
   assert_pi_worktree 0 "pr-$TEST_PR" "$head2"
 }
 
+test_repair_with_stale_pr_base() {
+  pr_candidate_fixture repair-with-stale-pr-base
+  update_pr_node --arg stale "$stale_base" '.baseRefOid = $stale | .mergeable = "CONFLICTING" | .mergeStateStatus = "DIRTY"'
+  detect_pr
+  assert_pi_worktree 0 "issue-$TEST_ISSUE" "$head1"
+  [[ $(pi_value 0 prompt) == *"default base is main at $base."* ]] || fail 'repair did not receive the live base'
+  detect_pr
+  update_pr_node --arg live "$base" '.baseRefOid = $live'
+  detect_pr
+  count hc 1
+  count pi 1
+}
+
+test_repair_ref_moved_before_fetch() {
+  local ref next_base tree journal
+  next_base=$(seed commit-tree "$base^{tree}" -p "$base" -m 'New remote main')
+  for ref in base head; do
+    # Start from an existing implementation worktree with untracked user data.
+    fixture "repair-race-$ref"
+    run_ok run issue
+    tree=$(worktree "issue-$TEST_ISSUE")
+    printf 'keep this\n' > "$tree/local-notes"
+    enable_pr_candidate_fixture
+    update_pr_node --arg stale "$stale_base" '.baseRefOid = $stale | .mergeStateStatus = "BEHIND"'
+    TEST_QUEUE_ONLY=1 detect_pr
+    local -a queued
+    mapfile -t queued < <(jq -r '.argv[]' "$TEST_LOG/hc.jsonl")
+    if [[ $ref == base ]]; then
+      seed push -q "$TEST_URL" "$next_base:refs/heads/main"
+    else
+      publish_head "$head2"
+    fi
+    # GitHub still returns the original observed refs; fetch sees the update.
+    timeout 25 "${queued[@]}"
+    count hc 1
+    count pi 1
+    assert_eq "$base" "$(git -C "$tree" rev-parse HEAD)" 'race changed worktree HEAD'
+    assert_eq 'keep this' "$(<"$tree/local-notes")" 'race changed local data'
+    compgen -G "$(issue_job)/repair-*.event" >/dev/null && fail 'race consumed a repair attempt'
+
+    # Once the observed refs catch up, the next poll can repair exactly once.
+    if [[ $ref == base ]]; then
+      update_pr_node --arg tip "$next_base" '.repository.defaultBranchRef.target.oid = $tip'
+    else
+      update_pr_node --arg head "$head2" '.headRefOid = $head | .commits.nodes[0].commit.oid = $head'
+    fi
+    # The existing untracked file blocks a needed fast-forward; remove only the test fixture.
+    rm -- "$tree/local-notes"
+    detect_pr
+    detect_pr
+    count hc 2
+    count pi 2
+    assert_pi_worktree 1 "issue-$TEST_ISSUE" "$(jq -r '.headRefOid' "$ISSUE_DEV_CONFIG/pr-node.json")"
+    journal=$(compgen -G "$(issue_job)/repair-*.event")
+    assert_eq '1 done' "$(<"$journal")" 'first stable repair attempt'
+    if [[ $ref == base ]]; then
+      [[ $(pi_value 1 prompt) == *"default base is main at $next_base."* ]] || fail 'stable repair used old base'
+    fi
+  done
+}
+
+test_repair_handoff_checks_live_base() {
+  pr_candidate_fixture repair-handoff-checks-live-base
+  set_ci FAILURE
+  TEST_QUEUE_ONLY=1 detect_pr
+  local -a queued
+  mapfile -t queued < <(jq -r '.argv[]' "$TEST_LOG/hc.jsonl")
+  local next_base
+  next_base=$(seed commit-tree "$base^{tree}" -p "$base" -m 'New base for CI repair')
+  seed push -q "$TEST_URL" "$next_base:refs/heads/main"
+  update_pr_node --arg tip "$next_base" '.repository.defaultBranchRef.target.oid = $tip'
+  # Still the same CI repair signal, but the queued checkout identity is stale.
+  timeout 25 "${queued[@]}"
+  count pi 0
+  [[ ! -e $(worktree "issue-$TEST_ISSUE") ]] || fail 'stale base handoff created a worktree'
+  detect_pr
+  count pi 1
+  [[ $(pi_value 0 prompt) == *"default base is main at $next_base."* ]] || fail 'new handoff used old base'
+}
+
 test_pr_discovery_rejects_invalid_nodes() {
   pr_candidate_fixture pr-discovery-rejects-invalid-nodes
   set_ci SUCCESS
@@ -1186,7 +1266,8 @@ failed=0
 for test in test_issue_gates test_issue_repeat_and_lock test_issue_no_pr_requires_retry \
   test_issue_pr_confirmed_while_open test_issue_unverified_pr_requires_retry \
   test_issue_retry_comment_api_failures test_issue_comment_retry_through_pr_review test_pr_ci_and_review \
-  test_pr_discovery_and_stale_worker test_pr_discovery_rejects_invalid_nodes \
+  test_pr_discovery_and_stale_worker test_repair_with_stale_pr_base test_repair_ref_moved_before_fetch \
+  test_repair_handoff_checks_live_base test_pr_discovery_rejects_invalid_nodes \
   test_review_result_without_findings test_review_result_withheld \
   test_review_result_retries_without_pi test_review_result_retry_skips_stale_result \
   test_review_result_skips_failed_or_unknown test_review_result_revalidates_target \
