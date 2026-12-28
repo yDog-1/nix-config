@@ -4,6 +4,9 @@ fragment IssueDevPullRequest on PullRequest {
     nameWithOwner
     defaultBranchRef {
       name
+      target {
+        oid
+      }
     }
   }
   author {
