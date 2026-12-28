@@ -12,6 +12,7 @@
     "yDog-1/kelpi"
     "yDog-1/herdr-kt"
     "yDog-1/ghron"
+    "yDog-1/nix-config"
   ];
 
   runner = pkgs.writeShellScriptBin "issue-dev" ''
