@@ -70,6 +70,49 @@ issue_snapshot() {
   _issue_dev_snapshot issue "$1" -f "head=issue-dev/issue-$1"
 }
 
+issue_candidate_number() {
+  jq -ers --arg repo "$repo" '
+    select(length == 1) | .[0]
+    | select((.repository.nameWithOwner | ascii_downcase) == ($repo | ascii_downcase))
+    | .number | select(type == "number" and . >= 1 and . <= 9999999999 and floor == .)
+  ' 2>/dev/null
+}
+
+issue_dependencies() {
+  local response
+  response=$(gh api graphql -F "query=@$config_dir/issue-dependencies.graphql" \
+    -f "owner=${repo%%/*}" -f "name=${repo#*/}" -F "number=$1") || return
+  jq -ces --arg repo "$repo" --arg number "$1" '
+    def text: type == "string" and length > 0;
+    def reference:
+      (.repository.nameWithOwner | type == "string" and test("\\A[A-Za-z0-9-]+/[A-Za-z0-9_.-]+\\z"))
+      and (.repository.id | text) and (.id | text)
+      and (.number | type == "number" and . >= 1 and . <= 9999999999 and floor == .)
+      and ((.url | ascii_downcase) == ("https://github.com/\(.repository.nameWithOwner)/issues/\(.number)" | ascii_downcase));
+    def known_state:
+      has("stateReason") and (.stateReason | IN(null, "REOPENED", "COMPLETED", "NOT_PLANNED", "DUPLICATE"))
+      and (.state | IN("OPEN", "CLOSED"));
+    def completed: .state == "CLOSED" and .stateReason == "COMPLETED";
+    select(length == 1) | .[0]
+    | select((has("errors") | not) or .errors == [])
+    | .data.repository.issue
+    | select(.number == ($number | tonumber) and (.repository.nameWithOwner | ascii_downcase) == ($repo | ascii_downcase))
+    | .blockedBy as $connection
+    | [$connection.nodes[]? | select(try reference catch false)] as $refs
+    | (($connection.nodes | type == "array" and length <= 10 and length == ($refs | length))
+        and $connection.totalCount == ($refs | length)
+        and $connection.pageInfo.hasNextPage == false
+        and (if ($refs | length) == 0 then ($connection.pageInfo | has("endCursor") and .endCursor == null)
+             else ($connection.pageInfo.endCursor | text) end)
+        and ($refs | all(.[]; known_state)
+          and (unique_by(.id) | length) == length
+          and (unique_by([.repository.id, .number]) | length) == length
+          and (unique_by(.url | ascii_downcase) | length) == length)) as $complete
+    | {ready: ($complete and all($refs[]; completed)), complete: $complete,
+       links: [$refs[] | select(($complete and completed) | not) | .url] | unique}
+  ' <<< "$response"
+} 2>/dev/null
+
 issue_comments() {
   local response
   response=$(gh api --paginate --slurp "repos/$repo/issues/$1/comments") || return
