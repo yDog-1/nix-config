@@ -68,13 +68,11 @@ record_result() {
 snapshot_event() {
   role='' id='' event=''
   if [[ $kind == issue ]]; then
-    snap=$(issue_snapshot "$number") || return 2
     if jq -e '.eligible == true and .hasPR == false' <<< "$snap" >/dev/null; then
       pending issue "$number" initial || return 1
       return 0
     fi
   else
-    snap=$(pr_snapshot "$number") || return 2
     jq -e '.trusted == true' <<< "$snap" >/dev/null || return 1
     case $(jq -r '.state' <<< "$snap") in
       MERGED) return 3 ;;
@@ -229,7 +227,14 @@ cleanup_merged() {
 
 select_event() {
   local rc=0
-  snapshot_event || rc=$?
+  if (($#)); then
+    snap=$1
+  elif [[ $kind == issue ]]; then
+    snap=$(issue_snapshot "$number") || rc=2
+  else
+    snap=$(pr_snapshot "$number") || rc=2
+  fi
+  if ((rc == 0)); then snapshot_event || rc=$?; fi
   case $rc in
     0) return 0 ;;
     1) return 1 ;;
@@ -375,11 +380,20 @@ case ${1:-} in
     allowed "$repo" || { log 'repository is not allowed'; exit 2; }
     reap
     ;;
-  detect|run)
-    action=$1 kind=${2:-} repo=${3:-} number=${4:-}
-    [[ $kind == issue || $kind == pr ]] && allowed "$repo" && valid_number "$number" || { log 'invalid event'; exit 2; }
-    rc=0
-    select_event || rc=$?
+  detect-pr|detect|run)
+    action=$1 rc=0
+    if [[ $action == detect-pr ]]; then
+      repo=${2:-} kind=pr
+      allowed "$repo" || { log 'repository is not allowed'; exit 2; }
+      candidate=$(pr_candidate_snapshot) || { log "invalid or incomplete PR candidate for $repo"; exit 2; }
+      number=$(jq -er '.number' <<< "$candidate")
+      valid_number "$number" || { log 'invalid PR number'; exit 2; }
+      select_event "$candidate" || rc=$?
+    else
+      kind=${2:-} repo=${3:-} number=${4:-}
+      [[ $kind == issue || $kind == pr ]] && allowed "$repo" && valid_number "$number" || { log 'invalid event'; exit 2; }
+      select_event || rc=$?
+    fi
     if ((rc != 0)); then exit "$((rc == 2))"; fi
     if [[ $action == run ]]; then
       run_event "${5:-}" "${6:-}" "${7:-}"
@@ -393,5 +407,5 @@ case ${1:-} in
         -- "$launcher" run "$kind" "$repo" "$number" "$role" "$id" "$event"
     fi
     ;;
-  *) log 'usage: issue-dev detect|run issue|pr OWNER/REPO NUMBER; issue-dev reap OWNER/REPO'; exit 2 ;;
+  *) log 'usage: issue-dev detect-pr OWNER/REPO < node.json; issue-dev detect|run issue|pr OWNER/REPO NUMBER; issue-dev reap OWNER/REPO'; exit 2 ;;
 esac

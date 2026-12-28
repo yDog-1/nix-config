@@ -8,6 +8,7 @@ if [[ ! -f $CONTROLLER ]]; then
   printf 'SKIP: controller not present: %s\n' "$CONTROLLER" >&2
   exit 77
 fi
+snapshot_config=${SNAPSHOT_CONFIG:-$(dirname -- "$CONTROLLER")}
 
 scratch=$(mktemp -d)
 scratch=$(cd -- "$scratch" && pwd -P)
@@ -50,7 +51,7 @@ pr_snapshot() {
 }
 merged_pr_for_issue() {
   [[ $1 == "$TEST_ISSUE" ]] || return 2
-  jq -r --arg n "$TEST_PR" 'select(.state == "MERGED") | $n' "$ISSUE_DEV_CONFIG/pr.json"
+  jq -r 'select(.state == "MERGED") | .number' "$ISSUE_DEV_CONFIG/pr.json"
 }
 MOCK
 printf '%s\n' "$TEST_REPO" > "$scratch/config/repos"
@@ -105,6 +106,7 @@ done
 }
 jq -cn --arg name "$name" --arg label "$label" --arg cwd "$cwd" --args \
   '{name:$name,label:$label,cwd:$cwd,argv:$ARGS.positional}' -- "$@" >> "$TEST_LOG/hc.jsonl"
+if [[ ${TEST_QUEUE_ONLY:-0} == 1 ]]; then exit 0; fi
 if [[ -f $TEST_LOG/issue-at-launch.json ]]; then
   mv -- "$TEST_LOG/issue-at-launch.json" "$ISSUE_DEV_CONFIG/issue.json"
 fi
@@ -158,6 +160,14 @@ set -euo pipefail
 jq -cn --args '$ARGS.positional' -- "$@" >> "$TEST_LOG/gh.jsonl"
 [[ ${1:-} == api ]] || { printf 'unexpected gh command: %s\n' "$*" >&2; exit 2; }
 shift
+if [[ ${1:-} == graphql ]]; then
+  [[ -f $ISSUE_DEV_CONFIG/pr-node.json && " $* " == *" number=$TEST_PR "* ]] || {
+    printf 'unexpected GraphQL request: %s\n' "$*" >&2
+    exit 2
+  }
+  jq '{data:{repository:{defaultBranchRef:.repository.defaultBranchRef,pullRequest:.}}}' "$ISSUE_DEV_CONFIG/pr-node.json"
+  exit
+fi
 method= path= sha= merge_method=
 while (($#)); do
   case $1 in
@@ -179,13 +189,15 @@ done
   printf 'expected compare-and-merge PUT with full sha and squash\n' >&2
   exit 2
 }
-if [[ $sha != "$(jq -r .head "$ISSUE_DEV_CONFIG/pr.json")" ]]; then
+pr_file="$ISSUE_DEV_CONFIG/pr.json"
+if [[ -f $ISSUE_DEV_CONFIG/pr-node.json ]]; then pr_file="$ISSUE_DEV_CONFIG/pr-node.json"; fi
+if [[ $sha != "$(jq -r '.head // .headRefOid' "$pr_file")" ]]; then
   printf 'gh: head changed (HTTP 409)\n' >&2
   exit 1
 fi
 jq -cn --arg sha "$sha" '{sha:$sha}' >> "$TEST_LOG/merged.jsonl"
-jq '.state = "MERGED" | .mergeReady = false' "$ISSUE_DEV_CONFIG/pr.json" > "$TEST_LOG/merged-pr.json"
-mv -- "$TEST_LOG/merged-pr.json" "$ISSUE_DEV_CONFIG/pr.json"
+jq '.state = "MERGED" | if has("mergeReady") then .mergeReady = false else . end' "$pr_file" > "$TEST_LOG/merged-pr.json"
+mv -- "$TEST_LOG/merged-pr.json" "$pr_file"
 printf '{"merged":true,"sha":"%s"}\n' "$sha"
 MOCK
 for mock in "$scratch/bin/"*; do
@@ -241,12 +253,42 @@ pr_snapshot_file() {
   local repair='' review=''
   if [[ $2 == true ]]; then repair=$(event_digest repair "$1" "${6:-initial}"); fi
   if [[ $3 == true ]]; then review=$(event_digest review "$1" "${6:-initial}"); fi
-  jq -n --argjson issue "$TEST_ISSUE" --arg head "$1" --arg baseOid "$base" \
+  jq -n --argjson issue "$TEST_ISSUE" --argjson number "$TEST_PR" --arg head "$1" --arg baseOid "$base" \
     --arg headRef "$TEST_HEAD_REF" --arg state "${5:-OPEN}" --arg repair "$repair" \
     --arg review "$review" --argjson mergeReady "$4" \
     'def signal: if . == "" then null else . end;
-    {trusted:true,issue:$issue,head:$head,base:"main",baseOid:$baseOid,headRef:$headRef,state:$state,
+    {number:$number,trusted:true,issue:$issue,head:$head,base:"main",baseOid:$baseOid,headRef:$headRef,state:$state,
      draft:false,repair:($repair | signal),review:($review | signal),mergeReady:$mergeReady}' > "$ISSUE_DEV_CONFIG/pr.json"
+}
+
+pr_candidate_fixture() {
+  fixture "$1"
+  cp -- "$snapshot_config/"{github.sh,github.jq,pr.graphql} "$ISSUE_DEV_CONFIG/"
+  jq -n --arg repo "$TEST_REPO" --argjson number "$TEST_PR" --argjson issue "$TEST_ISSUE" \
+    --arg head "$head1" --arg base "$base" --arg branch "$TEST_HEAD_REF" '
+    def conn($nodes): {pageInfo:{hasNextPage:false},nodes:$nodes};
+    def owner: {__typename:"User",login:"yDog-1"};
+    {number:$number, repository:{nameWithOwner:$repo,defaultBranchRef:{name:"main"}},
+     author:owner,state:"OPEN",isDraft:false,headRefOid:$head,headRefName:$branch,baseRefName:"main",baseRefOid:$base,
+     headRepository:{nameWithOwner:$repo},mergeable:"MERGEABLE",mergeStateStatus:"CLEAN",reviewDecision:null,
+     labels:conn([]),closingIssuesReferences:conn([{number:$issue,state:"OPEN",author:owner,repository:{nameWithOwner:$repo}}]),
+     commits:{nodes:[{commit:{oid:$head,committedDate:"2026-01-01T00:00:00Z",statusCheckRollup:{
+       state:"PENDING",contexts:conn([{__typename:"CheckRun",status:"IN_PROGRESS",conclusion:null}])}}}]},
+     comments:conn([]),reviewThreads:conn([])}' > "$ISSUE_DEV_CONFIG/pr-node.json"
+}
+
+update_pr_node() {
+  jq "$@" "$ISSUE_DEV_CONFIG/pr-node.json" > "$TEST_LOG/next-node.json"
+  mv -- "$TEST_LOG/next-node.json" "$ISSUE_DEV_CONFIG/pr-node.json"
+}
+
+set_ci() {
+  update_pr_node --arg result "$1" '.commits.nodes[0].commit.statusCheckRollup |=
+    (.state = $result | .contexts.nodes[0] |= (.status = "COMPLETED" | .conclusion = $result))'
+}
+
+detect_pr() {
+  timeout 25 bash "$CONTROLLER" detect-pr "$TEST_REPO" < "$ISSUE_DEV_CONFIG/pr-node.json"
 }
 
 drive() {
@@ -337,9 +379,9 @@ test_issue_repeat_and_lock() {
   count pi 1
   issue_snapshot_file true true
   pr_snapshot_file "$head1" true false false
-  run_ok detect pr
-  count hc 2
-  count launcher 2
+  run_ok run pr
+  count hc 1
+  count launcher 1
   count pi 2
   assert_pi_worktree 1 "issue-$TEST_ISSUE" "$head1"
   assert_eq "$TEST_HEAD_REF" "$(pi_value 1 branch)" 'same issue branch during repair'
@@ -347,35 +389,100 @@ test_issue_repeat_and_lock() {
 }
 
 test_pr_ci_and_review() {
-  fixture pr-ci-and-review
-  pr_snapshot_file "$head1" false false false
-  run_ok detect pr
-  run_ok run pr
+  pr_candidate_fixture pr-ci-and-review
+  detect_pr
+  count hc 0
+  count gh 0
   count pi 0
-  pr_snapshot_file "$head1" true false false
-  run_ok run pr
+
+  # CI changes without a new commit or comment.
+  set_ci FAILURE
+  detect_pr
+  count hc 1
   count pi 1
   assert_pi_worktree 0 "issue-$TEST_ISSUE" "$head1"
-  pr_snapshot_file "$head1" false true false
-  run_ok detect pr
+  set_ci SUCCESS
+  detect_pr
+  count hc 2
   count pi 2
   assert_pi_worktree 1 "pr-$TEST_PR" "$head1"
   assert_eq '' "$(pi_value 1 branch)" 'review must use a detached worktree'
-  run_ok detect pr
-  run_ok run pr
+
+  : > "$TEST_LOG/gh.jsonl"
+  detect_pr
+  count hc 2
+  count gh 0
   count pi 2
-  pr_snapshot_file "$head1" false true false OPEN rereview
-  run_ok detect pr
+
+  # An implementation reply alone changes the review event, not the PR head.
+  update_pr_node '.reviewThreads.nodes = [{id:"t",isResolved:true,comments:{
+    pageInfo:{hasNextPage:false},nodes:[{id:"c",body:"<!-- issue-dev:review --> Handle empty input",
+      createdAt:"2026-01-02T00:00:00Z",lastEditedAt:null,isMinimized:false,state:"SUBMITTED",
+      author:{__typename:"User",login:"yDog-1"},replyTo:null}]}}]'
+  detect_pr
+  count hc 2
+  count gh 0
+  update_pr_node '.reviewThreads.nodes[0].comments.nodes |= (. + [.[0] | .id = "reply" |
+    .createdAt = "2026-01-03T00:00:00Z" | .replyTo = {id:"c"} | .body = "<!-- issue-dev:implementation --> Fixed"])'
+  detect_pr
+  count hc 3
   count pi 3
   assert_pi_worktree 2 "pr-$TEST_PR" "$head1"
   assert_eq "$(pi_value 1 session)" "$(pi_value 2 session)" 'same PR review Pi session ID for re-review'
+
   publish_head "$head2"
-  pr_snapshot_file "$head2" false true false
-  run_ok detect pr
+  update_pr_node --arg head "$head2" '.headRefOid = $head | .commits.nodes[0].commit |=
+    (.oid = $head | .committedDate = "2026-01-04T00:00:00Z")'
+  detect_pr
+  count hc 4
   count pi 4
   assert_pi_worktree 3 "pr-$TEST_PR" "$head2"
   assert_eq "$(pi_value 1 session)" "$(pi_value 3 session)" 'same PR review Pi session ID across revisions'
+  count merged 0
+}
+
+test_pr_discovery_and_stale_worker() {
+  pr_candidate_fixture pr-discovery-and-stale-worker
+  set_ci SUCCESS
+  TEST_QUEUE_ONLY=1 detect_pr
+  count hc 1
+  count launcher 0
   count gh 0
+  count pi 0
+  jq -e --arg launcher "$ISSUE_DEV_LAUNCHER" --arg repo "$TEST_REPO" --arg pr "$TEST_PR" '
+    .argv | length == 8 and .[:7] == [$launcher,"run","pr",$repo,$pr,"pr",$pr]
+      and (.[7] | test("^[0-9a-f]{64}$"))' "$TEST_LOG/hc.jsonl" >/dev/null || fail 'unexpected PR handoff'
+
+  # A new head leaves the role and ID unchanged but invalidates the fingerprint.
+  local -a queued
+  mapfile -t queued < <(jq -r '.argv[]' "$TEST_LOG/hc.jsonl")
+  publish_head "$head2"
+  update_pr_node --arg head "$head2" '.headRefOid = $head | .commits.nodes[0].commit |=
+    (.oid = $head | .committedDate = "2026-01-04T00:00:00Z")'
+  timeout 25 "${queued[@]}"
+  count launcher 1
+  [[ -s $TEST_LOG/gh.jsonl ]] || fail 'scheduled worker did not re-read GitHub'
+  count pi 0
+  [[ ! -d $ISSUE_DEV_STATE/worktrees ]] || fail 'stale handoff created a worktree'
+
+  detect_pr
+  count hc 2
+  count pi 1
+  assert_pi_worktree 0 "pr-$TEST_PR" "$head2"
+}
+
+test_pr_discovery_rejects_invalid_nodes() {
+  pr_candidate_fixture pr-discovery-rejects-invalid-nodes
+  set_ci SUCCESS
+  local mutation status
+  for mutation in '.repository.nameWithOwner = "yDog-1/other"' '.number = 1.5' 'del(.repository.defaultBranchRef)'; do
+    status=0
+    jq "$mutation" "$ISSUE_DEV_CONFIG/pr-node.json" | timeout 25 bash "$CONTROLLER" detect-pr "$TEST_REPO" || status=$?
+    [[ $status == 0 || $status == 2 ]] || fail "unexpected status $status for $mutation"
+    count hc 0
+    count gh 0
+    count pi 0
+  done
 }
 
 test_merge_disabled() {
@@ -416,7 +523,6 @@ test_dirty_completion() {
   printf 'uncommitted work\n' > "$path/local-notes"
   pr_snapshot_file "$head1" false false false MERGED
   issue_snapshot_file true true
-  run_ok detect pr
   run_ok run pr
   count pi 2
   count gh 0
@@ -435,14 +541,15 @@ test_merge_final_nonempty_line() {
 }
 
 test_merge_reconciles_without_pi() {
-  fixture merge-deferred
+  pr_candidate_fixture merge-deferred
   : > "$ISSUE_DEV_STATE/merge-enabled"
-  pr_snapshot_file "$head1" false true false
-  TEST_PROPOSAL="$head1" run_ok detect pr
+  set_ci SUCCESS
+  update_pr_node '.mergeStateStatus = "BLOCKED"'
+  TEST_PROPOSAL="$head1" detect_pr
   count pi 1
-  count gh 0
-  pr_snapshot_file "$head1" false true true
-  run_ok detect pr
+  count merged 0
+  update_pr_node '.mergeStateStatus = "CLEAN"'
+  detect_pr
   count pi 1
   count merged 1
 }
@@ -511,6 +618,7 @@ test_retry_limit() {
 set +e
 failed=0
 for test in test_issue_gates test_issue_repeat_and_lock test_pr_ci_and_review \
+  test_pr_discovery_and_stale_worker test_pr_discovery_rejects_invalid_nodes \
   test_merge_disabled test_revision_race test_dirty_completion test_merge_final_nonempty_line \
   test_merge_reconciles_without_pi test_pause_during_merge test_outstanding_repair_blocks_merge \
   test_reap_unseen_merge test_repair_budget test_abnormal_exit test_retry_limit; do

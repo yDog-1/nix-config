@@ -57,14 +57,23 @@
     done
     exit "$rc"
   '';
+  prQuery = query: pkgs.writeText (baseNameOf query) (builtins.readFile query + builtins.readFile ./support/pr-fields.graphql);
+  openPRs = prQuery ./support/open-prs.graphql;
   jobsFor = repo: [
     {
       query = ''repo:${repo} is:issue is:open author:yDog-1 label:"agent:ready"'';
       command = [(lib.getExe runner) "detect" "issue" repo "{{.Number}}"];
     }
     {
-      query = "repo:${repo} is:pr is:open author:yDog-1";
-      command = [(lib.getExe runner) "detect" "pr" repo "{{.Number}}"];
+      command = [(lib.getExe runner) "detect-pr" repo];
+      graphql = {
+        query_file = "${openPRs}";
+        connection = "repository.pullRequests";
+        variables = {
+          owner = lib.head (lib.splitString "/" repo);
+          name = lib.last (lib.splitString "/" repo);
+        };
+      };
     }
   ];
 in {
@@ -91,7 +100,7 @@ in {
     "issue-dev/github.sh".source = ./support/github.sh;
     "issue-dev/github.jq".source = ./support/github.jq;
     "issue-dev/issue.graphql".source = ./support/issue.graphql;
-    "issue-dev/pr.graphql".source = ./support/pr.graphql;
+    "issue-dev/pr.graphql".source = prQuery ./support/pr.graphql;
   };
 
   systemd.user.services.issue-dev-poll = {

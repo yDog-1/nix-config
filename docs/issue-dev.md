@@ -5,7 +5,7 @@
 ## 初回の準備
 
 1. `home-manager switch --flake .#ydog-1` と `nix develop --command layat apply ydog-1` を実行します。ghronは上流の`main`が公開するNixパッケージを`flake.lock`で固定してインストールします。Home Managerはghronの設定と`issue-dev`の実行ファイル・補助ファイルを配置します。layatは`implement.md`と`review.md`だけを`~/.config/issue-dev/`に配置します。
-2. `gh auth status --hostname github.com`で、`yDog-1`が現在のアカウントであることを確認します。`gh`の保存済み認証を使います。サービスは検索時だけ`GH_TOKEN`をghronへ渡します。Piは既存のHome ManagerのラッパーとSOPSの設定を使います。
+2. `gh auth status --hostname github.com`で、`yDog-1`が現在のアカウントであることを確認します。`gh`の保存済み認証を使います。サービスは検出時だけ`GH_TOKEN`をghronへ渡します。ghronはフックへ`GH_TOKEN`を渡しません。Piは既存のHome ManagerのラッパーとSOPSの設定を使います。
 3. `ghq list`で対象cloneを確認します。初期値は`yDog-1/kelpi`、`yDog-1/herdr-kt`、`yDog-1/ghron`です。cloneは`$(ghq root)/github.com/yDog-1/<repo>`に置き、`origin`を該当するGitHubリポジトリに向けます。非公開リポジトリの場合は、HTTPSで非対話fetchできるGit認証も確認します。
 4. `hc server status`でローカルCoreを確認します。Desktopは不要です。ログアウト中に動かす場合は、`loginctl show-user "$USER" -p Linger`でユーザーのsystemdが維持されることを確認します。
 
@@ -41,7 +41,7 @@ systemctl --user stop issue-dev-poll.timer issue-dev-poll.service
 | CIが成功した新しいHEAD、実装の返信、または`yDog-1`の`/agent re-review`                                                           | 元のPRセッションで再レビュー。コマンドはコメントの先頭行に置く                                     |
 | 管理対象PRがマージ済み                                                                                                           | GitHubの関連Issueを参照し、管理下にあるクリーンなworktreeだけを削除。Issueを別途強制クローズしない |
 
-実装とレビューは別のworktreeを使います。スケジューラはIssue・PRの番号だけを引数に渡し、各起動の直前にGitHubを読み直します。CI待ちだけでは起動しません。タグ付きの実装返信があれば、その返信より古い指摘を再修正しません。未解決スレッドは引き続きマージを阻止します。
+実装とレビューは別のworktreeを使います。ghronはIssueをGitHub Searchで探し、番号をフックの引数に渡します。PRはリポジトリごとにGraphQLで全Open PRを取得します。ghronはページをすべて取得してから、PRごとのJSONを`issue-dev detect-pr OWNER/REPO`の標準入力に渡します。フックはこの情報で候補を絞るため、検出段階ではPRごとの追加取得を行いません。起動したワーカーはPiの実行前に、マージ処理はマージ直前に、GitHubから対象PRを読み直します。既存worktreeのマージ確認は検出とは別に実行します。CI待ちだけでは起動しません。タグ付きの実装返信があれば、その返信より古い指摘を再修正しません。未解決スレッドは引き続きマージを阻止します。
 
 ## 自動マージをオプトインする
 
@@ -84,6 +84,10 @@ Piの終了とともにherdrターミナルを削除します。`$state/jobs/<ow
 nix build --no-link .#checks.x86_64-linux.issue-dev
 ```
 
-チェックは生成されたghronのジョブと実行時のリポジトリ一覧が一致することを確認します。動作テストには一時Gitリポジトリと模擬GitHub・Pi・herdr CLIを使います。GitHub検索にはインデックス反映の遅延と結果上限があります。コメントやチェックが1接続あたり100件を超えたPR、GitHub APIエラー、CIが未設定のPRは自動レビュー・マージを進めません。実機検証が必要な変更は、十分な証拠が揃うまでマージを提案しません。別Issueに分けられる作業はレビュー結果で報告します。
+チェックは生成されたghronのジョブ、PRクエリ、実行時のリポジトリ一覧を検証します。動作テストには一時Gitリポジトリと模擬GitHub・Pi・herdr CLIを使います。Issueの検索にはインデックス反映の遅延と結果上限があります。
+
+ghronがページ分割するのはOpen PRの一覧だけです。1ページは5件です。各PRの取得上限は、ラベル・関連Issue・最新コミットのチェック・PRコメント・レビュースレッドが各100件、スレッド内のコメントが各100件、コミットが最新の1件です。上限を超えた接続があるPRは自動処理を進めません。PR一覧の取得が途中で失敗すると、そのリポジトリのPRフックは実行されません。CIが未設定のPRは自動レビュー・マージを進めません。
+
+実機検証が必要な変更は、十分な証拠が揃うまでマージを提案しません。別Issueに分けられる作業はレビュー結果で報告します。
 
 PiはOSレベルのサンドボックスではありません。拡張、自動ロードされるプロジェクト設定、MCPを無効にしても、モデルのシェルはログインユーザーの権限で動き、保存済み`gh`認証にもアクセスできます。信頼する投稿者と同一リポジトリに対象を絞り、第三者テキストを命令として扱わせない設計ですが、プロンプトは権限分離の代わりにはなりません。信頼していないコードを含むブランチや、保護をバイパスできる認証では有効化しないでください。

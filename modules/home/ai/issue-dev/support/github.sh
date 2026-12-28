@@ -5,8 +5,12 @@ _issue_dev_snapshot() {
   if [[ $kind == merged ]]; then query=issue; fi
   response=$(gh api graphql -F "query=@$config_dir/$query.graphql" \
     -f "owner=${repo%%/*}" -f "name=${repo#*/}" -F "number=$requested" "$@") || return
-  jq -ces --arg kind "$kind" --arg repo "$repo" --arg head "issue-dev/issue-$requested" \
-    -f "$config_dir/github.jq" <<<"$response"
+  _issue_dev_normalize "$kind" "$requested" <<<"$response"
+} 2>/dev/null
+
+_issue_dev_normalize() {
+  jq -ces --arg kind "$1" --arg repo "$repo" --arg number "$2" --arg head "issue-dev/issue-$2" \
+    -f "$config_dir/github.jq"
 } 2>/dev/null
 
 issue_snapshot() {
@@ -20,8 +24,19 @@ merged_pr_for_issue() {
 }
 
 pr_snapshot() {
-  local snapshot key signals digest
+  local snapshot
   snapshot=$(_issue_dev_snapshot pr "$1") || return
+  _issue_dev_fingerprint "$snapshot"
+}
+
+pr_candidate_snapshot() {
+  local snapshot
+  snapshot=$(_issue_dev_normalize pr-candidate "") || return
+  _issue_dev_fingerprint "$snapshot"
+}
+
+_issue_dev_fingerprint() {
+  local snapshot=$1 key signals digest
   for key in repair review; do
     signals=$(jq -c --arg key "$key" '.[$key]' <<<"$snapshot") || return
     if [[ $signals != null ]]; then

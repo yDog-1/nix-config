@@ -1,6 +1,7 @@
 def require($ok): if $ok then . else error("incomplete GitHub response") end;
 def text: type == "string" and length > 0;
 def oid: text and test("^[0-9a-f]{40}$");
+def pr_number: type == "number" and . >= 1 and . <= 9999999999 and floor == .;
 def bool: type == "boolean";
 def oneof($values): . as $value | $values | index($value) != null;
 def pr_state: oneof(["OPEN", "MERGED", "CLOSED"]);
@@ -106,24 +107,35 @@ def signals($result):
         and (.reviewDecision | oneof([null, "APPROVED"])))
     };
 
-def pr($base):
-  .pullRequest | require((.state | pr_state) and (.isDraft | bool)
+def pr:
+  require((.number | pr_number) and (.repository.nameWithOwner | same_repo)
+    and (.state | pr_state) and (.isDraft | bool)
     and (.headRefOid | oid) and (.baseRefOid | oid) and (.baseRefName | text) and (.headRefName | text))
+  | (.repository.defaultBranchRef.name | require(text)) as $base
   | ((.author | owner) and (.headRepository.nameWithOwner | same_repo) and .baseRefName == $base) as $local
   | (if $local then linked_issue else null end) as $linked
   | (if $linked != null and .headRefName == "issue-dev/issue-\($linked.number)" then $linked.number else null end) as $issue
   | ($local and (has_label("agent:review") or $issue != null)) as $trusted
-  | {trusted: $trusted, issue: $issue, linkedIssue: (if $trusted then $linked.number else null end),
+  | {number: .number, trusted: $trusted, issue: $issue, linkedIssue: (if $trusted then $linked.number else null end),
      issueState: (if $trusted then $linked.state else null end),
      head: .headRefOid, base: .baseRefName, baseOid: .baseRefOid, headRef: .headRefName,
      state: .state, draft: .isDraft, repair: null, review: null, mergeReady: false} as $result
   | if $result.trusted and .state == "OPEN" then signals($result) else $result end;
 
 require(length == 1) | .[0]
-| require((has("errors") | not) or .errors == [])
-| .data.repository | (.defaultBranchRef.name | require(text)) as $base
-| if $kind == "issue" then issue($base)
-  elif $kind == "merged" then
-    branch_prs | map(select((.author | owner) and .baseRefName == $base and .state == "MERGED")
-      | .number | require(type == "number" and . > 0 and floor == .)) | max // ""
-  else pr($base) end
+| if $kind == "pr-candidate" then
+    require(.state == "OPEN") | pr
+  else
+    require((has("errors") | not) or .errors == [])
+    | .data.repository
+    | if $kind == "pr" then
+        .pullRequest | require((.number | tostring) == $number) | pr
+      else
+        (.defaultBranchRef.name | require(text)) as $base
+        | if $kind == "issue" then issue($base)
+          else
+            branch_prs | map(select((.author | owner) and .baseRefName == $base and .state == "MERGED")
+              | .number | require(type == "number" and . > 0 and floor == .)) | max // ""
+          end
+      end
+  end

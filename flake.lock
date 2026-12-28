@@ -386,11 +386,11 @@
         "nixpkgs": "nixpkgs"
       },
       "locked": {
-        "lastModified": 1798410672,
-        "narHash": "sha256-jn47SQSZBv3896tWCau1rnQllZHWkNZSZKYyd8kcuI4=",
+        "lastModified": 1798420961,
+        "narHash": "sha256-wD8k8/I5eEPaG1HWQUYzcjqTJuf9PgJI6rbXrvL1ZSY=",
         "owner": "yDog-1",
         "repo": "ghron",
-        "rev": "611bc937c97dc528fcbe3925edb065a3d88020d3",
+        "rev": "dbbe26c9a4a3907ce93a54fe4802bcf4507463d6",
         "type": "github"
       },
       "original": {

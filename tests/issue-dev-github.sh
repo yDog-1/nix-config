@@ -13,10 +13,18 @@ gh() {
 }
 
 assert_pr() {
-  local scenario=$1 output
+  local scenario=$1 output candidate
   output=$(pr_snapshot 87) || { printf 'FAIL [%s]: snapshot failed\n' "$scenario" >&2; exit 1; }
-  jq -e "$2" <<< "$output" >/dev/null || {
+  jq -e ".number == 87 and ($2)" <<< "$output" >/dev/null || {
     printf 'FAIL [%s]: %s\n' "$scenario" "$output" >&2
+    exit 1
+  }
+  candidate=$(jq -c '.data.repository.pullRequest' <<< "$fixture" | pr_candidate_snapshot) || {
+    printf 'FAIL [%s]: raw candidate snapshot failed\n' "$scenario" >&2
+    exit 1
+  }
+  jq -e --argjson fresh "$output" '. == $fresh' <<< "$candidate" >/dev/null || {
+    printf 'FAIL [%s]: candidate %s differs from fresh snapshot %s\n' "$scenario" "$candidate" "$output" >&2
     exit 1
   }
 }
@@ -26,6 +34,7 @@ pr=$(jq -n '
   def owner: {__typename:"User",login:"yDog-1"};
   ("a" * 40) as $head |
   {data:{repository:{defaultBranchRef:{name:"main"},pullRequest:{
+    number:87,repository:{nameWithOwner:"yDog-1/widget",defaultBranchRef:{name:"main"}},
     author:owner,state:"OPEN",isDraft:false,headRefOid:$head,
     headRefName:"issue-dev/issue-42",baseRefName:"main",baseRefOid:("b" * 40),
     headRepository:{nameWithOwner:"yDog-1/widget"},mergeable:"MERGEABLE",mergeStateStatus:"CLEAN",reviewDecision:null,
@@ -101,6 +110,35 @@ fixture=$(jq '.data.repository.pullRequest.reviewThreads.pageInfo.hasNextPage = 
 assert_unavailable
 fixture=$(jq '.errors = [{message:"private API error"}]' <<< "$pr")
 assert_unavailable
+for mutation in 'del(.repository)' 'del(.repository.defaultBranchRef)' '.repository.nameWithOwner = "elsewhere/widget"' 'del(.number)'; do
+  fixture=$(jq ".data.repository.pullRequest |= ($mutation)" <<< "$pr")
+  assert_unavailable
+done
+
+node=$(jq -c '.data.repository.pullRequest' <<< "$pr")
+assert_bad_candidate() {
+  local scenario=$1 output
+  if output=$(pr_candidate_snapshot <<< "$2" 2>/dev/null) || [[ -n $output ]]; then
+    printf 'FAIL [%s]: expected candidate rejection, got <%s>\n' "$scenario" "$output" >&2
+    exit 1
+  fi
+}
+assert_bad_candidate 'invalid JSON' '{'
+assert_bad_candidate 'two nodes' "$node"$'\n'"$node"
+assert_bad_candidate 'response envelope instead of a node' "$pr"
+for mutation in 'del(.number)' '.number = "87"' '.number = 1.5' '.number = 0' '.number = -1' \
+  '.number = 10000000000' '.state = "MERGED"' '.state = "CLOSED"' \
+  'del(.repository)' 'del(.repository.defaultBranchRef)' '.repository.nameWithOwner = "elsewhere/widget"' \
+  '.reviewThreads.pageInfo.hasNextPage = true'; do
+  assert_bad_candidate "$mutation" "$(jq -c "$mutation" <<< "$node")"
+done
+for number in 1 9999999999; do
+  jq -c --argjson number "$number" '.number = $number' <<< "$node" | pr_candidate_snapshot |
+    jq -e --argjson number "$number" '.number == $number' >/dev/null || {
+      printf 'FAIL: rejected valid candidate number %s\n' "$number" >&2
+      exit 1
+    }
+done
 
 fixture=$(jq -n '
   def conn($nodes): {pageInfo:{hasNextPage:false},nodes:$nodes};
