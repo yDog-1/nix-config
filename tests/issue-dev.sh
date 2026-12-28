@@ -202,6 +202,7 @@ fi
 pr_comments="$TEST_LOG/pr-comments.jsonl"
 pr_node="$ISSUE_DEV_CONFIG/pr-node.json"
 if [[ $# == 3 && $1 == --paginate && $2 == --slurp && $3 == "repos/$TEST_REPO/issues/$TEST_PR/comments" ]]; then
+  [[ ${TEST_RESULT_LIST_FAILURE:-0} != 1 ]] || exit 1
   if [[ -f $TEST_LOG/pr-during-comment-list.json ]]; then
     mv -- "$TEST_LOG/pr-during-comment-list.json" "$pr_node"
   fi
@@ -210,6 +211,7 @@ if [[ $# == 3 && $1 == --paginate && $2 == --slurp && $3 == "repos/$TEST_REPO/is
 fi
 if [[ $# == 5 && $1 == --method && $4 == -f && $5 == body=* ]]; then
   method=$2 body=${5#body=}
+  [[ ${TEST_RESULT_WRITE_FAILURE:-} != rejected ]] || exit 1
   timestamp=2026-01-02T00:00:00Z
   case $method in
     POST)
@@ -234,6 +236,7 @@ if [[ $# == 5 && $1 == --method && $4 == -f && $5 == body=* ]]; then
     body,createdAt:.created_at,lastEditedAt:null,isMinimized:false,author:{__typename:"User",login:.user.login}}))' \
     "$pr_node" > "$TEST_LOG/pr-with-result.json"
   mv -- "$TEST_LOG/pr-with-result.json" "$pr_node"
+  [[ ${TEST_RESULT_WRITE_FAILURE:-} != ambiguous ]] || exit 1
   exit
 fi
 method= path= sha= merge_method=
@@ -897,6 +900,71 @@ test_review_result_withheld() {
   count merged 0
 }
 
+test_review_result_retries_without_pi() {
+  pr_candidate_fixture review-result-retries-without-pi
+  set_ci SUCCESS
+  TEST_REVIEW_RESULT="REVIEW-RESULT $head1 NO-FINDINGS" TEST_RESULT_LIST_FAILURE=1 detect_pr
+  local pending="$ISSUE_DEV_STATE/jobs/$TEST_REPO/pr-$TEST_PR/review-result.pending"
+  [[ -f $pending ]] || fail 'did not persist result after listing failed'
+  count pi 1
+  count pr-comments 0
+
+  # Recover a worker interrupted between saving the result and marking Pi done.
+  local journal="${pending%/*}/$(jq -er '.event' "$pending").event"
+  printf '1 started\n' > "$journal"
+  TEST_RESULT_WRITE_FAILURE=rejected detect_pr
+  assert_eq '1 done' "$(<"$journal")" 'recovered review journal'
+  [[ -f $pending ]] || fail 'discarded result after POST failed'
+  count pi 1
+  count pr-comments 0
+
+  # GitHub committed the POST but its response was lost. The next attempt must
+  # confirm the existing comment instead of POSTing it again.
+  TEST_RESULT_WRITE_FAILURE=ambiguous detect_pr
+  [[ -f $pending ]] || fail 'discarded result before confirming ambiguous POST'
+  count pi 1
+  count pr-comments 1
+  detect_pr
+  [[ ! -e $pending ]] || fail 'did not clear confirmed result'
+  count pi 1
+  count review-writes 1
+  assert_review_write 0 POST 1 "$head1" '判定: **指摘なし**'
+  detect_pr
+  count hc 4
+  count pi 1
+  count merged 0
+
+  add_review_thread true
+  reply_and_resolve_review_thread
+  TEST_REVIEW_RESULT="REVIEW-RESULT $head1 WITHHELD device" TEST_RESULT_WRITE_FAILURE=rejected detect_pr
+  [[ -f $pending ]] || fail 'discarded result after PATCH failed'
+  count pi 2
+  count review-writes 1
+  detect_pr
+  [[ ! -e $pending ]] || fail 'did not clear updated result'
+  count pi 2
+  count pr-comments 1
+  count review-writes 2
+  assert_review_write 1 PATCH 1 "$head1" $'判定: **指摘なし・承認保留**\n\n不足している検証: 実機検証'
+}
+
+test_review_result_retry_skips_stale_result() {
+  pr_candidate_fixture review-result-retry-skips-stale-result
+  set_ci SUCCESS
+  TEST_REVIEW_RESULT="REVIEW-RESULT $head1 NO-FINDINGS" TEST_RESULT_LIST_FAILURE=1 detect_pr
+  count pi 1
+  count review-writes 0
+  publish_head "$head2"
+  update_pr_node --arg head "$head2" '.headRefOid = $head | .commits.nodes[0].commit.oid = $head'
+  TEST_REVIEW_RESULT="REVIEW-RESULT $head2 WITHHELD device" detect_pr
+  count pi 2
+  count review-writes 1
+  assert_review_write 0 POST 1 "$head2" $'判定: **指摘なし・承認保留**\n\n不足している検証: 実機検証'
+  detect_pr
+  count pi 2
+  count review-writes 1
+}
+
 test_review_result_skips_failed_or_unknown() {
   pr_candidate_fixture review-result-failed-or-unknown
   set_ci SUCCESS
@@ -925,6 +993,8 @@ test_review_result_revalidates_target() {
       jq --arg head "$head2" '.headRefOid = $head | .commits.nodes[0].commit.oid = $head' \
         "$ISSUE_DEV_CONFIG/pr-node.json" > "$TEST_LOG/pr-during-comment-list.json"
     else
+      # Exercise the same immediately-before-write check on a delivery retry.
+      TEST_REVIEW_RESULT="REVIEW-RESULT $head1 NO-FINDINGS" TEST_RESULT_LIST_FAILURE=1 detect_pr
       jq '.state = "CLOSED"' "$ISSUE_DEV_CONFIG/pr-node.json" > "$TEST_LOG/pr-during-comment-list.json"
     fi
     TEST_REVIEW_RESULT="REVIEW-RESULT $head1 NO-FINDINGS" detect_pr
@@ -1118,6 +1188,7 @@ for test in test_issue_gates test_issue_repeat_and_lock test_issue_no_pr_require
   test_issue_retry_comment_api_failures test_issue_comment_retry_through_pr_review test_pr_ci_and_review \
   test_pr_discovery_and_stale_worker test_pr_discovery_rejects_invalid_nodes \
   test_review_result_without_findings test_review_result_withheld \
+  test_review_result_retries_without_pi test_review_result_retry_skips_stale_result \
   test_review_result_skips_failed_or_unknown test_review_result_revalidates_target \
   test_merge_disabled test_revision_race test_dirty_completion test_merge_final_nonempty_line \
   test_merge_reconciles_without_pi test_pause_during_merge test_outstanding_repair_blocks_merge \

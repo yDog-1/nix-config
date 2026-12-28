@@ -200,8 +200,15 @@ reconcile_issues() {
   return "$failed"
 }
 
+review_result_matches() {
+  jq -e --argjson reviewed "$1" '
+    .trusted == true and .state == "OPEN" and
+    ([.head, .base, .baseOid, .headRef] == ($reviewed | [.head, .base, .baseOid, .headRef]))
+  ' <<< "$2" >/dev/null
+}
+
 snapshot_event() {
-  role='' id='' event=''
+  role='' id='' event='' delivery_only=0
   if [[ $kind == issue ]]; then
     if issue_needs_pr "$snap"; then
       pending issue "$number" initial || return 1
@@ -214,16 +221,26 @@ snapshot_event() {
       OPEN) ;;
       *) return 1 ;;
     esac
-    local issue repair review
+    local issue repair review saved='' saved_event=''
+    result_file=$state/jobs/$repo/pr-$number/review-result.pending
     issue=$(jq -r '.issue // empty' <<< "$snap")
     repair=$(jq -r '.repair // empty' <<< "$snap")
     review=$(jq -r '.review // empty' <<< "$snap")
     if valid_number "$issue" && [[ -n $repair ]] && pending issue "$issue" "pr:$number:repair:$repair" "repair-$number-"; then
       return 0
     fi
-    if [[ -n $review ]]; then
-      if merge_pending "$review"; then return 0; fi
-      if [[ ! -f $record.merge ]] && pending pr "$number" "review:$review"; then return 0; fi
+    if [[ -n $review ]] && merge_pending "$review"; then return 0; fi
+    if [[ -f $result_file ]]; then
+      saved=$(<"$result_file") || return 2
+      saved_event=$(jq -er '.event | select(test("^[a-f0-9]{64}$"))' <<< "$saved") || return 2
+    fi
+    if [[ -n $review && ! -f $record.merge ]] && pending pr "$number" "review:$review" && [[ $event != "$saved_event" ]]; then
+      return 0
+    fi
+    if [[ -n $saved_event ]] && review_result_matches "$saved" "$snap"; then
+      select_record pr "$number" "deliver-review:$saved_event"
+      delivery_only=1
+      return 0
     fi
   fi
   return 1
@@ -406,11 +423,10 @@ try_merge() {
   fi
 }
 
-publish_review_result() {
-  local line=$1 prefix="REVIEW-RESULT $head " verdict marker message gaps comments existing fresh comment_id
+render_review_result() {
+  local line=$1 prefix="REVIEW-RESULT $head " verdict message gaps
   [[ $line == "$prefix"* ]] || return 0
   verdict=${line#"$prefix"}
-  marker="<!-- issue-dev:review-result:$head -->"
   message="レビュー対象: \`$head\`"$'\n\n'
   case $verdict in
     NO-FINDINGS) message+='判定: **指摘なし**' ;;
@@ -428,8 +444,39 @@ publish_review_result() {
       ;;
     *) return 0 ;;
   esac
-  message+=$'\n\n'"$marker"
-  [[ -f $state/enabled ]] || return 0
+  printf '%s\n\n<!-- issue-dev:review-result:%s -->\n' "$message" "$head"
+}
+
+stage_review_result() {
+  local message tmp
+  message=$(render_review_result "$1") || return
+  [[ -n $message ]] || return 0
+  tmp=$(mktemp "$job/.result.XXXXXX") || return
+  if ! jq -c --arg event "$event" --argjson attempts "$attempts" --arg body "$message" '
+    {head, base, baseOid, headRef, event:$event, attempts:$attempts, body:$body}
+  ' <<< "$snap" > "$tmp" || ! mv -T -- "$tmp" "$result_file"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+}
+
+finish_saved_review() {
+  # Recover a crash between saving the result and marking the Pi event done.
+  local saved_event record attempts
+  saved_event=$(jq -er '.event | select(test("^[a-f0-9]{64}$"))' <<< "$1") || return
+  attempts=$(jq -er --argjson limit "$attempt_limit" '
+    .attempts | select(type == "number" and floor == . and . >= 1 and . <= $limit)
+  ' <<< "$1") || return
+  record=$job/$saved_event.event
+  record_result done
+}
+
+publish_review_result() {
+  local reviewed=$1 reviewed_head marker message comments existing fresh comment_id
+  reviewed_head=$(jq -er '.head | select(test("^[a-f0-9]{40}$"))' <<< "$reviewed") || return
+  message=$(jq -er '.body | select(type == "string")' <<< "$reviewed") || return
+  marker="<!-- issue-dev:review-result:$reviewed_head -->"
+  [[ -f $state/enabled ]] || return 1
   comments=$(issue_comments "$number") || return
   existing=$(jq -c --arg marker "$marker" '
     map(select(.user.type == "User" and (.user.login | ascii_downcase) == "ydog-1"
@@ -439,15 +486,22 @@ publish_review_result() {
   if [[ $existing != null ]]; then comment_id=$(jq -r '.id | tostring' <<< "$existing") || return; fi
   # Do this after listing comments, immediately before the GitHub write.
   fresh=$(pr_snapshot "$number") || return
-  jq -e --argjson reviewed "$snap" '
-    .trusted == true and .state == "OPEN" and
-    ([.head, .base, .baseOid, .headRef] == ($reviewed | [.head, .base, .baseOid, .headRef]))
-  ' <<< "$fresh" >/dev/null || return 0
-  [[ -f $state/enabled ]] || return 0
+  review_result_matches "$reviewed" "$fresh" || return 0
+  [[ -f $state/enabled ]] || return 1
   if [[ $existing == null ]]; then
     post_issue_comment "$number" "$message"
   else
     update_issue_comment "$comment_id" "$message"
+  fi
+}
+
+deliver_review_result() {
+  local saved
+  saved=$(<"$result_file") || return
+  if publish_review_result "$saved"; then
+    rm -f -- "$result_file"
+  else
+    log "review result comment not confirmed for $repo PR #$number; delivery deferred"
   fi
 }
 
@@ -474,6 +528,11 @@ run_event() {
   fi
   [[ $role == "$first_role" && $id == "$first_id" && $event == "$first_event" ]] || return 0
   [[ -f $state/enabled ]] || return 0
+  if ((delivery_only)); then
+    finish_saved_review "$(<"$result_file")"
+    deliver_review_result
+    return
+  fi
   if [[ $role == pr && -f $record.merge ]]; then
     exec > >(exec 8>&- 9>&-; tee -a "$job/$event-merge.log") 2>&1
     try_merge
@@ -482,6 +541,11 @@ run_event() {
       cleanup_merged
     fi
     return 0
+  fi
+  if [[ $role == pr && -f $result_file ]]; then
+    # A new review supersedes the pending result; never replay the older Pi run.
+    finish_saved_review "$(<"$result_file")"
+    rm -f -- "$result_file"
   fi
   local cursor=0
   attempts=$((attempts + 1))
@@ -538,9 +602,10 @@ run_event() {
         log "merge proposed but disabled or not linked to a managed Issue"
       fi
     fi
-    publish_review_result "$result_line" || log "review result comment not confirmed for $repo PR #$number at $head"
+    stage_review_result "$result_line"
   fi
   record_result done
+  if [[ $role == pr && -f $result_file ]]; then deliver_review_result; fi
   if [[ -f $record.merge ]]; then try_merge; fi
   log "finished $repo $role#$id event ${event:0:12}"
   if [[ $role == pr ]]; then
