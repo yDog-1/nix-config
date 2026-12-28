@@ -1,0 +1,354 @@
+"""Initial scheduler integration: real controller/git, fixture GitHub/Core/Pi."""
+import json
+import os
+import select
+import shutil
+import signal
+import subprocess as sp
+import sys
+import tempfile
+from pathlib import Path
+
+OWNER = dict(__typename="User", login="yDog-1")
+REPO, OTHER = "yDog-1/widget", "yDog-1/other"
+
+
+def read(path):
+    return json.loads(path.read_text())
+
+
+def write(path, value):
+    tmp = path.with_name(f"{path.name}.{os.getpid()}")
+    tmp.write_text(json.dumps(value))
+    tmp.replace(path)
+
+
+def conn(nodes):
+    return dict(totalCount=len(nodes), pageInfo=dict(hasNextPage=False, endCursor="end" if nodes else None), nodes=nodes)
+
+
+def label(name):
+    return dict(name=name)
+
+
+def issue(repo, number, parent=None, *, labels=(), state="OPEN", author=OWNER):
+    return dict(id=f"{repo}-{number}", number=number, state=state,
+                stateReason="COMPLETED" if state == "CLOSED" else None,
+                author=author, repository=dict(nameWithOwner=repo, id=repo),
+                url=f"https://github.com/{repo}/issues/{number}",
+                parent=dict(id=f"{repo}-{parent}", number=parent, repository=dict(nameWithOwner=repo)) if parent else None,
+                body="", labels=conn(list(map(label, labels))), subIssues=conn([]), blockedBy=conn([]),
+                closedByPullRequestsReferences=conn([]))
+
+
+def model_file(repo):
+    return Path(os.environ["MOCK_ROOT"], repo.split("/")[1] + ".json")
+
+
+def model(repo):
+    return read(model_file(repo))
+
+
+def change_pr(repo, number, state, *, close=False, linked=True):
+    data = model(repo)
+    pr = dict(number=number + 100, state=state, author=OWNER, baseRefName="main",
+              headRefName=f"issue-dev/issue-{number}", headRepository=dict(nameWithOwner=repo), isDraft=True)
+    data["prs"] = [p for p in data["prs"] if p["number"] != pr["number"]] + [pr]
+    target = data["issues"][str(number)]
+    target["closedByPullRequestsReferences"] = conn([
+        dict(number=pr["number"], state=state, repository=dict(nameWithOwner=repo))] if linked else [])
+    if close:
+        target.update(state="CLOSED", stateReason="COMPLETED")
+    if number == 1 and close:
+        data["issues"]["2"]["blockedBy"] = conn([target])
+    write(model_file(repo), data)
+
+
+def log(name, value):
+    with Path(os.environ["MOCK_ROOT"], name).open("a") as f:
+        f.write(json.dumps(value) + "\n")
+
+
+def gh(args):
+    if args[:2] == ["api", "graphql"]:
+        fields = dict(arg.split("=", 1) for arg in args[2:] if "=" in arg)
+        query = Path(fields["query"]).name
+        repo = f'{fields["owner"]}/{fields["name"]}'
+        data = model(repo)
+        issues = data["issues"]
+        node = dict(nameWithOwner=repo, defaultBranchRef=dict(name="main"))
+        number = fields.get("number")
+        if query == "initial-queue.graphql":
+            for key, name in [("ready", "agent:ready"), ("parents", "agent:autopilot")]:
+                node[key] = conn([dict(number=i["number"]) for i in issues.values()
+                                  if i["state"] == "OPEN" and label(name) in i["labels"]["nodes"]])
+        elif query == "initial-prs.graphql":
+            node["pullRequests"] = conn([pr for pr in data["prs"] if pr["state"] == "OPEN"])
+            if data.get("incomplete_prs"):
+                node["pullRequests"]["pageInfo"]["hasNextPage"] = True
+        elif query in {"autopilot-parent.graphql", "issue.graphql", "issue-dependencies.graphql"}:
+            mutation = os.environ.get("CHECKOUT_RACE")
+            tree = Path(os.environ["ISSUE_DEV_STATE"], "worktrees", repo, "issue-1", ".git")
+            if mutation and tree.exists():
+                if mutation == "parent":
+                    issues["50"]["labels"] = conn([])
+                elif mutation == "dependencies":
+                    issues["1"]["blockedBy"] = conn([issue(repo, 80)])
+                write(model_file(repo), data)
+            node["issue"] = issues.get(number)
+            if query == "issue.graphql":
+                node["branchPRs"] = conn([pr for pr in data["prs"] if pr["headRefName"] == fields["head"]])
+        else:
+            raise AssertionError(args)
+        print(json.dumps(dict(data=dict(repository=node))))
+    elif args == ["api", "user", "--jq", ".login"]:
+        print("yDog-1")
+    elif args[:3] == ["api", "--paginate", "--slurp"]:
+        parts = args[-1].split("/")
+        file = Path(os.environ["MOCK_ROOT"], f"comments-{parts[2]}-{parts[4]}")
+        print(json.dumps([read(file) if file.exists() else []]))
+    elif args[:2] == ["api", "--method"]:
+        method, endpoint, _, body = args[2:]
+        parts = endpoint.split("/")
+        repo = parts[2]
+        stamp = "2026-01-02T00:00:00Z"
+        if method == "POST":
+            number = int(parts[4])
+            file = Path(os.environ["MOCK_ROOT"], f"comments-{repo}-{number}")
+            assert not file.exists()
+            comments = [dict(id=1000 + number, body=body[5:], created_at=stamp, updated_at=stamp,
+                             user=dict(type="User", login="yDog-1"))]
+        else:
+            assert method == "PATCH"
+            number = int(parts[-1]) - 1000
+            file = Path(os.environ["MOCK_ROOT"], f"comments-{repo}-{number}")
+            comments = read(file)
+            comments[0]["body"] = body[5:]
+        write(file, comments)
+        log("status", [repo, number, body])
+    else:
+        raise AssertionError(args)
+
+
+def mock(name, args):
+    if name == "gh":
+        gh(args)
+    elif name == "ghq":
+        assert args == ["root"]
+        print(Path(os.environ["MOCK_ROOT"], "ghq"))
+    elif name == "hc":
+        command = args[args.index("--") + 1:]
+        log("queued", command)
+        if not os.environ.get("QUEUE_ONLY"):
+            os.execvp(command[0], command)
+    else:
+        assert name == "pi"
+        prompt = args[-1]
+        _, _, repo, _, number, *_ = prompt.split()
+        number = int(number.removeprefix("#"))
+        log("starts", [repo, number, prompt])
+        if os.environ.get("HOLD_PI"):
+            print(f"MOCK PI STARTED {os.getpgrp()} {os.getpid()}", flush=True)
+            signal.pause()
+        elif not os.environ.get("NO_PR"):
+            change_pr(repo, number, "OPEN")
+
+
+def init(repo):
+    issues = [issue(repo, 1, 50), issue(repo, 2, 50), issue(repo, 3, 50), issue(repo, 4, 50),
+              issue(repo, 5, 51), issue(repo, 6, 50, author=dict(__typename="User", login="other")),
+              issue(repo, 7, 50), issue(repo, 50, labels=["agent:autopilot"]),
+              issue(repo, 51, labels=["agent:autopilot"]), issue(repo, 60)]
+    a, b = issues[-3:-1]
+    a["body"] = "## Issue-dev autopilot\n```issue-dev\n- #7: repo-only\n- #6: repo-only\n- #2: repo-only\n- #1: repo-only\n```\n\n#4 requires a real device.\n- #3: repo-only"
+    b["body"] = "## Issue-dev autopilot\n```issue-dev\n- #5: repo-only\n```"
+    # #7 is approved in text, but GitHub doesn't list it as a direct child.
+    a["subIssues"] = conn([*issues[:4], issues[5]])
+    b["subIssues"] = conn([issues[4]])
+    issues[1]["blockedBy"] = conn([issues[0]])
+    bot = dict(number=901, state="OPEN", headRefName="issue-dev/issue-901", author=dict(__typename="Bot", login="dependabot"),
+               headRepository=dict(nameWithOwner=repo))
+    unrelated = dict(bot, number=902, author=OWNER, headRefName="some-other-work")
+    write(model_file(repo), dict(issues={str(i["number"]): i for i in issues}, prs=[bot, unrelated]))
+
+
+def test(root):
+    os.environ.update(MOCK_ROOT=str(root), ISSUE_DEV_STATE=str(root / "state"), HOME=str(root),
+                      GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=str(root / "gitconfig"))
+    controller = Path(os.environ.get("CONTROLLER", Path(__file__).resolve().parents[1] /
+                                     "modules/home/ai/issue-dev/support/issue-dev.sh")).resolve()
+    config = root / "config"
+    config.mkdir()
+    for entry in Path(os.environ.get("SNAPSHOT_CONFIG", controller.parent)).iterdir():
+        if entry.is_file():
+            shutil.copyfile(entry, config / entry.name)
+    os.environ["ISSUE_DEV_CONFIG"] = str(config)
+    (config / "repos").write_text(f"{REPO}\n{OTHER}\n")
+    (root / "state").mkdir()
+    (root / "state/enabled").touch()
+    bin_dir = root / "bin"
+    bin_dir.mkdir()
+    bash = shutil.which("bash")
+    assert bash
+    for name in ["gh", "ghq", "hc", "pi", "issue-dev"]:
+        command = (f'exec bash "{controller}" "$@"' if name == "issue-dev" else
+                   f'exec "{sys.executable}" "{Path(__file__).resolve()}" {name} "$@"')
+        exe = bin_dir / name
+        exe.write_text(f'#!{bash}\n{command}\n')
+        exe.chmod(0o700)
+    os.environ.update(PATH=f'{bin_dir}:{os.environ["PATH"]}', ISSUE_DEV_LAUNCHER=str(bin_dir / "issue-dev"))
+
+    def git(*args):
+        sp.run(["git", *map(str, args)], check=True, timeout=10, capture_output=True)
+
+    remote = root / "remote"
+    git("init", "-b", "main", remote)
+    git("-C", remote, "-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--allow-empty", "-m", "base")
+    for repo in [REPO, OTHER]:
+        url = f"https://github.com/{repo}.git"
+        git("config", "--global", "--add", f"url.{remote.as_uri()}.insteadOf", url)
+        (root / "ghq/github.com/yDog-1").mkdir(parents=True, exist_ok=True)
+        git("clone", url, root / "ghq/github.com" / repo)
+        init(repo)
+
+    def run(*args, status=0, **env):
+        proc = sp.run(["issue-dev", *args], env=os.environ | env, timeout=25, capture_output=True, text=True)
+        assert proc.returncode == status, (args, proc.returncode, proc.stdout, proc.stderr)
+
+    def logs(name):
+        path = root / name
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def starts():
+        return [tuple(entry[:2]) for entry in logs("starts")]
+
+    def schedule(repo=REPO, **kw):
+        run("schedule-initial", repo, **kw)
+
+    def reconcile(repo=REPO, **kw):
+        run("reconcile-issues", repo, **kw)
+
+    def edit(fn, repo=REPO):
+        data = model(repo)
+        fn(data)
+        write(model_file(repo), data)
+
+    # A pre-existing draft with no local journal/closing link still occupies the slot.
+    change_pr(REPO, 60, "OPEN", linked=False)
+    schedule()
+    assert starts() == []
+    edit(lambda d: d.update(prs=[pr for pr in d["prs"] if pr["number"] != 160]))
+
+    # Incomplete inventories can't authorize starts.
+    edit(lambda d: d.update(incomplete_prs=True))
+    schedule(status=1)
+    edit(lambda d: d.update(incomplete_prs=False))
+    edit(lambda d: d["issues"]["50"]["subIssues"]["pageInfo"].update(hasNextPage=True))
+    schedule(status=1)
+    edit(lambda d: d["issues"]["50"]["subIssues"]["pageInfo"].update(hasNextPage=False))
+    assert starts() == []
+
+    # Authorization or dependencies can change after the worker has its slot
+    # and prepared a checkout. Neither invalidation consumes an attempt.
+    schedule(CHECKOUT_RACE="parent")
+    assert starts() == [] and not list((root / "state/jobs").rglob("*.event"))
+    edit(lambda d: d["issues"]["50"].update(labels=conn([label("agent:autopilot")])))
+    git("-C", root / "ghq/github.com" / REPO, "worktree", "remove", root / "state/worktrees" / REPO / "issue-1")
+    schedule(CHECKOUT_RACE="dependencies")
+    assert starts() == [] and not list((root / "state/jobs").rglob("*.event"))
+    edit(lambda d: d["issues"]["1"].update(blockedBy=conn([])))
+
+    # Two already-queued dispatches contend. Hold the first Pi, attempt a
+    # concurrent scheduler and a manually ready worker, then kill it hard.
+    schedule(QUEUE_ONLY="1")
+    schedule(QUEUE_ONLY="1")
+    first, second = logs("queued")[-2:]
+    assert first == second
+    with sp.Popen(first, text=True, stdout=sp.PIPE, stderr=sp.STDOUT,
+                  env=os.environ | {"HOLD_PI": "1"}, start_new_session=True) as worker:
+        pi_group, pidfds = None, []
+        try:
+            # Wait for one explicit Pi handshake, not for any remote state.
+            assert select.select([worker.stdout], [], [], 15)[0]
+            for line in worker.stdout:
+                if line.startswith("MOCK PI STARTED "):
+                    pi_group, pi_pid = map(int, line.split()[-2:])
+                    pidfds = [os.pidfd_open(pid) for pid in (pi_pid, pi_group)]
+                    break
+            else:
+                raise AssertionError("first worker exited before Pi started")
+            edit(lambda d: d["issues"]["60"].update(labels=conn([label("agent:ready")])))
+            schedule()
+            run(*second[1:])
+            run("run", "issue", REPO, "60")
+            schedule(OTHER)
+            assert starts() == [(REPO, 1), (OTHER, 1)]
+        finally:
+            os.killpg(worker.pid, signal.SIGKILL)
+            # GNU timeout puts Pi in a separate group, which still holds the
+            # repository lock after the controller dies. End both explicitly.
+            if pi_group is not None:
+                os.killpg(pi_group, signal.SIGKILL)
+            for fd in pidfds:
+                assert select.select([fd], [], [], 5)[0]
+                os.close(fd)
+    reconcile()
+    schedule()
+    assert starts() == [(REPO, 1), (OTHER, 1)]
+    assert "結果を記録せず終了" in read(root / "comments-widget-1")[0]["body"]
+    assert "autopilot parent #50" in logs("starts")[0][2]
+    edit(lambda d: d["issues"]["60"].update(labels=conn([])))
+
+    # GitHub evidence recovers an interrupted worker. A draft/open PR and
+    # then a merged PR with an OPEN Issue each keep both parents serialized.
+    change_pr(REPO, 1, "OPEN")
+    reconcile()
+    before = logs("status")
+    reconcile()
+    assert logs("status") == before
+    schedule()
+    change_pr(REPO, 1, "MERGED")
+    reconcile()
+    schedule()
+    assert starts() == [(REPO, 1), (OTHER, 1)]
+    change_pr(REPO, 1, "MERGED", close=True, linked=False)
+    reconcile()
+    schedule()
+    assert starts() == [(REPO, 1), (OTHER, 1)]
+    change_pr(REPO, 1, "MERGED", close=True)
+    reconcile()
+    schedule()
+    schedule()
+    assert starts() == [(REPO, 1), (OTHER, 1), (REPO, 2)]
+
+    # Closing without merging is not progress. It needs the same trusted retry
+    # as manual work, and a revoked parent cannot authorize that retry.
+    change_pr(REPO, 2, "CLOSED")
+    reconcile()
+    schedule()
+    assert "マージされずに終了" in read(root / "comments-widget-2")[0]["body"]
+    edit(lambda d: d["issues"]["50"].update(labels=conn([])))
+    run("retry-issue", REPO, "2", status=1)
+    edit(lambda d: d["issues"]["50"].update(labels=conn([label("agent:autopilot")])))
+    run("retry-issue", REPO, "2")
+    schedule()
+    assert starts() == [(REPO, 1), (OTHER, 1), (REPO, 2), (REPO, 2)]
+    change_pr(REPO, 2, "MERGED", close=True)
+    reconcile()
+    schedule()
+    assert starts()[-1] == (REPO, 5)
+    assert not any(number in {3, 4, 6, 7, 50, 51, 60} for _, number in starts())
+    change_pr(OTHER, 1, "MERGED", close=True)
+    edit(lambda d: d["issues"]["60"].update(labels=conn([label("agent:ready")])), OTHER)
+    reconcile(OTHER)
+    schedule(OTHER)
+    assert starts()[-1] == (OTHER, 60) and "autopilot parent" not in logs("starts")[-1][2]
+    print("issue-dev autopilot integration passed")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        mock(sys.argv[1], sys.argv[2:])
+    else:
+        with tempfile.TemporaryDirectory() as directory:
+            test(Path(directory))

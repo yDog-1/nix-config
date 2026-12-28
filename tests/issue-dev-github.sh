@@ -165,17 +165,54 @@ for number in 1 9999999999; do
 done
 
 fixture=$(jq -n '
-  def conn($nodes): {pageInfo:{hasNextPage:false},nodes:$nodes};
-  {data:{repository:{defaultBranchRef:{name:"main"}, issue:{state:"OPEN",author:{__typename:"User",login:"ydog-1"},
-    labels:conn([{name:"agent:ready"}]),closedByPullRequestsReferences:conn([{state:"OPEN"}])},
+  def conn($nodes): {totalCount:($nodes | length),pageInfo:{hasNextPage:false},nodes:$nodes};
+  {data:{repository:{nameWithOwner:"yDog-1/widget",defaultBranchRef:{name:"main"},
+    issue:{id:"i42",number:42,state:"OPEN",stateReason:null,parent:null,subIssues:{totalCount:0},author:{__typename:"User",login:"ydog-1"},
+    labels:conn([{name:"agent:ready"}]),closedByPullRequestsReferences:conn([{number:87,state:"OPEN",repository:{nameWithOwner:"yDog-1/widget"}}])},
     branchPRs:conn([{number:87,state:"MERGED",headRefName:"issue-dev/issue-42",baseRefName:"main",
       headRepository:{nameWithOwner:"yDog-1/widget"},author:{__typename:"User",login:"ydog-1"}}])}}}')
 issue_snapshot 42 | jq -e '.eligible and .hasPR and .base == "main"' >/dev/null
 [[ $(merged_pr_for_issue 42) == 87 && -z $(merged_pr_for_issue 43) ]]
-fixture=$(jq '.data.repository.branchPRs.nodes = []' <<< "$fixture")
+merged=$fixture
+fixture=$(jq '.data.repository.branchPRs |= (.nodes = [] | .totalCount = 0)' <<< "$fixture")
 issue_snapshot 42 | jq -e '.hasPR' >/dev/null
 fixture=$(jq '.data.repository.issue.closedByPullRequestsReferences.nodes[0].state = "CLOSED"' <<< "$fixture")
 issue_snapshot 42 | jq -e '.hasPR | not' >/dev/null
+merged=$(jq '.data.repository.issue |= (.state = "CLOSED" | .stateReason = "COMPLETED" |
+  .closedByPullRequestsReferences.nodes[0].state = "MERGED")' <<< "$merged")
+fixture=$merged
+issue_snapshot 42 | jq -e '.implementation == "complete" and (.eligible | not)' >/dev/null
+for mutation in '.issue.stateReason = "NOT_PLANNED"' '.issue.closedByPullRequestsReferences.nodes[0].number = 88' \
+  '.issue.closedByPullRequestsReferences.nodes[0].repository.nameWithOwner = "other/widget"'; do
+  fixture=$(jq ".data.repository |= ($mutation)" <<< "$merged")
+  issue_snapshot 42 | jq -e '.implementation == "merged"' >/dev/null
+done
+fixture=$(jq '.data.repository.branchPRs.nodes[0].baseRefName = "not-main"' <<< "$merged")
+issue_snapshot 42 | jq -e '.implementation == "none"' >/dev/null
+
+parent_fixture=$(jq -n '
+  def conn($nodes): {totalCount:($nodes | length),pageInfo:{hasNextPage:false},nodes:$nodes};
+  def author: {__typename:"User",login:"yDog-1"};
+  def child($n): {id:"id\($n)",number:$n,state:"OPEN",author:author,repository:{nameWithOwner:"yDog-1/widget"}};
+  {data:{repository:{nameWithOwner:"yDog-1/widget",issue:{id:"p",number:50,state:"OPEN",author:author,
+    body:"## Issue-dev autopilot\n```issue-dev\n- #4: repo-only\n- #3: repo-only\n- #2: repo-only\n- #1: repo-only\n```",
+    labels:conn([{name:"agent:autopilot"}]),subIssues:conn([child(4), child(1),
+      (child(2) | .repository.nameWithOwner = "yDog-1/another"),
+      (child(3) | .author.login = "another"), child(5)])}}}}')
+fixture=$parent_fixture
+_issue_dev_snapshot autopilot-parent 50 | jq -e '[.children[].number] == [1,4]' >/dev/null
+for mutation in '.state = "CLOSED"' '.author.__typename = "Bot"' '.labels.nodes[0].name = "agent:ready"' \
+  '.body |= "quoted text\n" + .' '.body |= sub("#4";"#1")' '.body |= sub("repo-only";"real-device")'; do
+  fixture=$(jq ".data.repository.issue |= ($mutation)" <<< "$parent_fixture")
+  _issue_dev_snapshot autopilot-parent 50 | jq -e '.children == []' >/dev/null
+done
+for mutation in '.subIssues.pageInfo.hasNextPage = true' '.subIssues.totalCount += 1' '.number = 52'; do
+  fixture=$(jq ".data.repository.issue |= ($mutation)" <<< "$parent_fixture")
+  if _issue_dev_snapshot autopilot-parent 50; then
+    printf 'FAIL: incomplete parent snapshot accepted: %s\n' "$mutation" >&2
+    exit 1
+  fi
+done
 
 empty=$(jq -cn '{data:{repository:{issue:{number:42,repository:{nameWithOwner:"yDog-1/widget"},
   blockedBy:{nodes:[],totalCount:0,pageInfo:{hasNextPage:false,endCursor:null}}}}}}')

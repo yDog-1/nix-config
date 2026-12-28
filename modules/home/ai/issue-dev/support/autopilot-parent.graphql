@@ -1,0 +1,42 @@
+query ($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    nameWithOwner
+    issue(number: $number) {
+      id
+      number
+      state
+      author {
+        __typename
+        login
+      }
+      body
+      labels(first: 100) {
+        totalCount
+        pageInfo {
+          hasNextPage
+        }
+        nodes {
+          name
+        }
+      }
+      subIssues(first: 100) {
+        totalCount
+        pageInfo {
+          hasNextPage
+        }
+        nodes {
+          id
+          number
+          state
+          author {
+            __typename
+            login
+          }
+          repository {
+            nameWithOwner
+          }
+        }
+      }
+    }
+  }
+}

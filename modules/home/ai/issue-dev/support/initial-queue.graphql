@@ -1,0 +1,31 @@
+query ($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    nameWithOwner
+    ready: issues(
+      first: 100
+      states: OPEN
+      filterBy: { createdBy: "yDog-1", labels: ["agent:ready"] }
+    ) {
+      totalCount
+      pageInfo {
+        hasNextPage
+      }
+      nodes {
+        number
+      }
+    }
+    parents: issues(
+      first: 100
+      states: OPEN
+      filterBy: { createdBy: "yDog-1", labels: ["agent:autopilot"] }
+    ) {
+      totalCount
+      pageInfo {
+        hasNextPage
+      }
+      nodes {
+        number
+      }
+    }
+  }
+}

@@ -21,7 +21,7 @@ export TEST_URL="https://github.com/$TEST_REPO.git"
 export TEST_HEAD_REF="issue-dev/issue-$TEST_ISSUE"
 mkdir -p "$HOME" "$scratch/bin" "$scratch/config"
 support=$(dirname -- "$CONTROLLER")
-cp -- "$support"/{pr-stops.sh,status.sh,start-pi.py,issue-dependencies.graphql} "$scratch/config/"
+cp -- "$support"/{pr-stops.sh,status.sh,initial.sh,start-pi.py,initial-prs.graphql,issue-dependencies.graphql} "$scratch/config/"
 cp -- "$support/github.sh" "$scratch/config/github-base.sh"
 export PATH="$scratch/bin:$PATH"
 
@@ -42,6 +42,10 @@ assert_eq() {
 
 cat > "$scratch/config/github.sh" <<'MOCK'
 if [[ -n ${config_dir:-} ]]; then source "$config_dir/github-base.sh"; fi
+initial_pr_inventory_mock() { printf '[]\n'; }
+_issue_dev_snapshot() {
+  [[ $1 == initial-prs ]] && initial_pr_inventory_mock
+}
 issue_snapshot() {
   [[ $# == 1 && $1 == "$TEST_ISSUE" && -f $ISSUE_DEV_CONFIG/issue.json ]] || return 2
   cat "$ISSUE_DEV_CONFIG/issue.json"
@@ -216,6 +220,11 @@ if [[ $# == 3 && $1 == user && $2 == --jq && $3 == .login ]]; then
   exit
 fi
 if [[ ${1:-} == graphql ]]; then
+  if [[ " $* " == *" query=@$ISSUE_DEV_CONFIG/initial-prs.graphql "* ]]; then
+    jq -n --arg repo "$TEST_REPO" '{data:{repository:{nameWithOwner:$repo,
+      pullRequests:{totalCount:0,pageInfo:{hasNextPage:false},nodes:[]}}}}'
+    exit
+  fi
   if [[ " $* " == *" query=@$ISSUE_DEV_CONFIG/issue-dependencies.graphql "* ]]; then
     [[ $* == *" -f owner=${TEST_REPO%%/*} -f name=${TEST_REPO#*/} -F number=$TEST_ISSUE" ]] || exit 2
     [[ ${TEST_DEPENDENCIES_UNAVAILABLE:-0} != 1 ]] || { echo 'private diagnostic' >&2; exit 1; }
@@ -378,7 +387,7 @@ fixture() {
 
 issue_snapshot_file() {
   jq -n --argjson eligible "$1" --argjson hasPR "$2" \
-    '{eligible:$eligible,base:"main",hasPR:$hasPR}' > "$ISSUE_DEV_CONFIG/issue.json"
+    '{eligible:$eligible,owned:true,base:"main",hasPR:$hasPR,implementation:(if $hasPR then "open" else "none" end)}' > "$ISSUE_DEV_CONFIG/issue.json"
 }
 
 # No repair/review work is requested while CI is pending. The failure and
@@ -621,7 +630,7 @@ test_issue_dependencies() {
   count pi 1
   assert_pi_worktree 0 "issue-$TEST_ISSUE" "$prerequisite_head"
   count comments 1
-  jq -e '.body | contains("自動初回実装: 完了")' "$TEST_LOG/comments.jsonl" >/dev/null
+  jq -e '.body | contains("自動初回実装: PRのマージ待ち")' "$TEST_LOG/comments.jsonl" >/dev/null
 }
 
 test_issue_repeat_and_lock() {
@@ -705,7 +714,8 @@ test_issue_no_pr_requires_retry() {
   # The current eligibility, PR association, and worker lock all gate retry.
   issue_snapshot_file false false
   reconcile_ok
-  issue_snapshot_file true true
+  jq '.eligible = true | .hasPR = true' "$ISSUE_DEV_CONFIG/issue.json" > "$TEST_LOG/unrelated-pr.json"
+  mv -- "$TEST_LOG/unrelated-pr.json" "$ISSUE_DEV_CONFIG/issue.json"
   reconcile_ok
   rm -- "$ISSUE_DEV_CONFIG/issue.json"
   reconcile_with_api_error
@@ -778,12 +788,11 @@ test_issue_pr_confirmed_while_open() {
   count hc 1
   count pi 1
 
-  # A completed initial record cannot be rearmed even if the association is lost.
-  issue_snapshot_file true false
+  # An open implementation PR keeps the initial slot and ignores retry commands.
   append_issue_comment yDog-1 User 2026-01-02T00:00:00Z '/agent retry'
   reconcile_ok
   count comment-post 1
-  jq -e '.body | contains("対応するPRを確認しました")' "$TEST_LOG/comment-post.jsonl" >/dev/null
+  jq -e '.body | contains("PRのマージ待ち")' "$TEST_LOG/comment-post.jsonl" >/dev/null
   run_ok detect issue
   count hc 1
   count pi 1

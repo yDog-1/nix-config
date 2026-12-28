@@ -15,7 +15,7 @@ valid_number() { [[ $1 =~ ^[1-9][0-9]{0,9}$ ]]; }
 digest() { local sum; sum=$(printf '%s' "$1" | sha256sum); printf '%s' "${sum%% *}"; }
 
 if [[ ! -f $state/enabled ]]; then
-  if [[ ${1:-} == retry-issue ]]; then log 'automation is disabled'; exit 1; fi
+  if [[ ${1:-} == retry-issue || ${1:-} == verify-autopilot ]]; then log 'automation is disabled'; exit 1; fi
   exit 0
 fi
 # shellcheck source=github.sh
@@ -24,6 +24,9 @@ source "$config_dir/github.sh"
 source "$config_dir/pr-stops.sh"
 # shellcheck source=status.sh
 source "$config_dir/status.sh"
+# shellcheck source=initial.sh
+source "$config_dir/initial.sh"
+parent=''
 
 select_record() {
   role=$1 id=$2 event=$(digest "$3")
@@ -49,7 +52,10 @@ pending() {
   select_record "$@"
   attempts=0 result=started
   if [[ -f $record ]]; then
-    read -r attempts result _ < "$record" || return 1
+    local phase
+    read -r attempts result phase _ < "$record" || return 1
+    # Never replay an uncertain start. Only a confirmed failure can retry.
+    if [[ $1 == issue && $3 == initial && $attempts != 0 && $phase != exited ]]; then return 1; fi
   fi
   [[ $attempts =~ ^[0-9]$ && $attempts -lt $attempt_limit && $result == started ]] || return 1
   if [[ -n ${4:-} ]]; then
@@ -87,22 +93,22 @@ record_result() {
 }
 
 issue_needs_pr() {
-  jq -e '.eligible == true and .hasPR == false' <<< "$1" >/dev/null
+  jq -e '.hasPR == false' <<< "$1" >/dev/null && initial_authorized "$1"
 }
 
 # Hold the initial job lock while checking and publishing so concurrent
 # detectors/workers cannot post the same waiting comment twice.
 initial_dependencies_ready() {
-  local dependencies reason links=''
+  local dependencies reason links='' rc=1
   if ! dependencies=$(issue_dependencies "$number"); then
-    reason='GitHubで前提Issueを取得できませんでした。'
+    reason='GitHubで前提Issueを取得できませんでした。' rc=2
   elif jq -e '.ready == true' <<< "$dependencies" >/dev/null; then
     return 0
   else
     if jq -e '.complete == true' <<< "$dependencies" >/dev/null; then
       reason='完了（CLOSED / COMPLETED）していない前提Issueがあります。'
     else
-      reason='前提Issueの一覧が不完全なため、すべての完了を確認できませんでした。'
+      reason='前提Issueの一覧が不完全なため、すべての完了を確認できませんでした。' rc=2
     fi
     links=$(jq -r '.links[] | "- <\(.)>"' <<< "$dependencies") || links=''
   fi
@@ -111,44 +117,51 @@ initial_dependencies_ready() {
   if [[ -n $links ]]; then body+=$'\n\n'"$links"; fi
   publish_task_status initial "$body" '' create initial-wait ||
     log "$repo Issue #$number: dependency wait notification deferred"
-  return 1
+  return "$rc"
 }
 
 block_initial() {
   local nonce
   nonce=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n') || return
   [[ $nonce =~ ^[a-f0-9]{32}$ ]] || return 1
-  record_result blocked "$1" "$nonce" - "$2"
+  record_result blocked "$1" "$nonce" - "$2" "${parent:--}"
 }
 
 finish_initial() {
   local fresh reason=github-unavailable
-  if fresh=$(issue_snapshot "$number"); then
-    if jq -e '.hasPR == true' <<< "$fresh" >/dev/null; then
-      record_result done
+  if fresh=$(issue_snapshot "$number") && jq -e '.owned == true and (.hasPR | type == "boolean")' <<< "$fresh" >/dev/null; then
+    if jq -e '.implementation | IN("open", "merged", "complete")' <<< "$fresh" >/dev/null; then
+      record_result done - - - "$1" "${parent:--}"
       log "finished $repo Issue #$number: associated PR confirmed"
       return
     fi
-    if jq -e '.hasPR == false' <<< "$fresh" >/dev/null; then reason=no-associated-pr; fi
+    case $(jq -r '.implementation' <<< "$fresh") in
+      closed) reason=pr-closed ;;
+      none) reason=no-associated-pr ;;
+    esac
   fi
   block_initial "$reason" "$1"
   log "$repo Issue #$number blocked: $reason"
 }
 
 read_initial_record() {
-  read -r attempts result reason nonce delivery cursor < "$record" &&
-    [[ $attempts =~ ^[1-9]$ && $attempts -le $attempt_limit && ${cursor:-0} =~ ^[0-9]+$ ]]
+  local recorded_parent extra
+  read -r attempts result reason nonce delivery cursor recorded_parent extra < "$record" &&
+    [[ $attempts =~ ^[0-9]$ && $attempts -le $attempt_limit && ${cursor:-0} =~ ^[0-9]+$ && -z $extra ]] || return 1
+  parent=${recorded_parent#-}
+  [[ -z $parent ]] || valid_number "$parent"
 }
 
 rearm_initial() {
   [[ -f $state/enabled ]] || { log 'automation is disabled'; return 1; }
   attempts=0
-  record_result started - - - "$1" || return
+  record_result started - - - "$1" "${parent:--}" || return
   log "$repo Issue #$number scheduled for retry on the next poll"
 }
 
 retry_issue() {
   local fresh reason nonce delivery cursor
+  lock_initial_repo || { log "$repo: initial implementation is busy"; return 1; }
   select_record issue "$number" initial
   [[ -f $record ]] || { log "$repo Issue #$number has no initial run to retry"; return 1; }
   exec 9>"$job/lock"
@@ -158,11 +171,17 @@ retry_issue() {
     return 1
   fi
   fresh=$(issue_snapshot "$number") || { log "$repo Issue #$number could not be verified on GitHub"; return 1; }
-  if ! issue_needs_pr "$fresh"; then
+  if ! retry_authorized "$fresh"; then
     log "$repo Issue #$number is not ready or already has an associated PR"
     return 1
   fi
   rearm_initial "${cursor:-0}"
+}
+
+retry_authorized() {
+  # A separately ready-labelled issue also has explicit manual authorization.
+  if jq -e '.eligible == true' <<< "$1" >/dev/null; then parent=''; fi
+  issue_needs_pr "$1"
 }
 
 reconcile_issue() (
@@ -171,28 +190,71 @@ reconcile_issue() (
   [[ -f $record ]] || return 0
   exec 9>"$job/lock"
   flock -n 9 || return 0
-  if ! read_initial_record; then
-    [[ ${attempts:-} == 0 && ${result:-} == started && -f $job/initial-start ]] || return 0
-  fi
-  # A dead worker leaves its last attempt marked started. The lock rules out a live one.
-  if [[ $result == started && $attempts -eq $attempt_limit ]]; then
-    block_initial attempt-limit "${cursor:-0}" || return
-    read_initial_record || return 1
+  read_initial_record || return 1
+  local implementation=unknown
+  if [[ $result != complete ]]; then
+    if ! fresh=$(issue_snapshot "$number"); then
+      if [[ $result != blocked ]]; then
+        if ((attempts > 0)); then
+          publish_task_status initial '**自動初回実装: GitHubで実行結果の確認待ち**' '' || return
+        fi
+        return 1
+      fi
+    else
+      jq -e '.owned == true' <<< "$fresh" >/dev/null || return 1
+      implementation=$(jq -er '.implementation' <<< "$fresh") || return
+    fi
+    case $implementation in
+      open|merged|complete)
+        local next=done
+        if [[ $implementation == complete ]]; then
+          next=complete
+          touch "$job/initial-completion-pending" || return
+        fi
+        if [[ $result != "$next" ]]; then
+          record_result "$next" - - - "${cursor:-0}" "${parent:--}" || return
+          result=$next
+        fi ;;
+      closed|none)
+        if [[ $result == done ]]; then
+          local stop=pr-closed
+          if [[ $implementation == none ]]; then stop=github-unavailable; fi
+          block_initial "$stop" "${cursor:-0}" || return
+          read_initial_record || return 1
+        elif [[ $result == started && $attempts -gt 0 && ( $implementation == closed || $attempts -eq $attempt_limit || $reason != exited ) ]]; then
+          local stop=worker-interrupted
+          if [[ $implementation == closed ]]; then stop=pr-closed
+          elif [[ $attempts -eq $attempt_limit ]]; then stop=attempt-limit; fi
+          block_initial "$stop" "${cursor:-0}" || return
+          read_initial_record || return 1
+        fi ;;
+    esac
   fi
   if [[ $result != blocked ]]; then
-    [[ -f $job/initial-start ]] || return 0
     case $result in
-      done) message='**自動初回実装: 完了**'$'\n\n''対応するPRを確認しました。' ;;
-      started) message='**自動初回実装: 停止（実行終了、結果未確認）**' ;;
-      *) return 0 ;;
+      complete)
+        [[ -f $job/initial-completion-pending ]] || return 0
+        message='**自動初回実装: 完了**'$'\n\n''既定ブランチへのPRのマージとIssueの完了を確認しました。' ;;
+      done)
+        if [[ $implementation == open ]]; then
+          message='**自動初回実装: PRのマージ待ち**'
+        else
+          message='**自動初回実装: マージとIssue完了の照合待ち**'
+        fi ;;
+      started)
+        [[ -f $job/initial-start ]] || return 0
+        message='**自動初回実装: 停止（実行終了、結果未確認）**' ;;
+      *) return 1 ;;
     esac
     publish_task_status initial "$message" '' || return
-    rm -f -- "$job/initial-start"
+    rm -f -- "$job/initial-start" "$job/initial-completion-pending"
     return
   fi
   case $reason in
     attempt-limit) message='初回実装が試行上限に達したため停止しました。' ;;
     no-associated-pr) message='初回実装を停止しました。対応するPRがまだありません。' ;;
+    pr-closed) message='対応する実装PRがマージされずに終了したため停止しました。' ;;
+    worker-interrupted) message='初回実装のワーカーが結果を記録せず終了したため停止しました。' ;;
     github-unavailable) message='初回実装を停止しました。GitHubで対応PRの有無を確認できませんでした。' ;;
     *) return 1 ;;
   esac
@@ -209,17 +271,17 @@ reconcile_issue() (
     # An updated comment keeps its old ID. Record the pre-write high-water
     # mark before attempting delivery so older commands cannot authorize retry.
     cursor=$(jq -r --argjson cursor "${cursor:-0}" '[ $cursor, .[].id ] | max' <<< "$comments") || return
-    record_result blocked "$reason" "$nonce" - "$cursor" || return
-    message+=$'\n\nIssueがOpenで `agent:ready` が付き、対応PRがなければ、新しいコメントの先頭行に `/agent retry` と書いて再開できます。'
+    record_result blocked "$reason" "$nonce" - "$cursor" "${parent:--}" || return
+    message+=$'\n\nIssueがOpenで着手許可（`agent:ready` または親Issueの承認）があり、対応PRがなければ、新しいコメントの先頭行に `/agent retry` と書いて再開できます。'
     status_write "$notice" "$message"$'\n\n'"$marker"$'\n'"$(status_marker initial)" || return
-    record_result blocked "$reason" "$nonce" sent "$cursor" || return
+    record_result blocked "$reason" "$nonce" sent "$cursor" "${parent:--}" || return
     rm -f -- "$job/initial-start"
     return
   fi
   rm -f -- "$job/initial-start" || return
   notice_id=$(jq -r '.id' <<< "$notice") || return
   case $delivery in
-    -|sent) record_result blocked "$reason" "$nonce" "$notice_id" "${cursor:-0}" || return ;;
+    -|sent) record_result blocked "$reason" "$nonce" "$notice_id" "${cursor:-0}" "${parent:--}" || return ;;
     "$notice_id") ;;
     *) return 0 ;;
   esac
@@ -230,12 +292,13 @@ reconcile_issue() (
   ' <<< "$comments") || return
   [[ -n $command_id ]] || return 0
   fresh=$(issue_snapshot "$number") || return
-  issue_needs_pr "$fresh" || return 0
+  retry_authorized "$fresh" || return 0
   # Store consumption and permission to run in the same journal replacement.
   rearm_initial "$command_id"
 )
 
-reconcile_issues() {
+reconcile_issues() (
+  lock_initial_repo || return "$(( $? == 2 ))"
   local dir number failed=0
   for dir in "$state/jobs/$repo/issue-"*; do
     number=${dir##*/issue-}
@@ -246,7 +309,7 @@ reconcile_issues() {
     fi
   done
   return "$failed"
-}
+)
 
 review_result_matches() {
   jq -e --argjson reviewed "$1" '
@@ -258,10 +321,11 @@ review_result_matches() {
 snapshot_event() {
   role='' id='' event='' delivery_only=0
   if [[ $kind == issue ]]; then
-    if issue_needs_pr "$snap"; then
-      pending issue "$number" initial || return 1
-      return 0
-    fi
+    issue_needs_pr "$snap" || return "$?"
+    pending issue "$number" initial || return 1
+    # Don't reuse a failure budget when GitHub already shows an unmerged close.
+    if ((attempts > 0)) && jq -e '.implementation == "closed"' <<< "$snap" >/dev/null; then return 1; fi
+    return 0
   else
     jq -e '.trusted == true' <<< "$snap" >/dev/null || return 1
     case $(jq -r '.state' <<< "$snap") in
@@ -449,7 +513,11 @@ select_event() {
   case $rc in
     0)
       dispatch=$event
-      if [[ $kind == pr ]]; then
+      if [[ $kind == issue ]]; then
+        local journal=''
+        if [[ -f $record ]]; then journal=$(<"$record") || return 2; fi
+        dispatch=$(digest "$event:$parent:$journal")
+      else
         # Revalidate checkout identity even for repair signals that don't depend
         # on the base tip. Don't reset their journal or replay completed repairs.
         local revision
@@ -574,7 +642,12 @@ run_event() {
   if [[ -n $want_role ]]; then
     [[ $role == "$want_role" && $id == "$want_id" && $dispatch == "$want_dispatch" ]] || return 0
   fi
-  if [[ $kind == pr ]]; then
+  if [[ $kind == issue ]]; then
+    lock_initial_repo || return "$(( $? == 2 ))"
+    local slot_rc=0
+    { initial_slot "$number" && initial_pr_inventory; } || slot_rc=$?
+    if ((slot_rc)); then return "$((slot_rc == 2))"; fi
+  else
     local pr_job=$state/jobs/$repo/pr-$number
     mkdir -p "$pr_job"
     exec 8>"$pr_job/reconcile.lock"
@@ -624,11 +697,16 @@ run_event() {
   if [[ $kind == issue ]]; then
     # Checkout can take time. Verify eligibility and dependencies again while
     # holding the job lock, before journaling an attempt or executing Pi.
-    local fresh
+    local fresh expected_base
+    expected_base=$(jq -er '.base' <<< "$snap") || return 1
     fresh=$(issue_snapshot "$number") || return 1
+    [[ $(jq -r '.base' <<< "$fresh") == "$expected_base" ]] || return 0
     issue_needs_pr "$fresh" || return 0
-    [[ $(jq -r '.base' <<< "$fresh") == "$(jq -r '.base' <<< "$snap")" ]] || return 0
+    initial_slot "$number" "$number" && initial_pr_inventory || return 0
     initial_dependencies_ready || return 0
+    fresh=$(issue_snapshot "$number") || return 1
+    [[ $(jq -r '.base' <<< "$fresh") == "$expected_base" ]] || return 0
+    issue_needs_pr "$fresh" || return 0
     [[ -f $state/enabled ]] || return 0
     if ((prepare_status == 3)); then
       local reason='未試行のworktreeに最新ベースが含まれず、安全にfast-forwardできません。既存の作業は保持しました。'
@@ -646,12 +724,14 @@ run_event() {
   local cursor=0
   attempts=$((attempts + 1))
   if [[ $kind == issue ]]; then
-    if [[ -f $record ]]; then read -r _ _ _ _ _ cursor < "$record"; fi
-    record_result started - - - "${cursor:-0}"
+    if [[ -f $record ]]; then read -r _ _ _ _ _ cursor _ < "$record"; fi
+    local phase=-
+    if ((fetch_status || prepare_status)); then phase=exited; fi
+    record_result started "$phase" - - "${cursor:-0}" "${parent:--}" || return
   else
     record_result started prepare "$head"
   fi
-  exec > >(exec 8>&- 9>&-; tee "$job/$event-attempt-$attempts.log") 2>&1
+  exec > >(exec 6>&- 8>&- 9>&-; tee "$job/$event-attempt-$attempts.log") 2>&1
   trap 'status=$?; log "worker exited with status $status"' EXIT
   log "$repo $role#$id event ${event:0:12} attempt $attempts"
   if [[ -n $fetch_output ]]; then printf '%s\n' "$fetch_output" >&2; fi
@@ -672,6 +752,7 @@ run_event() {
     if [[ $kind == pr ]]; then
       prompt+=" Resume work for PR #$number (observed HEAD $head); inspect current trusted feedback, CI failures and mergeability, then address what is actionable now."
     else
+      if [[ -n $parent ]]; then prompt+=" Initial authorization: autopilot parent #$parent."; fi
       prompt+=" Implement the issue and open its linked PR."
     fi
   fi
@@ -679,18 +760,24 @@ run_event() {
     prompt+=" If this work cannot continue without confirmed manual intervention, end with the exact final line PR-STOP $head MANUAL-REQUIRED. Do not use it for pending CI, transient errors, or work limited only by this pass."
   fi
   # Non-interactive Pi has no scheduler and never owns the retry/merge decision.
+  local pi_rc=0
   (
-    cd "$tree"
+    cd "$tree" || exit 1
     pi_path=$(type -P pi) && command -v timeout >/dev/null || exit 127
     timeout --kill-after=20s "${ISSUE_DEV_TIMEOUT:-60m}" python3 "$config_dir/start-pi.py" "$pi_path" -p --no-approve --no-extensions --no-mcp \
       --no-skills --no-prompt-templates --no-themes --no-context-files \
       --session-dir "$sessions" --session-id "$session" --name "$repo/$role#$id" \
       --append-system-prompt "$config_dir/$role_prompt.md" -- "$prompt"
-  ) 3> >(observe_pi_start) | tee "$job/last.log"
+  ) 3> >(observe_pi_start) | tee "$job/last.log" || pi_rc=$?
   if [[ $kind == issue ]]; then
+    if ((pi_rc)); then
+      record_result started exited - - "${cursor:-0}" "${parent:--}" || return
+      return "$pi_rc"
+    fi
     finish_initial "${cursor:-0}"
     return
   fi
+  if ((pi_rc)); then return "$pi_rc"; fi
   record_result started result "$head"
   local lines last_line result_line
   lines=$(jq -Rrs 'split("\n") | map(select(test("\\S"))) | .[-2:] | join("\n")' "$job/last.log")
@@ -747,6 +834,17 @@ reap() {
 }
 
 case ${1:-} in
+  schedule-initial)
+    repo=${2:-}
+    allowed "$repo" || { log 'repository is not allowed'; exit 2; }
+    schedule_initial
+    ;;
+  verify-autopilot)
+    repo=${2:-} parent=${3:-} number=${4:-}
+    allowed "$repo" && valid_number "$parent" && valid_number "$number" || exit 2
+    fresh=$(issue_snapshot "$number") && issue_needs_pr "$fresh" &&
+      dependencies=$(issue_dependencies "$number") && jq -e '.ready == true' <<< "$dependencies" >/dev/null
+    ;;
   retry-issue)
     repo=${2:-} number=${3:-}
     allowed "$repo" && valid_number "$number" || { log 'usage: issue-dev retry-issue OWNER/REPO NUMBER'; exit 2; }
@@ -782,6 +880,10 @@ case ${1:-} in
     else
       kind=${2:-} repo=${3:-} number=${4:-}
       [[ $kind == issue || $kind == pr ]] && allowed "$repo" && valid_number "$number" || { log 'invalid event'; exit 2; }
+      if [[ $action == run && $kind == issue && -n ${8:-} ]]; then
+        valid_number "$8" && [[ ${5:-} == issue && ${6:-} == "$number" && -n ${7:-} ]] || exit 2
+        parent=$8
+      fi
       select_event || rc=$?
     fi
     if [[ $kind == pr && $action != run && $rc != 2 ]]; then
@@ -793,18 +895,15 @@ case ${1:-} in
     else
       mkdir -p "$job"
       if [[ $kind == issue ]]; then
-        (
-          flock -n 9 && pending issue "$number" initial && initial_dependencies_ready
-        ) 9>"$job/lock" || exit 0
+        lock_initial_repo || exit "$(( $? == 2 ))"
+        initial_slot "$number" && initial_pr_inventory || exit "$(( $? == 2 ))"
+        initial_candidate || exit 0
+        exec 6>&-
       else
         flock -n "$job/lock" true || exit 0
       fi
-      name=$(digest "$repo/$role#$id")
-      repo_dir
-      hc run --bg --rm --no-parent --no-notify --name "id-${name:0:24}" --cwd "$clone" \
-        --label "herdr.space=$repo" --label "herdr.tab=$repo/$role#$id" --label 'issue-dev.managed=true' \
-        -- "$launcher" run "$kind" "$repo" "$number" "$role" "$id" "$dispatch"
+      launch_worker
     fi
     ;;
-  *) log 'usage: issue-dev retry-issue OWNER/REPO NUMBER; issue-dev detect-issue|detect-pr OWNER/REPO < node.json; issue-dev detect|run issue|pr OWNER/REPO NUMBER; issue-dev reap OWNER/REPO'; exit 2 ;;
+  *) log 'usage: issue-dev retry-issue OWNER/REPO NUMBER; issue-dev schedule-initial OWNER/REPO; issue-dev detect-issue|detect-pr OWNER/REPO < node.json; issue-dev detect|run issue|pr OWNER/REPO NUMBER; issue-dev reap OWNER/REPO'; exit 2 ;;
 esac

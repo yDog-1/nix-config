@@ -32,7 +32,7 @@
     export ISSUE_DEV_CONFIG=${lib.escapeShellArg configDir}
     export ISSUE_DEV_STATE=${lib.escapeShellArg stateDir}
     export ISSUE_DEV_LAUNCHER="$0"
-    if [[ ( ''${1:-} == run || ''${1:-} == retry-issue || ''${1:-} == reconcile-issues ) && -f "$ISSUE_DEV_STATE/enabled" ]]; then
+    if [[ ( ''${1:-} == run || ''${1:-} == retry-issue || ''${1:-} == reconcile-issues || ''${1:-} == schedule-initial ) && -f "$ISSUE_DEV_STATE/enabled" ]]; then
       if [[ $(GH_HOST=github.com GH_PROMPT_DISABLED=1 gh api user --jq .login 2>/dev/null) != yDog-1 ]]; then
         echo "issue-dev: $1 requires the yDog-1 GitHub CLI account" >&2
         exit 1
@@ -54,6 +54,7 @@
     rc=0
     for repo in ${lib.escapeShellArgs repos}; do
       ${lib.getExe runner} reconcile-issues "$repo" || rc=1
+      ${lib.getExe runner} schedule-initial "$repo" || rc=1
     done
     GH_TOKEN="$token" ${lib.getExe ghron} --once --config ${lib.escapeShellArg "${config.xdg.configHome}/ghron/config.toml"} || rc=1
     unset token
@@ -64,23 +65,17 @@
   '';
   prQuery = query: pkgs.writeText (baseNameOf query) (builtins.readFile query + builtins.readFile ./support/pr-fields.graphql);
   openPRs = prQuery ./support/open-prs.graphql;
-  openIssues = pkgs.writeText "open-issues.graphql" (builtins.readFile ./support/open-issues.graphql);
-  jobsFor = repo: let
-    job = command: query: connection: {
-      command = [(lib.getExe runner) command repo];
-      graphql = {
-        query_file = "${query}";
-        inherit connection;
-        variables = {
-          owner = lib.head (lib.splitString "/" repo);
-          name = lib.last (lib.splitString "/" repo);
-        };
+  jobFor = repo: {
+    command = [(lib.getExe runner) "detect-pr" repo];
+    graphql = {
+      query_file = "${openPRs}";
+      connection = "repository.pullRequests";
+      variables = {
+        owner = lib.head (lib.splitString "/" repo);
+        name = lib.last (lib.splitString "/" repo);
       };
     };
-  in [
-    (job "detect-issue" openIssues "repository.issues")
-    (job "detect-pr" openPRs "repository.pullRequests")
-  ];
+  };
 in {
   assertions = [
     {
@@ -98,12 +93,16 @@ in {
   xdg.configFile = {
     "ghron/config.toml".source = (pkgs.formats.toml {}).generate "ghron-config.toml" {
       interval = "5m";
-      jobs = lib.concatMap jobsFor repos;
+      jobs = map jobFor repos;
     };
     "issue-dev/repos".text = lib.concatLines repos;
     "issue-dev/issue-dev.sh".source = ./support/issue-dev.sh;
     "issue-dev/pr-stops.sh".source = ./support/pr-stops.sh;
     "issue-dev/status.sh".source = ./support/status.sh;
+    "issue-dev/initial.sh".source = ./support/initial.sh;
+    "issue-dev/initial-queue.graphql".source = ./support/initial-queue.graphql;
+    "issue-dev/initial-prs.graphql".source = ./support/initial-prs.graphql;
+    "issue-dev/autopilot-parent.graphql".source = ./support/autopilot-parent.graphql;
     "issue-dev/start-pi.py".source = ./support/start-pi.py;
     "issue-dev/github.sh".source = ./support/github.sh;
     "issue-dev/github.jq".source = ./support/github.jq;

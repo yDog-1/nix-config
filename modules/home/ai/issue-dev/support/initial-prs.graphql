@@ -1,0 +1,23 @@
+query ($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    nameWithOwner
+    pullRequests(first: 100, states: OPEN) {
+      totalCount
+      pageInfo {
+        hasNextPage
+      }
+      nodes {
+        number
+        state
+        headRefName
+        headRepository {
+          nameWithOwner
+        }
+        author {
+          __typename
+          login
+        }
+      }
+    }
+  }
+}

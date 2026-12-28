@@ -3,8 +3,10 @@ _issue_dev_snapshot() {
   local kind=$1 requested=$2 query=$1 response
   shift 2
   if [[ $kind == merged ]]; then query=issue; fi
+  local number_arg=()
+  if [[ -n $requested ]]; then number_arg=(-F "number=$requested"); fi
   response=$(gh api graphql -F "query=@$config_dir/$query.graphql" \
-    -f "owner=${repo%%/*}" -f "name=${repo#*/}" -F "number=$requested" "$@") || return
+    -f "owner=${repo%%/*}" -f "name=${repo#*/}" "${number_arg[@]}" "$@") || return
   _issue_dev_normalize "$kind" "$requested" <<<"$response"
 } 2>/dev/null
 
