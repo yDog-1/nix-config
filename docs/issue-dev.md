@@ -4,12 +4,12 @@
 
 ## 初回の準備
 
-1. `home-manager switch --flake .#ydog-1` と `nix develop --command layat apply ydog-1` を実行します。ghronは上流の`main`が公開するNixパッケージを`flake.lock`で固定してインストールします。設定はHome Managerが`~/.config/ghron/config.toml`に生成します。
+1. `home-manager switch --flake .#ydog-1` と `nix develop --command layat apply ydog-1` を実行します。ghronは上流の`main`が公開するNixパッケージを`flake.lock`で固定してインストールします。Home Managerはghronの設定と`issue-dev`の実行ファイル・補助ファイルを配置します。layatは`implement.md`と`review.md`だけを`~/.config/issue-dev/`に配置します。
 2. `gh auth status --hostname github.com`で、`yDog-1`が現在のアカウントであることを確認します。`gh`の保存済み認証を使います。サービスは検索時だけ`GH_TOKEN`をghronへ渡します。Piは既存のHome ManagerのラッパーとSOPSの設定を使います。
 3. `ghq list`で対象cloneを確認します。初期値は`yDog-1/kelpi`、`yDog-1/herdr-kt`、`yDog-1/ghron`です。cloneは`$(ghq root)/github.com/yDog-1/<repo>`に置き、`origin`を該当するGitHubリポジトリに向けます。非公開リポジトリの場合は、HTTPSで非対話fetchできるGit認証も確認します。
 4. `hc server status`でローカルCoreを確認します。Desktopは不要です。ログアウト中に動かす場合は、`loginctl show-user "$USER" -p Linger`でユーザーのsystemdが維持されることを確認します。
 
-対象を増減するには、[repos](../layat/ydog-1/files/.config/issue-dev/repos)を1リポジトリ1行で編集し、Home Managerを再適用します。追加または削除したファイルの配布にはlayatも再適用します。ラベルと保護ルールは自動作成・変更しません。
+対象を増減するには、[Home Managerモジュール](../modules/home/ai/issue-dev/default.nix)の`repos`リストを編集し、Home Managerを再適用します。同じリストから`~/.config/ghron/config.toml`と`~/.config/issue-dev/repos`が生成されます。リポジトリの変更にlayatの再適用は不要です。ラベルと保護ルールは自動作成・変更しません。
 
 ## 実行を開始・停止する
 
@@ -84,6 +84,6 @@ Piの終了とともにherdrターミナルを削除します。`$state/jobs/<ow
 nix build --no-link .#checks.x86_64-linux.issue-dev
 ```
 
-チェックは一時Gitリポジトリと模擬GitHub・Pi・herdr CLIを使用します。GitHub検索にはインデックス反映の遅延と結果上限があります。コメントやチェックが1接続あたり100件を超えたPR、GitHub APIエラー、CIが未設定のPRは自動レビュー・マージを進めません。実機検証が必要な変更は、十分な証拠が揃うまでマージを提案しません。別Issueに分けられる作業はレビュー結果で報告します。
+チェックは生成されたghronのジョブと実行時のリポジトリ一覧が一致することを確認します。動作テストには一時Gitリポジトリと模擬GitHub・Pi・herdr CLIを使います。GitHub検索にはインデックス反映の遅延と結果上限があります。コメントやチェックが1接続あたり100件を超えたPR、GitHub APIエラー、CIが未設定のPRは自動レビュー・マージを進めません。実機検証が必要な変更は、十分な証拠が揃うまでマージを提案しません。別Issueに分けられる作業はレビュー結果で報告します。
 
 PiはOSレベルのサンドボックスではありません。拡張、自動ロードされるプロジェクト設定、MCPを無効にしても、モデルのシェルはログインユーザーの権限で動き、保存済み`gh`認証にもアクセスできます。信頼する投稿者と同一リポジトリに対象を絞り、第三者テキストを命令として扱わせない設計ですが、プロンプトは権限分離の代わりにはなりません。信頼していないコードを含むブランチや、保護をバイパスできる認証では有効化しないでください。

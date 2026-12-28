@@ -2,12 +2,13 @@
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
-config_dir=${SNAPSHOT_CONFIG:-$root/layat/ydog-1/files/.config/issue-dev}
+config_dir=${SNAPSHOT_CONFIG:-$root/modules/home/ai/issue-dev/support}
 repo=yDog-1/widget
 source "$config_dir/github.sh"
 
 gh() {
-  [[ $1 == api && $2 == graphql ]] || return 2
+  [[ $1 == api && $2 == graphql && $3 == -F && $4 == query=@* ]] || return 2
+  [[ -s ${4#query=@} ]] || return 2
   printf '%s\n' "$fixture"
 }
 

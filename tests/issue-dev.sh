@@ -2,7 +2,7 @@
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
-export CONTROLLER="${CONTROLLER:-$root/layat/ydog-1/files/.config/issue-dev/issue-dev.sh}"
+export CONTROLLER="${CONTROLLER:-$root/modules/home/ai/issue-dev/support/issue-dev.sh}"
 if [[ $CONTROLLER != /* ]]; then CONTROLLER="$PWD/$CONTROLLER"; fi
 if [[ ! -f $CONTROLLER ]]; then
   printf 'SKIP: controller not present: %s\n' "$CONTROLLER" >&2

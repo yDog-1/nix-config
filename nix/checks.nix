@@ -20,12 +20,33 @@
       touch "$out"
     '';
 
-  issue-dev =
+  issue-dev = let
+    inherit (self.homeConfigurations.ydog-1.config.xdg) configFile;
+    runtime = pkgs.linkFarm "issue-dev-runtime" (map (name: {
+      inherit name;
+      path = configFile."issue-dev/${name}".source;
+    }) ["issue-dev.sh" "github.sh" "github.jq" "issue.graphql" "pr.graphql" "repos"]);
+  in
     pkgs.runCommand "issue-dev-tests" {
-      nativeBuildInputs = [pkgs.bash pkgs.coreutils pkgs.git pkgs.gnugrep pkgs.jq pkgs.util-linux];
-      CONTROLLER = ../layat/ydog-1/files/.config/issue-dev/issue-dev.sh;
-      SNAPSHOT_CONFIG = ../layat/ydog-1/files/.config/issue-dev;
+      nativeBuildInputs = [pkgs.bash pkgs.coreutils pkgs.git pkgs.gnugrep pkgs.jq pkgs.python3 pkgs.util-linux];
+      CONTROLLER = "${runtime}/issue-dev.sh";
+      SNAPSHOT_CONFIG = runtime;
     } ''
+      python3 - "${runtime}/repos" "${configFile."ghron/config.toml".source}" <<'PY'
+      import sys
+      import tomllib
+      from pathlib import Path
+
+      repos = Path(sys.argv[1]).read_text().splitlines()
+      config = tomllib.loads(Path(sys.argv[2]).read_text())
+      expected = [(kind, repo) for repo in repos for kind in ("issue", "pr")]
+      commands = [job["command"] for job in config["jobs"]]
+      actual = [tuple(command[2:4]) for command in commands]
+      assert expected and actual == expected, (expected, actual)
+      for job, (kind, repo) in zip(config["jobs"], expected, strict=True):
+          assert job["query"].split()[:2] == [f"repo:{repo}", f"is:{kind}"], job
+      print("issue-dev generated repository config passed")
+      PY
       bash ${../tests/issue-dev-github.sh}
       bash ${../tests/issue-dev.sh}
       touch "$out"

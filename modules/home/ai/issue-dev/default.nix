@@ -8,7 +8,11 @@
   ghron = inputs.ghron.packages.${pkgs.stdenv.hostPlatform.system}.ghron;
   configDir = "${config.xdg.configHome}/issue-dev";
   stateDir = "${config.xdg.stateHome}/issue-dev";
-  repos = lib.splitString "\n" (lib.removeSuffix "\n" (builtins.readFile ../../../../layat/ydog-1/files/.config/issue-dev/repos));
+  repos = [
+    "yDog-1/kelpi"
+    "yDog-1/herdr-kt"
+    "yDog-1/ghron"
+  ];
 
   runner = pkgs.writeShellScriptBin "issue-dev" ''
     export PATH=${lib.makeBinPath [
@@ -66,16 +70,28 @@
 in {
   assertions = [
     {
-      assertion = repos != [] && lib.all (repo: builtins.match "yDog-1/[A-Za-z0-9_][A-Za-z0-9_.-]*" repo != null) repos;
-      message = "issue-dev/repos must contain one yDog-1 repository per line";
+      assertion =
+        repos
+        != []
+        && lib.all (repo: builtins.match "yDog-1/[A-Za-z0-9_][A-Za-z0-9_.-]*" repo != null) repos
+        && lib.allUnique (map lib.toLower repos);
+      message = "issue-dev repos must be a non-empty list of unique yDog-1/REPO names";
     }
   ];
 
   home.packages = [ghron runner];
 
-  xdg.configFile."ghron/config.toml".source = (pkgs.formats.toml {}).generate "ghron-config.toml" {
-    interval = "5m";
-    jobs = lib.concatMap jobsFor repos;
+  xdg.configFile = {
+    "ghron/config.toml".source = (pkgs.formats.toml {}).generate "ghron-config.toml" {
+      interval = "5m";
+      jobs = lib.concatMap jobsFor repos;
+    };
+    "issue-dev/repos".text = lib.concatLines repos;
+    "issue-dev/issue-dev.sh".source = ./support/issue-dev.sh;
+    "issue-dev/github.sh".source = ./support/github.sh;
+    "issue-dev/github.jq".source = ./support/github.jq;
+    "issue-dev/issue.graphql".source = ./support/issue.graphql;
+    "issue-dev/pr.graphql".source = ./support/pr.graphql;
   };
 
   systemd.user.services.issue-dev-poll = {
