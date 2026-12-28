@@ -390,6 +390,11 @@ prepare_tree() {
     if [[ $kind == pr ]] && ! git_local -C "$tree" merge-base --is-ancestor "$target" "$local_head"; then
       clean_tree "$tree" || { log "implementation worktree is not clean: $tree"; return 1; }
       git_local -C "$tree" merge --ff-only "$target"
+    elif [[ $kind == issue && ! -e $record && $local_head != "$target" ]] &&
+      clean_tree "$tree" && git_local -C "$tree" merge-base --is-ancestor "$local_head" "$target"; then
+      # A dependency wait can leave a checkout but no initial attempt. Include
+      # newly merged prerequisites without resetting local work or retries.
+      git_local -C "$tree" merge --ff-only "$target"
     fi
   fi
 }

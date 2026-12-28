@@ -154,9 +154,6 @@ if [[ ${TEST_QUEUE_ONLY:-0} == 1 ]]; then exit 0; fi
 if [[ -f $TEST_LOG/issue-at-launch.json ]]; then
   mv -- "$TEST_LOG/issue-at-launch.json" "$ISSUE_DEV_CONFIG/issue.json"
 fi
-if [[ -f $TEST_LOG/dependencies-at-launch.json ]]; then
-  mv -- "$TEST_LOG/dependencies-at-launch.json" "$ISSUE_DEV_CONFIG/dependencies.json"
-fi
 cd -- "$cwd"
 exec "$@"
 MOCK
@@ -222,6 +219,10 @@ if [[ ${1:-} == graphql ]]; then
   if [[ " $* " == *" query=@$ISSUE_DEV_CONFIG/issue-dependencies.graphql "* ]]; then
     [[ $* == *" -f owner=${TEST_REPO%%/*} -f name=${TEST_REPO#*/} -F number=$TEST_ISSUE" ]] || exit 2
     [[ ${TEST_DEPENDENCIES_UNAVAILABLE:-0} != 1 ]] || { echo 'private diagnostic' >&2; exit 1; }
+    if [[ -f $TEST_LOG/dependencies-after-checkout.json &&
+          -f $ISSUE_DEV_STATE/worktrees/$TEST_REPO/issue-$TEST_ISSUE/.git ]]; then
+      mv -- "$TEST_LOG/dependencies-after-checkout.json" "$ISSUE_DEV_CONFIG/dependencies.json"
+    fi
     if [[ -f $ISSUE_DEV_CONFIG/dependencies.json ]]; then
       cat "$ISSUE_DEV_CONFIG/dependencies.json"
     else
@@ -576,14 +577,24 @@ test_issue_dependencies() {
   count comment-patch 2
   [[ ! -e $(issue_job)/$(event_digest initial).event ]] || fail 'waiting consumed a journal attempt'
 
-  # The dependencies change between discovery and the worker starting.
-  cp -- "$deps" "$TEST_LOG/dependencies-at-launch.json"
+  # Discovery sees all prerequisites completed; one reopens after checkout.
+  jq '.data.repository.issue.blockedBy.nodes[0] |= (.state = "OPEN" | .stateReason = "REOPENED")' \
+    <<< "$ready" > "$TEST_LOG/dependencies-after-checkout.json"
   jq . <<< "$ready" > "$deps"
   detect_issue
   count hc 1
   count pi 0
   [[ ! -e $(issue_job)/$(event_digest initial).event ]] || fail 'dependency race consumed a journal attempt'
+  assert_eq "$base" "$(git -C "$(worktree "issue-$TEST_ISSUE")" rev-parse HEAD)" 'checkout before prerequisite completes'
 
+  # GitHub merges the prerequisite into main and marks it completed again.
+  local prerequisite_head
+  seed switch -q --detach "$base"
+  printf '%s\n' 'Prerequisite implementation' > "$TEST_SEED/prerequisite.txt"
+  seed add prerequisite.txt
+  seed commit -qm 'Merge prerequisite implementation'
+  prerequisite_head=$(seed rev-parse HEAD)
+  seed push -q "$TEST_URL" "$prerequisite_head:refs/heads/main"
   jq . <<< "$ready" > "$deps"
   issue_snapshot_file true true
   mv -- "$ISSUE_DEV_CONFIG/issue.json" "$TEST_LOG/issue-after-pi.json"
@@ -591,7 +602,9 @@ test_issue_dependencies() {
   TEST_LIVE_STATUS=1 detect_issue
   detect_issue
   reconcile_ok
+  count hc 2
   count pi 1
+  assert_pi_worktree 0 "issue-$TEST_ISSUE" "$prerequisite_head"
   count comments 1
   jq -e '.body | contains("自動初回実装: 完了")' "$TEST_LOG/comments.jsonl" >/dev/null
 }
