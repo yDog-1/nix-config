@@ -6,14 +6,6 @@
   home.packages = [pkgs.worktrunk];
 
   xdg.configFile."worktrunk/config.toml".text = ''
-    [commit.generation]
-    command = "worktrunk-commit-message"
-    template-append = """
-    - Use a concise Conventional Commit subject matching recent repository history.
-    - Describe the behavioral change, never merely the changed file names.
-    - Add a body only when it provides material context.
-    """
-
     # Preserve prepared commits and require a clean worktree before merging.
     [merge]
     squash = false
