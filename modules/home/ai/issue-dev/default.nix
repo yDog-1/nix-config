@@ -30,7 +30,7 @@
     export ISSUE_DEV_CONFIG=${lib.escapeShellArg configDir}
     export ISSUE_DEV_STATE=${lib.escapeShellArg stateDir}
     export ISSUE_DEV_LAUNCHER="$0"
-    if [[ ( ''${1:-} == run || ''${1:-} == retry-issue ) && -f "$ISSUE_DEV_STATE/enabled" ]]; then
+    if [[ ( ''${1:-} == run || ''${1:-} == retry-issue || ''${1:-} == reconcile-issues ) && -f "$ISSUE_DEV_STATE/enabled" ]]; then
       if [[ $(GH_HOST=github.com GH_PROMPT_DISABLED=1 gh api user --jq .login 2>/dev/null) != yDog-1 ]]; then
         echo "issue-dev: $1 requires the yDog-1 GitHub CLI account" >&2
         exit 1
@@ -50,6 +50,9 @@
     fi
     token=$("$gh" auth token --hostname github.com)
     rc=0
+    for repo in ${lib.escapeShellArgs repos}; do
+      ${lib.getExe runner} reconcile-issues "$repo" || rc=1
+    done
     GH_TOKEN="$token" ${lib.getExe ghron} --once --config ${lib.escapeShellArg "${config.xdg.configHome}/ghron/config.toml"} || rc=1
     unset token
     for repo in ${lib.escapeShellArgs repos}; do

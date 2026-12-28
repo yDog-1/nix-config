@@ -17,6 +17,30 @@ issue_snapshot() {
   _issue_dev_snapshot issue "$1" -f "head=issue-dev/issue-$1"
 }
 
+issue_comments() {
+  local response
+  response=$(gh api --paginate --slurp "repos/$repo/issues/$1/comments") || return
+  jq -ces '
+    def timestamp:
+      type == "string" and (try (fromdateiso8601 | todateiso8601) catch null) == .;
+    def comment:
+      type == "object"
+      and (.id | type == "number" and isfinite and . > 0 and floor == .)
+      and (.created_at | timestamp)
+      and (.updated_at | timestamp)
+      and (.body | type == "string")
+      and has("user")
+      and (.user | . == null or (type == "object" and (.type | type == "string") and (.login | type == "string")));
+    if length != 1 or (.[0] | type != "array" or length == 0) then error("invalid comment response") else .[0] end
+    | if all(.[]; type == "array" and all(.[]; comment)) then add else error("invalid comment page") end
+    | if all(group_by(.id)[]; length == 1) then . else error("duplicate comment id") end
+  ' <<<"$response"
+} 2>/dev/null
+
+post_issue_comment() {
+  gh api --method POST "repos/$repo/issues/$1/comments" -f "body=$2" >/dev/null 2>&1
+}
+
 merged_pr_for_issue() {
   local snapshot
   snapshot=$(_issue_dev_snapshot merged "$1" -f "head=issue-dev/issue-$1") || return

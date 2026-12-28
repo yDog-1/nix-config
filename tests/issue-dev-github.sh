@@ -7,6 +7,20 @@ repo=yDog-1/widget
 source "$config_dir/github.sh"
 
 gh() {
+  if [[ -v post_calls ]]; then
+    ((post_calls += 1))
+    [[ $# == 6 && $1 == api && $2 == --method && $3 == POST &&
+       $4 == repos/yDog-1/widget/issues/42/comments && $5 == -f && $6 == "body=$body" ]] || return 2
+    printf 'private comment response\n'
+    printf 'private diagnostic\n' >&2
+    return "$post_status"
+  fi
+  if [[ $# == 4 && $1 == api && $2 == --paginate && $3 == --slurp &&
+        $4 == repos/yDog-1/widget/issues/42/comments ]]; then
+    printf '%s\n' "$fixture"
+    if ((list_status)); then printf 'private diagnostic\n' >&2; fi
+    return "$list_status"
+  fi
   [[ $1 == api && $2 == graphql && $3 == -F && $4 == query=@* ]] || return 2
   [[ -s ${4#query=@} ]] || return 2
   printf '%s\n' "$fixture"
@@ -153,4 +167,55 @@ issue_snapshot 42 | jq -e '.hasPR' >/dev/null
 fixture=$(jq '.data.repository.issue.closedByPullRequestsReferences.nodes[0].state = "CLOSED"' <<< "$fixture")
 issue_snapshot 42 | jq -e '.hasPR | not' >/dev/null
 
-printf 'issue-dev GitHub snapshots passed\n'
+pages=$(jq -n '[
+  [{id:267875,created_at:"2026-01-02T03:04:05Z",updated_at:"2026-01-02T03:04:05Z",
+    body:"first\ncomment",author_association:"OWNER",user:{type:"User",login:"yDog-1",id:123}}],
+  [{id:267876,created_at:"2026-01-02T03:04:06Z",updated_at:"2026-01-02T03:04:06Z",body:"",user:null},
+   {id:267877,created_at:"2026-01-02T03:04:07Z",updated_at:"2026-01-02T03:04:08Z",
+    body:"edited bot comment",user:{type:"Bot",login:"widget[bot]"}}]
+]')
+list_status=0
+fixture=$pages
+output=$(issue_comments 42) || { printf 'FAIL: valid comment pages rejected\n' >&2; exit 1; }
+[[ $output == "$(jq -c '.[0] + .[1]' <<< "$pages")" ]]
+fixture='[[]]'
+[[ $(issue_comments 42) == '[]' ]]
+
+assert_comments_unavailable() {
+  local output
+  if output=$(issue_comments 42 2>&1) || [[ -n $output ]]; then
+    printf 'FAIL [%s]: expected silent issue comments failure, got <%s>\n' "$1" "$output" >&2
+    exit 1
+  fi
+}
+for fixture in '' '[]' '[[{' '[[]] [[]]' '{"message":"private API error"}' '[[],null]'; do
+  assert_comments_unavailable "invalid pages: $fixture"
+done
+for mutation in '. = null' 'del(.id)' '.id = 0' '.id = -1' '.id = 1.5' '.id = "267877"' '.id = 267875' \
+  '.created_at = null' '.created_at = "yesterday"' '.created_at = "2026-02-30T03:04:07Z"' \
+  'del(.updated_at)' '.updated_at = 42' '.updated_at = "yesterday"' '.updated_at = "2026-02-30T03:04:08Z"' \
+  'del(.body)' '.body = 42' 'del(.user)' '.user = "widget[bot]"' '.user = {}' \
+  '.user.type = null' '.user.login = 42'; do
+  fixture=$(jq ".[1][1] |= ($mutation)" <<< "$pages")
+  assert_comments_unavailable "$mutation"
+done
+fixture=$pages
+list_status=23
+assert_comments_unavailable 'failed request after receiving valid pages'
+
+body=$'@comment.txt\nwith spaces, = signs, and trailing newlines\n\n'
+for post_status in 0 23; do
+  actual_status=0
+  output=$(
+    post_calls=0 status=0
+    post_issue_comment 42 "$body" 2>&1 || status=$?
+    [[ $post_calls == 1 ]] || exit 99
+    exit "$status"
+  ) || actual_status=$?
+  if [[ $actual_status != "$post_status" || -n $output ]]; then
+    printf 'FAIL: expected one silent POST returning %s, got %s and <%s>\n' "$post_status" "$actual_status" "$output" >&2
+    exit 1
+  fi
+done
+
+printf 'issue-dev GitHub snapshots and comments passed\n'

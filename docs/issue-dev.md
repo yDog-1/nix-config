@@ -5,7 +5,7 @@
 ## 初回の準備
 
 1. `home-manager switch --flake .#ydog-1` と `nix develop --command layat apply ydog-1` を実行します。ghronは上流の`main`が公開するNixパッケージを`flake.lock`で固定してインストールします。Home Managerはghronの設定と`issue-dev`の実行ファイル・補助ファイルを配置します。layatは`implement.md`と`review.md`だけを`~/.config/issue-dev/`に配置します。
-2. `gh auth status --hostname github.com`で、`yDog-1`が現在のアカウントであることを確認します。`gh`の保存済み認証を使います。サービスは検出時だけ`GH_TOKEN`をghronへ渡します。ghronはフックへ`GH_TOKEN`を渡しません。Piは既存のHome ManagerのラッパーとSOPSの設定を使います。
+2. `gh auth status --hostname github.com`で、`yDog-1`が現在のアカウントであることを確認します。`gh`の保存済み認証を使います。停止通知を投稿するため、対象リポジトリのIssueへの書き込み権限が必要です。サービスは検出時だけ`GH_TOKEN`をghronへ渡します。ghronはフックへ`GH_TOKEN`を渡しません。Piは既存のHome ManagerのラッパーとSOPSの設定を使います。
 3. `ghq list`で対象cloneを確認します。初期値は`yDog-1/kelpi`、`yDog-1/herdr-kt`、`yDog-1/ghron`です。cloneは`$(ghq root)/github.com/yDog-1/<repo>`に置き、`origin`を該当するGitHubリポジトリに向けます。非公開リポジトリの場合は、HTTPSで非対話fetchできるGit認証も確認します。
 4. `hc server status`でローカルCoreを確認します。Desktopは不要です。ログアウト中に動かす場合は、`loginctl show-user "$USER" -p Linger`でユーザーのsystemdが維持されることを確認します。
 
@@ -45,15 +45,17 @@ systemctl --user stop issue-dev-poll.timer issue-dev-poll.service
 
 ### ブロックされた初回実装を再試行する
 
-初回実装でPiが終了コード`0`を返しても、GitHubで対応PRを確認できた場合にだけ完了とします。PRがなければ`blocked: no-associated-pr`、GitHubから確認できなければ`blocked: github-unavailable`をログに残し、自動では再実行しません。
+初回実装でPiが終了コード`0`を返しても、GitHubで対応PRを確認できた場合にだけ完了とします。PRがない、またはGitHubから確認できない場合は、自動では再実行しません。次の巡回でIssueに理由を通知します。通知に内部ログは含めません。GitHubに書けない間は状態を保存し、後続の巡回で通知します。
 
-ログとGitHubの状態を確認してから、自動化を有効にした状態で次のコマンドを実行します。同じIssueの実装が実行中、または再試行が予約済みの場合は、コマンドは新たな再試行を受け付けません。
+再開するには、最新の停止通知の後に、`yDog-1`本人が**新しいIssueコメントの先頭行**に次のコマンドを書きます。過去のコメントを編集しても再試行には使えません。
 
-```bash
-issue-dev retry-issue OWNER/REPO NUMBER
+```text
+/agent retry
 ```
 
-コマンドはGitHubから最新の状態を取得し、対象IssueがまだOpenで、`agent:ready`が付き、対応PRがないなど、初回実装の起動条件を引き続き満たすことを確認します。確認できた場合に限り、ブロックされた初回実装イベントを次回のポーリングで再試行できるようにします。コマンド自体はPiを起動しません。再試行では前回と同じPiセッションとworktreeを使います。
+Issueが引き続きOpenで`agent:ready`が付き、対応PRがない場合に限り、次の巡回で同じPiセッションとworktreeを使って再試行します。他のアカウントの指示、過去の停止通知への指示、実行中の指示では新たな試行を起動しません。再試行が再び停止した場合は、新しい通知を待ってください。
+
+通知を削除した場合などの予備手段は、ホスト上の `issue-dev retry-issue OWNER/REPO NUMBER` です。このコマンドも同じ起動条件を確認し、Piを直接起動せず次回の巡回に再試行を予約します。ローカルで予約すると、その停止に対する未送信の通知は取り消されます。
 
 ## 自動マージをオプトインする
 
@@ -97,6 +99,8 @@ nix build --no-link .#checks.x86_64-linux.issue-dev
 ```
 
 チェックは生成されたghronのジョブ、PRクエリ、実行時のリポジトリ一覧を検証します。動作テストには一時Gitリポジトリと模擬GitHub・Pi・herdr CLIを使います。Issueの検索にはインデックス反映の遅延と結果上限があります。
+
+GitHubだけで行う実機試験は、通常の運用対象から分離した検証用リポジトリとIssueを1件使います。Issueにコメントを書ける認証を用意し、自動マージは有効にしないでください。`agent:ready`で開始し、初回はPRを作らずに停止させます。停止通知が1件届くことを確認し、新しい`/agent retry`コメントから、対応PRの作成、レビュー指摘、修正後の新しいHEADへの再レビューまでをGitHub上で確認します。必須承認は従来どおり人が行います。
 
 ghronがページ分割するのはOpen PRの一覧だけです。1ページは5件です。各PRの取得上限は、ラベル・関連Issue・最新コミットのチェック・PRコメント・レビュースレッドが各100件、スレッド内のコメントが各100件、コミットが最新の1件です。上限を超えた接続があるPRは自動処理を進めません。PR一覧の取得が途中で失敗すると、そのリポジトリのPRフックは実行されません。CIが未設定のPRは自動レビュー・マージを進めません。
 

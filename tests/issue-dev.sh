@@ -24,7 +24,7 @@ export PATH="$scratch/bin:$PATH"
 
 fail() {
   printf 'FAIL [%s]: %s\n' "${scenario:-setup}" "$*" >&2
-  for log in hc launcher pi gh merged; do
+  for log in hc launcher pi gh merged comments comment-post; do
     if [[ -s ${TEST_LOG:-/dev/null}/$log.jsonl ]]; then
       printf '%s calls:\n' "$log" >&2
       jq -c . "$TEST_LOG/$log.jsonl" >&2 || :
@@ -53,7 +53,31 @@ merged_pr_for_issue() {
   [[ $1 == "$TEST_ISSUE" ]] || return 2
   jq -r 'select(.state == "MERGED") | .number' "$ISSUE_DEV_CONFIG/pr.json"
 }
+issue_comments() {
+  [[ $# == 1 && $1 == "$TEST_ISSUE" ]] || return 2
+  if [[ ${TEST_COMMENTS_UNAVAILABLE:-0} == 1 ]]; then return 1; fi
+  jq -s '.' "$TEST_LOG/comments.jsonl"
+}
+append_issue_comment() {
+  local id
+  id=$(jq -s 'map(.id) | (max // 0) + 1' "$TEST_LOG/comments.jsonl")
+  jq -cn --argjson id "$id" --arg login "$1" --arg type "$2" --arg created_at "$3" --arg body "$4" \
+    --arg updated_at "${5:-$3}" \
+    '{id:$id,user:{login:$login,type:$type},body:$body,created_at:$created_at,updated_at:$updated_at}' >> "$TEST_LOG/comments.jsonl"
+}
+post_issue_comment() {
+  [[ $# == 2 && $1 == "$TEST_ISSUE" ]] || return 2
+  jq -cn --argjson number "$1" --arg body "$2" '{number:$number,body:$body}' >> "$TEST_LOG/comment-post.jsonl"
+  if [[ ${TEST_POST_RESULT:-} == rejected ]]; then return 1; fi
+  local timestamp=${TEST_COMMENT_TIME:-2026-01-02T00:00:00Z}
+  append_issue_comment yDog-1 User "$timestamp" "$2"
+  if [[ ${TEST_RETRY_DURING_POST:-0} == 1 ]]; then
+    append_issue_comment yDog-1 User "$timestamp" '/agent retry'
+  fi
+  [[ ${TEST_POST_RESULT:-} != ambiguous ]]
+}
 MOCK
+source "$scratch/config/github.sh"
 printf '%s\n' "$TEST_REPO" > "$scratch/config/repos"
 printf 'Implement the test issue.\n' > "$scratch/config/implement.md"
 printf 'Review the test PR.\n' > "$scratch/config/review.md"
@@ -243,7 +267,7 @@ fixture() {
   seed push -q "$TEST_URL" main
   : > "$ISSUE_DEV_STATE/enabled"
   local log
-  for log in hc launcher pi gh merged; do : > "$TEST_LOG/$log.jsonl"; done
+  for log in hc launcher pi gh merged comments comment-post; do : > "$TEST_LOG/$log.jsonl"; done
   issue_snapshot_file true false
 }
 
@@ -268,6 +292,10 @@ pr_snapshot_file() {
 
 pr_candidate_fixture() {
   fixture "$1"
+  enable_pr_candidate_fixture
+}
+
+enable_pr_candidate_fixture() {
   cp -- "$snapshot_config/"{github.sh,github.jq,pr.graphql} "$ISSUE_DEV_CONFIG/"
   jq -n --arg repo "$TEST_REPO" --argjson number "$TEST_PR" --argjson issue "$TEST_ISSUE" \
     --arg head "$head1" --arg base "$base" --arg branch "$TEST_HEAD_REF" '
@@ -292,6 +320,19 @@ set_ci() {
     (.state = $result | .contexts.nodes[0] |= (.status = "COMPLETED" | .conclusion = $result))'
 }
 
+add_review_thread() {
+  update_pr_node --argjson resolved "$1" '.reviewThreads.nodes = [{id:"t",isResolved:$resolved,comments:{
+    pageInfo:{hasNextPage:false},nodes:[{id:"c",body:"<!-- issue-dev:review --> Handle empty input",
+      createdAt:"2026-01-02T00:00:00Z",lastEditedAt:null,isMinimized:false,state:"SUBMITTED",
+      author:{__typename:"User",login:"yDog-1"},replyTo:null}]}}]'
+}
+
+reply_and_resolve_review_thread() {
+  update_pr_node '.reviewThreads.nodes[0] |= (.isResolved = true |
+    .comments.nodes |= (. + [.[0] | .id = "reply" | .createdAt = "2026-01-03T00:00:00Z" |
+    .replyTo = {id:"c"} | .body = "<!-- issue-dev:implementation --> Fixed"]))'
+}
+
 detect_pr() {
   timeout 25 bash "$CONTROLLER" detect-pr "$TEST_REPO" < "$ISSUE_DEV_CONFIG/pr-node.json"
 }
@@ -306,8 +347,38 @@ run_ok() {
   drive "$@" || fail "controller exited $? for $*"
 }
 
-retry_issue() {
-  timeout "${1:-25}" bash "$CONTROLLER" retry-issue "$TEST_REPO" "$TEST_ISSUE"
+reconcile_issues() {
+  timeout "${1:-25}" bash "$CONTROLLER" reconcile-issues "$TEST_REPO" </dev/null
+}
+
+reconcile_ok() {
+  reconcile_issues "$@" || fail "issue reconciliation exited $?"
+}
+
+reconcile_with_api_error() {
+  local rc=0
+  reconcile_issues || rc=$?
+  ((rc <= 1)) || fail "issue reconciliation exited $rc during an API error"
+}
+
+issue_job() { printf '%s/jobs/%s/issue-%s\n' "$ISSUE_DEV_STATE" "$TEST_REPO" "$TEST_ISSUE"; }
+
+blocked_nonce() {
+  local record attempts result reason nonce
+  record=$(issue_job)/$(event_digest initial).event
+  read -r attempts result reason nonce _ < "$record" || fail 'could not read initial journal'
+  assert_eq blocked "$result" 'initial journal state'
+  assert_eq "$1" "$reason" 'blocked reason'
+  [[ $nonce =~ ^[a-f0-9]{32}$ ]] || fail "expected a 32-hex blocked nonce, got: $nonce"
+  printf '%s\n' "$nonce"
+}
+
+assert_retry_notice() {
+  local marker="<!-- issue-dev:blocked:$1 -->"
+  assert_eq 1 "$(jq -s --arg marker "$marker" '
+    map(select(.user == {login:"yDog-1",type:"User"} and
+      (.body | contains($marker) and contains("/agent retry")))) | length
+  ' "$TEST_LOG/comments.jsonl")" "owner retry notices for nonce $1"
 }
 
 count() {
@@ -407,30 +478,51 @@ test_issue_no_pr_requires_retry() {
   count hc 1
   count pi 1
 
-  # Retry must check the current eligibility and PR association, not the old snapshot.
-  issue_snapshot_file false false
-  retry_issue || :
-  issue_snapshot_file true true
-  retry_issue || :
-  issue_snapshot_file true false
+  local first_nonce second_nonce tree
+  local notice_time=2026-01-02T00:00:00Z retry_time=2026-01-03T00:00:00Z
+  first_nonce=$(blocked_nonce no-associated-pr) || fail 'missing first blocked nonce'
+  append_issue_comment outsider User "$notice_time" "<!-- issue-dev:blocked:$first_nonce -->"
+  append_issue_comment yDog-1 Bot "$notice_time" "<!-- issue-dev:blocked:$first_nonce -->"
+  append_issue_comment yDog-1 User "$notice_time" '/agent retry'
+
+  # No Search results or issue number are passed to reconciliation.
+  reconcile_ok
+  count gh 0
+  count comment-post 1
+  assert_retry_notice "$first_nonce"
+  append_issue_comment outsider User "$notice_time" '/agent retry'
+  append_issue_comment yDog-1 Bot "$notice_time" '/agent retry'
+  append_issue_comment yDog-1 User 2026-01-01T00:00:00Z '/agent retry'
+  append_issue_comment yDog-1 User "$notice_time" $'Some context\n/agent retry'
+  append_issue_comment yDog-1 User "$notice_time" '/agent retry please'
+  append_issue_comment yDog-1 User "$notice_time" '/agent retry' "$retry_time"
+  reconcile_ok
   run_ok detect issue
+  count comment-post 1
   count hc 1
   count pi 1
 
-  # Even a blocked record cannot be rearmed while its worker lock is held.
+  append_issue_comment yDog-1 User "$retry_time" $'/agent retry\nMore context after the command.'
+  # The current eligibility, PR association, and worker lock all gate retry.
+  issue_snapshot_file false false
+  reconcile_ok
+  issue_snapshot_file true true
+  reconcile_ok
+  rm -- "$ISSUE_DEV_CONFIG/issue.json"
+  reconcile_with_api_error
+  issue_snapshot_file true false
   (
-    exec 9> "$ISSUE_DEV_STATE/jobs/$TEST_REPO/issue-$TEST_ISSUE/lock"
+    exec 9> "$(issue_job)/lock"
     flock -n 9 || fail 'could not hold the issue worker lock'
-    retry_issue 2 9>&- || :
+    reconcile_ok 2 9>&-
   )
   run_ok detect issue
   count hc 1
   count pi 1
 
-  local tree
   tree=$(worktree "issue-$TEST_ISSUE")
   printf 'first attempt notes\n' > "$tree/local-notes"
-  retry_issue || fail 'could not authorize retry for the still-eligible issue without a PR'
+  reconcile_ok
   count hc 1
   count pi 1
   run_ok detect issue
@@ -440,10 +532,35 @@ test_issue_no_pr_requires_retry() {
   assert_eq 'first attempt notes' "$(< "$tree/local-notes")" 'local work preserved on retry'
   assert_eq "$(pi_value 0 session)" "$(pi_value 1 session)" 'same issue Pi session ID on retry'
 
-  # This retry also produced no PR: one authorization must not enable a loop.
+  # The old command has the same timestamp as the new notice but a lower ID.
+  second_nonce=$(blocked_nonce no-associated-pr) || fail 'missing second blocked nonce'
+  [[ $second_nonce != "$first_nonce" ]] || fail 'blocked nonce was reused'
+  TEST_COMMENT_TIME=$retry_time reconcile_ok
+  reconcile_ok
+  assert_retry_notice "$second_nonce"
+  count comment-post 2
   run_ok detect issue
   count hc 2
   count pi 2
+
+  # A deleted notice is not posted again and cannot authorize a GitHub retry.
+  append_issue_comment yDog-1 User "$retry_time" '/agent retry'
+  jq -c --arg marker "<!-- issue-dev:blocked:$second_nonce -->" 'select(.body | contains($marker) | not)' \
+    "$TEST_LOG/comments.jsonl" > "$TEST_LOG/remaining-comments.jsonl"
+  mv -- "$TEST_LOG/remaining-comments.jsonl" "$TEST_LOG/comments.jsonl"
+  reconcile_ok
+  run_ok detect issue
+  count comment-post 2
+  count hc 2
+  count pi 2
+
+  # The documented local fallback still only schedules the next detection.
+  timeout 25 bash "$CONTROLLER" retry-issue "$TEST_REPO" "$TEST_ISSUE"
+  count hc 2
+  count pi 2
+  run_ok detect issue
+  count hc 3
+  count pi 3
 }
 
 test_issue_pr_confirmed_while_open() {
@@ -459,17 +576,18 @@ test_issue_pr_confirmed_while_open() {
   count hc 1
   count pi 1
 
-  # If GitHub later stops reporting the association, a confirmed completion
-  # still cannot be retried: retry only authorizes blocked initial work.
+  # A completed initial record cannot be rearmed even if the association is lost.
   issue_snapshot_file true false
-  retry_issue || :
+  append_issue_comment yDog-1 User 2026-01-02T00:00:00Z '/agent retry'
+  reconcile_ok
+  count comment-post 0
   run_ok detect issue
   count hc 1
   count pi 1
 }
 
 test_issue_unverified_pr_requires_retry() {
-  local failure output
+  local failure output nonce
   for failure in unavailable malformed; do
     fixture "issue-snapshot-$failure"
     if [[ $failure == unavailable ]]; then
@@ -482,20 +600,104 @@ test_issue_unverified_pr_requires_retry() {
     count hc 1
     count pi 1
 
-    retry_issue || :
+    nonce=$(blocked_nonce github-unavailable) || fail 'missing blocked nonce after bad snapshot'
+    reconcile_ok
+    assert_retry_notice "$nonce"
     issue_snapshot_file true false
+    reconcile_ok
     run_ok detect issue
     count hc 1
     count pi 1
 
-    # Recovery alone must not run Pi, but a fresh valid snapshot allows retry.
-    retry_issue || fail "could not authorize retry after $failure snapshot recovered"
+    append_issue_comment yDog-1 User 2026-01-02T00:00:00Z '/agent retry'
+    reconcile_ok
     count hc 1
     count pi 1
     run_ok detect issue
     count hc 2
     count pi 2
   done
+}
+
+test_issue_retry_comment_api_failures() {
+  fixture issue-retry-comment-api-failures
+  run_ok detect issue
+  local nonce
+  nonce=$(blocked_nonce no-associated-pr) || fail 'missing blocked nonce'
+
+  TEST_COMMENTS_UNAVAILABLE=1 reconcile_with_api_error
+  count comment-post 0
+  TEST_POST_RESULT=rejected reconcile_with_api_error
+  count comment-post 1
+  count comments 0
+
+  # GitHub accepted the write, but the caller did not receive success.
+  TEST_POST_RESULT=ambiguous reconcile_with_api_error
+  count comment-post 2
+  assert_retry_notice "$nonce"
+  append_issue_comment yDog-1 User 2026-01-02T00:00:00Z '/agent retry'
+  TEST_COMMENTS_UNAVAILABLE=1 reconcile_with_api_error
+  run_ok detect issue
+  count hc 1
+  count pi 1
+  count comment-post 2
+
+  reconcile_ok
+  count comment-post 2
+  assert_retry_notice "$nonce"
+  count pi 1
+  run_ok detect issue
+  count hc 2
+  count pi 2
+}
+
+test_issue_comment_retry_through_pr_review() {
+  fixture issue-comment-retry-through-pr-review
+  run_ok detect issue
+  local nonce
+  nonce=$(blocked_nonce no-associated-pr) || fail 'missing blocked nonce'
+
+  # A reply lands immediately after GitHub appends the notice, before POST returns.
+  TEST_RETRY_DURING_POST=1 reconcile_ok
+  assert_retry_notice "$nonce"
+  count comments 2
+  run_ok detect issue
+  count hc 1
+  count pi 1
+
+  reconcile_ok
+  count hc 1
+  count pi 1
+  count comment-post 1
+  issue_snapshot_file true true
+  mv -- "$ISSUE_DEV_CONFIG/issue.json" "$TEST_LOG/issue-after-pi.json"
+  issue_snapshot_file true false
+  local output
+  output=$(run_ok detect issue 2>&1) || fail "$output"
+  [[ $output == *'associated PR confirmed'* ]] || fail "retry did not confirm its PR: $output"
+  assert_eq "$(pi_value 0 session)" "$(pi_value 1 session)" 'same issue session after comment retry'
+
+  enable_pr_candidate_fixture
+  set_ci SUCCESS
+  detect_pr
+  assert_pi_worktree 2 "pr-$TEST_PR" "$head1"
+
+  add_review_thread false
+  detect_pr
+  assert_pi_worktree 3 "issue-$TEST_ISSUE" "$head1"
+  assert_eq "$(pi_value 1 session)" "$(pi_value 3 session)" 'repair resumes the issue session'
+
+  publish_head "$head2"
+  update_pr_node --arg head "$head2" '.headRefOid = $head | .commits.nodes[0].commit |=
+    (.oid = $head | .committedDate = "2026-01-04T00:00:00Z")'
+  reply_and_resolve_review_thread
+  detect_pr
+  assert_pi_worktree 4 "pr-$TEST_PR" "$head2"
+  assert_eq "$(pi_value 2 session)" "$(pi_value 4 session)" 'changed head resumes the review session'
+  detect_pr
+  count hc 5
+  count pi 5
+  count merged 0
 }
 
 test_pr_ci_and_review() {
@@ -525,15 +727,11 @@ test_pr_ci_and_review() {
   count pi 2
 
   # An implementation reply alone changes the review event, not the PR head.
-  update_pr_node '.reviewThreads.nodes = [{id:"t",isResolved:true,comments:{
-    pageInfo:{hasNextPage:false},nodes:[{id:"c",body:"<!-- issue-dev:review --> Handle empty input",
-      createdAt:"2026-01-02T00:00:00Z",lastEditedAt:null,isMinimized:false,state:"SUBMITTED",
-      author:{__typename:"User",login:"yDog-1"},replyTo:null}]}}]'
+  add_review_thread true
   detect_pr
   count hc 2
   count gh 0
-  update_pr_node '.reviewThreads.nodes[0].comments.nodes |= (. + [.[0] | .id = "reply" |
-    .createdAt = "2026-01-03T00:00:00Z" | .replyTo = {id:"c"} | .body = "<!-- issue-dev:implementation --> Fixed"])'
+  reply_and_resolve_review_thread
   detect_pr
   count hc 3
   count pi 3
@@ -731,7 +929,8 @@ test_retry_limit() {
 set +e
 failed=0
 for test in test_issue_gates test_issue_repeat_and_lock test_issue_no_pr_requires_retry \
-  test_issue_pr_confirmed_while_open test_issue_unverified_pr_requires_retry test_pr_ci_and_review \
+  test_issue_pr_confirmed_while_open test_issue_unverified_pr_requires_retry \
+  test_issue_retry_comment_api_failures test_issue_comment_retry_through_pr_review test_pr_ci_and_review \
   test_pr_discovery_and_stale_worker test_pr_discovery_rejects_invalid_nodes \
   test_merge_disabled test_revision_race test_dirty_completion test_merge_final_nonempty_line \
   test_merge_reconciles_without_pi test_pause_during_merge test_outstanding_repair_blocks_merge \

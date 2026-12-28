@@ -67,13 +67,23 @@ write_verdict() {
 
 record_result() {
   local tmp
-  tmp=$(mktemp "$job/.event.XXXXXX")
-  printf '%s %s%s\n' "$attempts" "$1" "${2:+ $2}" > "$tmp"
-  mv -T -- "$tmp" "$record"
+  tmp=$(mktemp "$job/.event.XXXXXX") || return
+  if ! { printf '%s' "$attempts" && printf ' %s' "$@" && printf '\n'; } > "$tmp" ||
+    ! mv -T -- "$tmp" "$record"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
 }
 
 issue_needs_pr() {
   jq -e '.eligible == true and .hasPR == false' <<< "$1" >/dev/null
+}
+
+block_initial() {
+  local nonce
+  nonce=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n') || return
+  [[ $nonce =~ ^[a-f0-9]{32}$ ]] || return 1
+  record_result blocked "$1" "$nonce" - "$2"
 }
 
 finish_initial() {
@@ -86,17 +96,29 @@ finish_initial() {
     fi
     if jq -e '.hasPR == false' <<< "$fresh" >/dev/null; then reason=no-associated-pr; fi
   fi
-  record_result blocked "$reason"
-  log "$repo Issue #$number blocked: $reason; use issue-dev retry-issue after checking GitHub"
+  block_initial "$reason" "$1"
+  log "$repo Issue #$number blocked: $reason"
+}
+
+read_blocked_initial() {
+  read -r attempts result reason nonce delivery cursor < "$record" &&
+    [[ $attempts =~ ^[1-3]$ && $result == blocked && ${cursor:-0} =~ ^[0-9]+$ ]]
+}
+
+rearm_initial() {
+  [[ -f $state/enabled ]] || { log 'automation is disabled'; return 1; }
+  attempts=0
+  record_result started - - - "$1" || return
+  log "$repo Issue #$number scheduled for retry on the next poll"
 }
 
 retry_issue() {
-  local fresh
+  local fresh reason nonce delivery cursor
   select_record issue "$number" initial
   [[ -f $record ]] || { log "$repo Issue #$number has no initial run to retry"; return 1; }
   exec 9>"$job/lock"
   flock -n 9 || { log "$repo Issue #$number is already running"; return 1; }
-  if ! read -r attempts result _ < "$record" || [[ ! $attempts =~ ^[1-3]$ || $result != blocked ]]; then
+  if ! read_blocked_initial; then
     log "$repo Issue #$number is not blocked"
     return 1
   fi
@@ -105,10 +127,69 @@ retry_issue() {
     log "$repo Issue #$number is not ready or already has an associated PR"
     return 1
   fi
-  [[ -f $state/enabled ]] || { log 'automation is disabled'; return 1; }
-  attempts=0
-  record_result started
-  log "$repo Issue #$number scheduled for retry on the next poll"
+  rearm_initial "${cursor:-0}"
+}
+
+reconcile_issue() (
+  local reason nonce delivery cursor comments marker message fresh notice notice_id command_id
+  select_record issue "$number" initial
+  [[ -f $record ]] || return 0
+  exec 9>"$job/lock"
+  flock -n 9 || return 0
+  read_blocked_initial || return 0
+  case $reason in
+    no-associated-pr) message='初回実装を停止しました。対応するPRがまだありません。' ;;
+    github-unavailable) message='初回実装を停止しました。GitHubで対応PRの有無を確認できませんでした。' ;;
+    *) return 1 ;;
+  esac
+  if [[ -z $nonce ]]; then
+    block_initial "$reason" "${cursor:-0}" || return
+    read_blocked_initial || return 1
+  fi
+  [[ $nonce =~ ^[a-f0-9]{32}$ ]] || return 1
+  marker="<!-- issue-dev:blocked:$nonce -->"
+  comments=$(issue_comments "$number") || return
+  notice=$(jq -c --arg marker "$marker" '
+    def owner: .user.type == "User" and (.user.login | ascii_downcase) == "ydog-1";
+    map(select(owner and (.body | split("\n") | last == $marker))) | min_by(.id)
+  ' <<< "$comments") || return
+  if [[ $notice == null ]]; then
+    [[ $delivery == - ]] || return 0
+    [[ -f $state/enabled ]] || return 0
+    message+=$'\n\nIssueがOpenで `agent:ready` が付き、対応PRがなければ、新しいコメントの先頭行に `/agent retry` と書いて再開できます。'
+    post_issue_comment "$number" "$message"$'\n\n'"$marker" || return
+    record_result blocked "$reason" "$nonce" sent "${cursor:-0}"
+    return
+  fi
+  notice_id=$(jq -r '.id' <<< "$notice") || return
+  case $delivery in
+    -|sent) record_result blocked "$reason" "$nonce" "$notice_id" "${cursor:-0}" || return ;;
+    "$notice_id") ;;
+    *) return 0 ;;
+  esac
+  command_id=$(jq -r --argjson notice "$notice" --argjson cursor "${cursor:-0}" '
+    map(select(.id > $notice.id and .id > $cursor and .created_at >= $notice.created_at and
+      .created_at == .updated_at and .user.type == "User" and (.user.login | ascii_downcase) == "ydog-1" and
+      (.body | split("\n") | first | sub("\r$"; "") == "/agent retry"))) | max_by(.id) | .id // empty
+  ' <<< "$comments") || return
+  [[ -n $command_id ]] || return 0
+  fresh=$(issue_snapshot "$number") || return
+  issue_needs_pr "$fresh" || return 0
+  # Store consumption and permission to run in the same journal replacement.
+  rearm_initial "$command_id"
+)
+
+reconcile_issues() {
+  local dir number failed=0
+  for dir in "$state/jobs/$repo/issue-"*; do
+    number=${dir##*/issue-}
+    valid_number "$number" || continue
+    if ! reconcile_issue; then
+      log "$repo Issue #$number: GitHub retry reconciliation deferred"
+      failed=1
+    fi
+  done
+  return "$failed"
 }
 
 snapshot_event() {
@@ -349,8 +430,14 @@ run_event() {
     fi
     return 0
   fi
+  local cursor=0
   attempts=$((attempts + 1))
-  record_result started
+  if [[ $kind == issue ]]; then
+    if [[ -f $record ]]; then read -r _ _ _ _ _ cursor < "$record"; fi
+    record_result started - - - "${cursor:-0}"
+  else
+    record_result started
+  fi
   exec > >(exec 8>&- 9>&-; tee "$job/$event-attempt-$attempts.log") 2>&1
   trap 'status=$?; log "worker exited with status $status"' EXIT
   log "$repo $role#$id event ${event:0:12} attempt $attempts"
@@ -381,7 +468,7 @@ run_event() {
       --append-system-prompt "$config_dir/$role_prompt.md" -- "$prompt"
   ) | tee "$job/last.log"
   if [[ $kind == issue ]]; then
-    finish_initial
+    finish_initial "${cursor:-0}"
     return
   fi
   if [[ $role == pr && $(jq -Rrs 'split("\n") | map(select(test("\\S"))) | last // ""' "$job/last.log") == "MERGE $head" ]]; then
@@ -429,6 +516,11 @@ case ${1:-} in
     repo=${2:-} number=${3:-}
     allowed "$repo" && valid_number "$number" || { log 'usage: issue-dev retry-issue OWNER/REPO NUMBER'; exit 2; }
     retry_issue
+    ;;
+  reconcile-issues)
+    repo=${2:-}
+    allowed "$repo" || { log 'repository is not allowed'; exit 2; }
+    reconcile_issues
     ;;
   reap)
     repo=${2:-}
