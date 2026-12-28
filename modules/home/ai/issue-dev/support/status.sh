@@ -41,8 +41,8 @@ publish_task_status() {
     [[ $(gh api user --jq .login 2>/dev/null) == yDog-1 ]] || return 1
     fresh=$(pr_snapshot "$number") || return
     [[ $fresh == "$snap" ]] || return 1
-  elif [[ ${5:-} == running || ${5:-} == retry-running || ${5:-} == dependency-wait ]]; then
-    if [[ ${5:-} == dependency-wait ]]; then
+  elif [[ ${5:-} == running || ${5:-} == retry-running || ${5:-} == initial-wait ]]; then
+    if [[ ${5:-} == initial-wait ]]; then
       [[ $(gh api user --jq .login 2>/dev/null) == yDog-1 ]] || return 1
     fi
     fresh=$(issue_snapshot "$number") && issue_needs_pr "$fresh" || return 1

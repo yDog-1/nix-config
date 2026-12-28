@@ -596,13 +596,28 @@ test_issue_dependencies() {
   prerequisite_head=$(seed rev-parse HEAD)
   seed push -q "$TEST_URL" "$prerequisite_head:refs/heads/main"
   jq . <<< "$ready" > "$deps"
+
+  # Do not start on the stale checkout while a local edit prevents updating it.
+  local tree
+  tree=$(worktree "issue-$TEST_ISSUE")
+  printf '%s\n' 'Keep this local edit' > "$tree/local-edit.txt"
+  detect_issue
+  count hc 2
+  count pi 0
+  [[ ! -e $(issue_job)/$(event_digest initial).event ]] || fail 'stale checkout wait consumed a journal attempt'
+  assert_eq "$base" "$(git -C "$tree" rev-parse HEAD)" 'dirty checkout still at old base'
+  assert_eq 'Keep this local edit' "$(<"$tree/local-edit.txt")" 'local edit preserved'
+  count comments 1
+  jq -e '.body | contains("自動初回実装: worktreeの更新待ち")' "$TEST_LOG/comments.jsonl" >/dev/null
+  rm -- "$tree/local-edit.txt"
+
   issue_snapshot_file true true
   mv -- "$ISSUE_DEV_CONFIG/issue.json" "$TEST_LOG/issue-after-pi.json"
   issue_snapshot_file true false
   TEST_LIVE_STATUS=1 detect_issue
   detect_issue
   reconcile_ok
-  count hc 2
+  count hc 3
   count pi 1
   assert_pi_worktree 0 "issue-$TEST_ISSUE" "$prerequisite_head"
   count comments 1

@@ -109,7 +109,7 @@ initial_dependencies_ready() {
   log "$repo Issue #$number: $reason"
   local body='**自動初回実装: 前提Issueの確認待ち**'$'\n\n'"$reason"
   if [[ -n $links ]]; then body+=$'\n\n'"$links"; fi
-  publish_task_status initial "$body" '' create dependency-wait ||
+  publish_task_status initial "$body" '' create initial-wait ||
     log "$repo Issue #$number: dependency wait notification deferred"
   return 1
 }
@@ -355,6 +355,7 @@ fetch_tree_refs() {
   fi
 }
 
+# Status 3 means an unstarted initial checkout cannot safely include the base yet.
 prepare_tree() {
   local local_head
   tree=$(worktree_path "$role" "$id")
@@ -390,11 +391,13 @@ prepare_tree() {
     if [[ $kind == pr ]] && ! git_local -C "$tree" merge-base --is-ancestor "$target" "$local_head"; then
       clean_tree "$tree" || { log "implementation worktree is not clean: $tree"; return 1; }
       git_local -C "$tree" merge --ff-only "$target"
-    elif [[ $kind == issue && ! -e $record && $local_head != "$target" ]] &&
-      clean_tree "$tree" && git_local -C "$tree" merge-base --is-ancestor "$local_head" "$target"; then
-      # A dependency wait can leave a checkout but no initial attempt. Include
-      # newly merged prerequisites without resetting local work or retries.
-      git_local -C "$tree" merge --ff-only "$target"
+    elif [[ $kind == issue && ! -e $record ]] &&
+      ! git_local -C "$tree" merge-base --is-ancestor "$target" "$local_head"; then
+      # A dependency wait can leave a checkout but no initial attempt. Do not
+      # start on a stale base, and do not overwrite local work to update it.
+      clean_tree "$tree" &&
+        git_local -C "$tree" merge-base --is-ancestor "$local_head" "$target" &&
+        git_local -C "$tree" merge --ff-only "$target" || return 3
     fi
   fi
 }
@@ -602,7 +605,7 @@ run_event() {
     fi
     return 0
   fi
-  local branch="issue-dev/issue-$id" base head base_head target fetch_status=0 fetch_log fetch_output=''
+  local branch="issue-dev/issue-$id" base head base_head target fetch_status=0 prepare_status=0 fetch_log fetch_output=''
   if [[ $kind == pr ]]; then
     head=$(jq -er '.head | select(test("^[a-f0-9]{40}$"))' <<< "$snap")
   fi
@@ -610,7 +613,7 @@ run_event() {
   fetch_log=$(mktemp "$job/.fetch.XXXXXX")
   fetch_tree_refs > "$fetch_log" 2>&1 || fetch_status=$?
   if [[ $kind == issue ]] && ((fetch_status == 0)); then
-    prepare_tree >> "$fetch_log" 2>&1 || fetch_status=$?
+    prepare_tree >> "$fetch_log" 2>&1 || prepare_status=$?
   fi
   fetch_output=$(<"$fetch_log")
   rm -f -- "$fetch_log"
@@ -627,6 +630,13 @@ run_event() {
     [[ $(jq -r '.base' <<< "$fresh") == "$(jq -r '.base' <<< "$snap")" ]] || return 0
     initial_dependencies_ready || return 0
     [[ -f $state/enabled ]] || return 0
+    if ((prepare_status == 3)); then
+      local reason='未試行のworktreeに最新ベースが含まれず、安全にfast-forwardできません。既存の作業は保持しました。'
+      log "$repo Issue #$number: $reason"
+      publish_task_status initial "**自動初回実装: worktreeの更新待ち**"$'\n\n'"$reason" '' create initial-wait ||
+        log "$repo Issue #$number: worktree wait notification deferred"
+      return 0
+    fi
   fi
   if [[ $role == pr && -f $result_file ]]; then
     # A new review supersedes the pending result; never replay the older Pi run.
@@ -646,6 +656,7 @@ run_event() {
   log "$repo $role#$id event ${event:0:12} attempt $attempts"
   if [[ -n $fetch_output ]]; then printf '%s\n' "$fetch_output" >&2; fi
   ((fetch_status == 0)) || return "$fetch_status"
+  ((prepare_status == 0)) || return "$prepare_status"
   if [[ $kind == pr ]]; then prepare_tree; fi
 
   local prompt role_prompt session sessions pi_path
