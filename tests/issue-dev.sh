@@ -20,6 +20,7 @@ export TEST_REPO=yDog-1/widget TEST_ISSUE=42 TEST_PR=87 TEST_SEED="$scratch/seed
 export TEST_URL="https://github.com/$TEST_REPO.git"
 export TEST_HEAD_REF="issue-dev/issue-$TEST_ISSUE"
 mkdir -p "$HOME" "$scratch/bin" "$scratch/config"
+cp -- "$(dirname -- "$CONTROLLER")/pr-stops.sh" "$scratch/config/"
 export PATH="$scratch/bin:$PATH"
 
 fail() {
@@ -191,6 +192,10 @@ set -euo pipefail
 jq -cn --args '$ARGS.positional' -- "$@" >> "$TEST_LOG/gh.jsonl"
 [[ ${1:-} == api ]] || { printf 'unexpected gh command: %s\n' "$*" >&2; exit 2; }
 shift
+if [[ $# == 3 && $1 == user && $2 == --jq && $3 == .login ]]; then
+  printf '%s\n' "${TEST_LOGIN:-yDog-1}"
+  exit
+fi
 if [[ ${1:-} == graphql ]]; then
   [[ -f $ISSUE_DEV_CONFIG/pr-node.json && " $* " == *" number=$TEST_PR "* ]] || {
     printf 'unexpected GraphQL request: %s\n' "$*" >&2
@@ -232,8 +237,9 @@ if [[ $# == 5 && $1 == --method && $4 == -f && $5 == body=* ]]; then
   esac
   jq -cn --arg method "$method" --argjson id "$id" --arg body "$body" '{method:$method,id:$id,body:$body}' \
     >> "$TEST_LOG/review-writes.jsonl"
-  jq --slurpfile comments "$pr_comments" '.comments.nodes = ($comments | map({id:("result-" + (.id | tostring)),
-    body,createdAt:.created_at,lastEditedAt:null,isMinimized:false,author:{__typename:"User",login:.user.login}}))' \
+  jq --slurpfile comments "$pr_comments" '.comments.nodes |= (map(select(.id | startswith("result-") | not)) +
+    ($comments | map({id:("result-" + (.id | tostring)),body,createdAt:.created_at,lastEditedAt:null,
+    isMinimized:false,author:{__typename:"User",login:.user.login}})))' \
     "$pr_node" > "$TEST_LOG/pr-with-result.json"
   mv -- "$TEST_LOG/pr-with-result.json" "$pr_node"
   [[ ${TEST_RESULT_WRITE_FAILURE:-} != ambiguous ]] || exit 1
@@ -835,7 +841,7 @@ test_repair_with_stale_pr_base() {
 }
 
 test_repair_ref_moved_before_fetch() {
-  local ref next_base tree journal
+  local ref next_base tree journal expected_head
   next_base=$(seed commit-tree "$base^{tree}" -p "$base" -m 'New remote main')
   for ref in base head; do
     # Start from an existing implementation worktree with untracked user data.
@@ -875,9 +881,10 @@ test_repair_ref_moved_before_fetch() {
     detect_pr
     count hc 2
     count pi 2
-    assert_pi_worktree 1 "issue-$TEST_ISSUE" "$(jq -r '.headRefOid' "$ISSUE_DEV_CONFIG/pr-node.json")"
+    expected_head=$(jq -r '.headRefOid' "$ISSUE_DEV_CONFIG/pr-node.json")
+    assert_pi_worktree 1 "issue-$TEST_ISSUE" "$expected_head"
     journal=$(compgen -G "$(issue_job)/repair-*.event")
-    assert_eq '1 done' "$(<"$journal")" 'first stable repair attempt'
+    assert_eq "1 done result $expected_head" "$(<"$journal")" 'first stable repair attempt'
     if [[ $ref == base ]]; then
       [[ $(pi_value 1 prompt) == *"default base is main at $next_base."* ]] || fail 'stable repair used old base'
     fi
@@ -895,7 +902,7 @@ test_repair_fetch_failure_is_logged() {
   count pi 0
   [[ ! -e $(worktree "issue-$TEST_ISSUE") ]] || fail 'failed fetch created a worktree'
   journal=$(compgen -G "$(issue_job)/repair-*.event")
-  assert_eq '1 started' "$(<"$journal")" 'fetch failure counts as an attempt'
+  assert_eq "1 started prepare $head1" "$(<"$journal")" 'fetch failure counts as an attempt'
   attempt_log=$(compgen -G "$(issue_job)/*-attempt-1.log")
   grep -Fq "couldn't find remote ref refs/heads/$TEST_HEAD_REF" "$attempt_log" ||
     fail "fetch diagnostic missing from attempt log; worker output: $output"
@@ -1012,7 +1019,7 @@ test_review_result_retries_without_pi() {
   local journal="${pending%/*}/$(jq -er '.event' "$pending").event"
   printf '1 started\n' > "$journal"
   TEST_RESULT_WRITE_FAILURE=rejected detect_pr
-  assert_eq '1 done' "$(<"$journal")" 'recovered review journal'
+  assert_eq "1 done result $head1" "$(<"$journal")" 'recovered review journal'
   [[ -f $pending ]] || fail 'discarded result after POST failed'
   count pi 1
   count pr-comments 0
@@ -1204,13 +1211,24 @@ test_reap_unseen_merge() {
 }
 
 test_repair_budget() {
-  fixture repair-budget
+  pr_candidate_fixture repair-budget
+  set_ci FAILURE
   local n
   for n in {1..9}; do
-    pr_snapshot_file "$head1" true false false OPEN "feedback-$n"
+    update_pr_node --arg id "fix-$n" '.comments.nodes = [{id:$id,body:"/agent fix",createdAt:"2026-01-02T00:00:00Z",
+      lastEditedAt:null,isMinimized:false,author:{__typename:"User",login:"yDog-1"}}]'
     run_ok run pr
+    if ((n == 8)); then
+      detect_pr
+      count review-writes 0
+    fi
   done
+  detect_pr
+  detect_pr
   count pi 8
+  count review-writes 1
+  jq -e '.method == "POST" and (.body | contains("`repair-limit`") and contains("試行回数: 8"))' \
+    "$TEST_LOG/review-writes.jsonl" >/dev/null
 }
 
 test_abnormal_exit() {
@@ -1279,6 +1297,119 @@ test_retry_limit() {
   count comment-post 1
 }
 
+test_pr_stop_review_reconciliation() {
+  pr_candidate_fixture pr-stop-review
+  local sensitive='SECRET_TOKEN=example-private /home/hidden/internal-host'
+  detect_pr
+  count pi 0
+  count review-writes 0
+  set_ci SUCCESS
+  local n
+  for n in 1 2 3; do
+    if TEST_REVIEW_RESULT="$sensitive" TEST_FAIL_REVIEW=1 detect_pr; then fail 'expected failed Pi attempt'; fi
+    count review-writes 0
+  done
+  TEST_RESULT_LIST_FAILURE=1 detect_pr
+  TEST_RESULT_WRITE_FAILURE=rejected detect_pr
+  count review-writes 0
+  TEST_RESULT_WRITE_FAILURE=ambiguous detect_pr
+  count review-writes 1
+  detect_pr
+  count review-writes 1
+  jq -e --arg head "$head1" '
+    .method == "POST" and (.body | contains("`attempt-limit`") and contains("試行回数: 3")
+      and contains("Piの起動・実行") and contains($head))
+  ' "$TEST_LOG/review-writes.jsonl" >/dev/null
+  count pi 3
+  count launcher 3
+
+  # Pending CI alone does not release a previously reported stop.
+  update_pr_node '.commits.nodes[0].commit.statusCheckRollup = null'
+  detect_pr
+  count review-writes 1
+  update_pr_node '.commits.nodes[0].commit.statusCheckRollup = {state:"SUCCESS",contexts:{pageInfo:{hasNextPage:false},
+    nodes:[{__typename:"CheckRun",status:"COMPLETED",conclusion:"SUCCESS"}]}}'
+  # A new authorized event makes the same HEAD eligible again.
+  update_pr_node --arg secret "$sensitive" '.comments.nodes += [{id:"retry",body:("/agent re-review\n" + $secret),
+    createdAt:"2026-01-02T00:00:00Z",lastEditedAt:null,isMinimized:false,author:{__typename:"User",login:"yDog-1"}}]'
+  TEST_QUEUE_ONLY=1 TEST_RESULT_WRITE_FAILURE=ambiguous detect_pr
+  count review-writes 2
+  TEST_QUEUE_ONLY=1 detect_pr
+  count review-writes 2
+  count pi 3
+  jq -se '.[0].id == .[1].id and .[1].method == "PATCH" and (.[1].body | contains("停止解除")) and
+    all(.[].body; (test("SECRET_TOKEN|example-private|/home/hidden|internal-host") | not))' \
+    "$TEST_LOG/review-writes.jsonl" >/dev/null
+}
+
+test_pr_stop_prepare() {
+  pr_candidate_fixture pr-stop-prepare
+  set_ci FAILURE
+  seed push -q "$TEST_URL" ":refs/heads/$TEST_HEAD_REF"
+  local n
+  for n in 1 2 3; do
+    if detect_pr; then fail 'expected failed worktree preparation'; fi
+    count review-writes 0
+  done
+  TEST_LOGIN=other detect_pr
+  count review-writes 0
+  detect_pr
+  detect_pr
+  count pi 0
+  count launcher 3
+  count review-writes 1
+  jq -e '.method == "POST" and (.body | contains("修正") and contains("Pi未起動") and
+    contains("`attempt-limit`") and (contains("refs/heads") | not))' "$TEST_LOG/review-writes.jsonl" >/dev/null
+}
+
+test_pr_stop_result_staging() {
+  pr_candidate_fixture pr-stop-result-staging
+  set_ci SUCCESS
+  # Make saving the result fail after Pi completes.
+  mkdir -p "$ISSUE_DEV_STATE/jobs/$TEST_REPO/pr-$TEST_PR/review-result.pending"
+  local n
+  for n in 1 2 3; do
+    if TEST_REVIEW_RESULT="REVIEW-RESULT $head1 NO-FINDINGS" detect_pr; then fail 'expected result staging failure'; fi
+    count review-writes 0
+  done
+  detect_pr
+  count pi 3
+  count review-writes 1
+  jq -e '.method == "POST" and (.body | contains("Pi終了後の結果処理") and contains("`attempt-limit`")
+    and (contains("review-result.pending") | not))' "$TEST_LOG/review-writes.jsonl" >/dev/null
+}
+
+test_pr_stop_manual_and_stale() {
+  local stale
+  for stale in none CLOSED MERGED head; do
+    pr_candidate_fixture "pr-stop-manual-$stale"
+    set_ci SUCCESS
+    TEST_REVIEW_RESULT="PR-STOP $head1 MANUAL-REQUIRED" detect_pr
+    count pi 1
+    count review-writes 0
+    case $stale in
+      CLOSED|MERGED)
+        jq --arg state "$stale" '.state = $state' "$ISSUE_DEV_CONFIG/pr-node.json" > "$TEST_LOG/pr-during-comment-list.json" ;;
+      head)
+        jq --arg head "$head2" '.headRefOid = $head | .commits.nodes[0].commit.oid = $head' \
+          "$ISSUE_DEV_CONFIG/pr-node.json" > "$TEST_LOG/pr-during-comment-list.json" ;;
+    esac
+    detect_pr
+    count pi 1
+    count launcher 1
+    if [[ $stale == none ]]; then
+      detect_pr
+      count review-writes 1
+      jq -e '.method == "POST" and (.body | contains("`manual-required`") and contains("試行回数: 1"))' \
+        "$TEST_LOG/review-writes.jsonl" >/dev/null
+    else
+      count review-writes 0
+      TEST_QUEUE_ONLY=1 run_ok detect pr
+      count review-writes 0
+    fi
+  done
+}
+
 # Preserve errexit inside each scenario while still reporting independent failures.
 set +e
 failed=0
@@ -1292,7 +1423,8 @@ for test in test_issue_gates test_issue_repeat_and_lock test_issue_no_pr_require
   test_review_result_skips_failed_or_unknown test_review_result_revalidates_target \
   test_merge_disabled test_revision_race test_dirty_completion test_merge_final_nonempty_line \
   test_merge_reconciles_without_pi test_pause_during_merge test_outstanding_repair_blocks_merge \
-  test_reap_unseen_merge test_repair_budget test_abnormal_exit test_retry_limit; do
+  test_reap_unseen_merge test_repair_budget test_abnormal_exit test_retry_limit \
+  test_pr_stop_review_reconciliation test_pr_stop_prepare test_pr_stop_result_staging test_pr_stop_manual_and_stale; do
   (set -e; "$test")
   if (($? == 0)); then
     printf 'PASS: %s\n' "$test"

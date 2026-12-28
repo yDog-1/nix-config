@@ -101,6 +101,7 @@ in {
     };
     "issue-dev/repos".text = lib.concatLines repos;
     "issue-dev/issue-dev.sh".source = ./support/issue-dev.sh;
+    "issue-dev/pr-stops.sh".source = ./support/pr-stops.sh;
     "issue-dev/github.sh".source = ./support/github.sh;
     "issue-dev/github.jq".source = ./support/github.jq;
     "issue-dev/issue.graphql".source = ./support/issue.graphql;
