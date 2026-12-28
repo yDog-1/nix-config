@@ -5,6 +5,7 @@ umask 077
 config_dir=${ISSUE_DEV_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/issue-dev}
 state=${ISSUE_DEV_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/issue-dev}
 launcher=${ISSUE_DEV_LAUNCHER:-issue-dev}
+readonly attempt_limit=3
 export GH_HOST=github.com GH_PROMPT_DISABLED=1 GIT_TERMINAL_PROMPT=0
 unset GH_DEBUG GIT_TRACE GIT_TRACE_CURL GIT_CURL_VERBOSE
 
@@ -34,13 +35,13 @@ pending() {
   if [[ -f $record ]]; then
     read -r attempts result _ < "$record" || return 1
   fi
-  [[ $attempts =~ ^[0-3]$ && $attempts -lt 3 && $result == started ]] || return 1
+  [[ $attempts =~ ^[0-9]$ && $attempts -lt $attempt_limit && $result == started ]] || return 1
   if [[ -n ${4:-} ]]; then
     local total=0 file count
     for file in "$job/$4"*.event; do
       [[ -f $file ]] || continue
       read -r count _ < "$file" || return 1
-      [[ $count =~ ^[0-3]$ ]] || return 1
+      [[ $count =~ ^[0-9]$ && $count -le $attempt_limit ]] || return 1
       total=$((total + count))
     done
     ((total < 8))
@@ -100,9 +101,9 @@ finish_initial() {
   log "$repo Issue #$number blocked: $reason"
 }
 
-read_blocked_initial() {
+read_initial_record() {
   read -r attempts result reason nonce delivery cursor < "$record" &&
-    [[ $attempts =~ ^[1-3]$ && $result == blocked && ${cursor:-0} =~ ^[0-9]+$ ]]
+    [[ $attempts =~ ^[1-9]$ && $attempts -le $attempt_limit && ${cursor:-0} =~ ^[0-9]+$ ]]
 }
 
 rearm_initial() {
@@ -118,7 +119,7 @@ retry_issue() {
   [[ -f $record ]] || { log "$repo Issue #$number has no initial run to retry"; return 1; }
   exec 9>"$job/lock"
   flock -n 9 || { log "$repo Issue #$number is already running"; return 1; }
-  if ! read_blocked_initial; then
+  if ! read_initial_record || [[ $result != blocked ]]; then
     log "$repo Issue #$number is not blocked"
     return 1
   fi
@@ -136,15 +137,22 @@ reconcile_issue() (
   [[ -f $record ]] || return 0
   exec 9>"$job/lock"
   flock -n 9 || return 0
-  read_blocked_initial || return 0
+  read_initial_record || return 0
+  # A dead worker leaves its last attempt marked started. The lock rules out a live one.
+  if [[ $result == started && $attempts -eq $attempt_limit ]]; then
+    block_initial attempt-limit "${cursor:-0}" || return
+    read_initial_record || return 1
+  fi
+  [[ $result == blocked ]] || return 0
   case $reason in
+    attempt-limit) message='初回実装が試行上限に達したため停止しました。' ;;
     no-associated-pr) message='初回実装を停止しました。対応するPRがまだありません。' ;;
     github-unavailable) message='初回実装を停止しました。GitHubで対応PRの有無を確認できませんでした。' ;;
     *) return 1 ;;
   esac
   if [[ -z $nonce ]]; then
     block_initial "$reason" "${cursor:-0}" || return
-    read_blocked_initial || return 1
+    read_initial_record || return 1
   fi
   [[ $nonce =~ ^[a-f0-9]{32}$ ]] || return 1
   marker="<!-- issue-dev:blocked:$nonce -->"

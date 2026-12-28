@@ -918,11 +918,53 @@ test_abnormal_exit() {
 
 test_retry_limit() {
   fixture retry-limit
-  for _ in 1 2 3; do
+  local record attempts result nonce n
+  record=$(issue_job)/$(event_digest initial).event
+  for n in 1 2 3; do
     if TEST_KILL_PI=1 drive run issue; then fail 'expected failed attempt'; fi
+    if ((n < 3)); then
+      reconcile_ok
+      count comment-post 0
+    fi
+    read -r attempts result _ < "$record" || fail 'could not read initial journal'
+    assert_eq "$n started" "$attempts $result" "initial journal after $n killed attempt(s)"
   done
-  run_ok detect issue
   count pi 3
+
+  (
+    exec 9> "$(issue_job)/lock"
+    flock -n 9 || fail 'could not hold the issue worker lock'
+    reconcile_ok 2 9>&-
+    read -r attempts result _ < "$record" || fail 'could not read initial journal'
+    assert_eq '3 started' "$attempts $result" 'initial journal while worker lock is held'
+    count comment-post 0
+  )
+
+  reconcile_ok
+  nonce=$(blocked_nonce attempt-limit) || fail 'missing attempt-limit blocked nonce'
+  reconcile_ok
+  assert_retry_notice "$nonce"
+  count comment-post 1
+  assert_eq '初回実装が試行上限に達したため停止しました。' \
+    "$(jq -r '.body | split("\n") | first' "$TEST_LOG/comment-post.jsonl")" 'attempt-limit notice'
+  run_ok detect issue
+  run_ok run issue
+  count launcher 0
+  count pi 3
+
+  append_issue_comment yDog-1 User 2026-01-03T00:00:00Z '/agent retry'
+  reconcile_ok
+  count launcher 0
+  count pi 3
+  issue_snapshot_file true true
+  mv -- "$ISSUE_DEV_CONFIG/issue.json" "$TEST_LOG/issue-after-pi.json"
+  issue_snapshot_file true false
+  run_ok detect issue
+  count launcher 1
+  count pi 4
+  assert_eq "$(pi_value 0 session)" "$(pi_value 3 session)" 'same issue Pi session ID after attempt-limit retry'
+  reconcile_ok
+  count comment-post 1
 }
 
 # Preserve errexit inside each scenario while still reporting independent failures.
