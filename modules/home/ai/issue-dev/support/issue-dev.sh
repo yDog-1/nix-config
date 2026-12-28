@@ -5,7 +5,7 @@ umask 077
 config_dir=${ISSUE_DEV_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/issue-dev}
 state=${ISSUE_DEV_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/issue-dev}
 launcher=${ISSUE_DEV_LAUNCHER:-issue-dev}
-readonly attempt_limit=3
+readonly attempt_limit=3 repair_limit=8
 export GH_HOST=github.com GH_PROMPT_DISABLED=1 GIT_TERMINAL_PROMPT=0
 unset GH_DEBUG GIT_TRACE GIT_TRACE_CURL GIT_CURL_VERBOSE
 
@@ -20,11 +20,25 @@ if [[ ! -f $state/enabled ]]; then
 fi
 # shellcheck source=github.sh
 source "$config_dir/github.sh"
+# shellcheck source=pr-stops.sh
+source "$config_dir/pr-stops.sh"
 
 select_record() {
   role=$1 id=$2 event=$(digest "$3")
   job=$state/jobs/$repo/$role-$id
   record=$job/${4:-}$event.event
+}
+
+repair_attempts() {
+  local file count recorded_head
+  total=0 saw_head=0
+  for file in "$job/$1"*.event; do
+    [[ -f $file ]] || continue
+    read -r count _ _ recorded_head _ < "$file" || return 1
+    [[ $count =~ ^[0-9]$ && $count -le $attempt_limit ]] || return 1
+    total=$((total + count))
+    if [[ -n ${2:-} && $recorded_head == "$2" && $count -ne 0 ]]; then saw_head=1; fi
+  done
 }
 
 # Keep one journal record per fingerprint, not merely the last event. CI and
@@ -37,14 +51,8 @@ pending() {
   fi
   [[ $attempts =~ ^[0-9]$ && $attempts -lt $attempt_limit && $result == started ]] || return 1
   if [[ -n ${4:-} ]]; then
-    local total=0 file count
-    for file in "$job/$4"*.event; do
-      [[ -f $file ]] || continue
-      read -r count _ < "$file" || return 1
-      [[ $count =~ ^[0-9]$ && $count -le $attempt_limit ]] || return 1
-      total=$((total + count))
-    done
-    ((total < 8))
+    local total saw_head
+    repair_attempts "$4" && ((total < repair_limit))
   fi
 }
 
@@ -474,13 +482,14 @@ stage_review_result() {
 
 finish_saved_review() {
   # Recover a crash between saving the result and marking the Pi event done.
-  local saved_event record attempts
+  local saved_event saved_head record attempts
   saved_event=$(jq -er '.event | select(test("^[a-f0-9]{64}$"))' <<< "$1") || return
+  saved_head=$(jq -er '.head | select(test("^[a-f0-9]{40}$"))' <<< "$1") || return
   attempts=$(jq -er --argjson limit "$attempt_limit" '
     .attempts | select(type == "number" and floor == . and . >= 1 and . <= $limit)
   ' <<< "$1") || return
   record=$job/$saved_event.event
-  record_result done
+  record_result done result "$saved_head"
 }
 
 publish_review_result() {
@@ -556,6 +565,7 @@ run_event() {
   fi
   local branch="issue-dev/issue-$id" base head base_head target fetch_status=0 fetch_log fetch_output=''
   if [[ $kind == pr ]]; then
+    head=$(jq -er '.head | select(test("^[a-f0-9]{40}$"))' <<< "$snap")
     # Buffer diagnostics until we know whether this preflight counts as an attempt.
     fetch_log=$(mktemp "$job/.fetch.XXXXXX")
     fetch_tree_refs > "$fetch_log" 2>&1 || fetch_status=$?
@@ -579,7 +589,7 @@ run_event() {
     if [[ -f $record ]]; then read -r _ _ _ _ _ cursor < "$record"; fi
     record_result started - - - "${cursor:-0}"
   else
-    record_result started
+    record_result started prepare "$head"
   fi
   exec > >(exec 8>&- 9>&-; tee "$job/$event-attempt-$attempts.log") 2>&1
   trap 'status=$?; log "worker exited with status $status"' EXIT
@@ -605,9 +615,16 @@ run_event() {
       prompt+=" Implement the issue and open its linked PR."
     fi
   fi
+  if [[ $kind == pr ]]; then
+    prompt+=" If this work cannot continue without confirmed manual intervention, end with the exact final line PR-STOP $head MANUAL-REQUIRED. Do not use it for pending CI, transient errors, or work limited only by this pass."
+  fi
   # Non-interactive Pi has no scheduler and never owns the retry/merge decision.
   (
     cd "$tree"
+    if [[ $kind == pr ]]; then
+      command -v pi >/dev/null && command -v timeout >/dev/null || exit 127
+      record_result started pi "$head"
+    fi
     timeout --kill-after=20s "${ISSUE_DEV_TIMEOUT:-60m}" pi -p --no-approve --no-extensions --no-mcp \
       --no-skills --no-prompt-templates --no-themes --no-context-files \
       --session-dir "$sessions" --session-id "$session" --name "$repo/$role#$id" \
@@ -617,10 +634,15 @@ run_event() {
     finish_initial "${cursor:-0}"
     return
   fi
+  record_result started result "$head"
+  local lines last_line result_line
+  lines=$(jq -Rrs 'split("\n") | map(select(test("\\S"))) | .[-2:] | join("\n")' "$job/last.log")
+  last_line=${lines##*$'\n'}
+  if [[ $last_line == "PR-STOP $head MANUAL-REQUIRED" ]]; then
+    record_result blocked pi "$head"
+    return
+  fi
   if [[ $role == pr ]]; then
-    local lines last_line result_line
-    lines=$(jq -Rrs 'split("\n") | map(select(test("\\S"))) | .[-2:] | join("\n")' "$job/last.log")
-    last_line=${lines##*$'\n'}
     result_line=$last_line
     if [[ $last_line == "MERGE $head" ]]; then
       result_line=${lines%$'\n'*}
@@ -633,7 +655,7 @@ run_event() {
     fi
     stage_review_result "$result_line"
   fi
-  record_result done
+  record_result done result "$head"
   if [[ $role == pr && -f $result_file ]]; then deliver_review_result; fi
   if [[ -f $record.merge ]]; then try_merge; fi
   log "finished $repo $role#$id event ${event:0:12}"
@@ -696,6 +718,9 @@ case ${1:-} in
       kind=${2:-} repo=${3:-} number=${4:-}
       [[ $kind == issue || $kind == pr ]] && allowed "$repo" && valid_number "$number" || { log 'invalid event'; exit 2; }
       select_event || rc=$?
+    fi
+    if [[ $kind == pr && $action != run && $rc != 2 ]]; then
+      reconcile_pr_stops || log "$repo PR #$number: stop notification deferred"
     fi
     if ((rc != 0)); then exit "$((rc == 2))"; fi
     if [[ $action == run ]]; then

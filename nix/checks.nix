@@ -25,7 +25,7 @@
     runtime = pkgs.linkFarm "issue-dev-runtime" (map (name: {
       inherit name;
       path = configFile."issue-dev/${name}".source;
-    }) ["issue-dev.sh" "github.sh" "github.jq" "issue.graphql" "pr.graphql" "repos"]);
+    }) ["issue-dev.sh" "pr-stops.sh" "github.sh" "github.jq" "issue.graphql" "pr.graphql" "repos"]);
   in
     pkgs.runCommand "issue-dev-tests" {
       nativeBuildInputs = [pkgs.bash pkgs.coreutils pkgs.git pkgs.gnugrep pkgs.jq pkgs.python3 pkgs.util-linux];
