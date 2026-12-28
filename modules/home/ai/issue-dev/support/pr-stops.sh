@@ -66,31 +66,10 @@ pr_stop_message() {
 
 write_pr_stop() {
   local tmp
-  tmp=$(mktemp "$pr_job/.stop.XXXXXX") || return
+  tmp=$(mktemp "$pr_job/.status.XXXXXX") || return
   if ! printf '%s\n' "$2" > "$tmp" || ! mv -T -- "$tmp" "$1"; then
     rm -f -- "$tmp"
     return 1
-  fi
-}
-
-publish_pr_stop() {
-  local marker=$1 body=$2 status=$3 comments existing comment_id fresh
-  comments=$(issue_comments "$number") || return
-  existing=$(jq -c --arg marker "$marker" '
-    map(select(.user.type == "User" and (.user.login | ascii_downcase) == "ydog-1"
-      and (.body | split("\n") | last == $marker))) | min_by(.id)
-  ' <<< "$comments") || return
-  [[ $existing != null || $status == active ]] || return 0
-  jq -e --arg body "$body" '.body == $body' <<< "$existing" >/dev/null && return 0
-  [[ $(gh api user --jq .login 2>/dev/null) == yDog-1 ]] || return 1
-  # The candidate can be stale after listing comments; recheck before writing.
-  fresh=$(pr_snapshot "$number") || return
-  [[ $fresh == "$snap" && -f $state/enabled ]] || return 1
-  if [[ $existing == null ]]; then
-    post_issue_comment "$number" "$body"
-  else
-    comment_id=$(jq -er '.id | tostring | select(test("^[1-9][0-9]*$"))' <<< "$existing") || return
-    update_issue_comment "$comment_id" "$body"
   fi
 }
 
@@ -106,12 +85,25 @@ reconcile_pr_stop() {
     [[ $key =~ ^[a-f0-9]{64}$ && ( $delivery == sent || $delivery == pending ) && -z $extra ]] || return 1
     if [[ ${current%% *} != "$key" ]]; then
       # A null signal alone is not evidence that work resumed (e.g. CI wait).
-      [[ $head != "$stopped_head" || -n $signal || ( $task == repair && -n $review_signal ) ]] || return 0
+      if [[ $head == "$stopped_head" && -z $signal && ( $task != repair || -z $review_signal ) ]]; then
+        [[ -f $pr_job/$task-start ]] || return 0
+        # A newer start may have replaced the comment while this stop was
+        # unresolved. Retire the live status without dropping the known reason.
+        marker="<!-- issue-dev:pr-stop:$key -->"
+        body=$(pr_stop_message "$task" "$head" "$phase" "$reason" "$count" active) || return
+        publish_task_status "$task" "$body"$'\n\n'"$marker" "$marker" existing || return
+        rm -f -- "$pr_job/$task-start"
+        return
+      fi
       marker="<!-- issue-dev:pr-stop:$key -->"
-      body=$(pr_stop_message "$task" "$stopped_head" "$phase" "$reason" "$count" released) || return
-      publish_pr_stop "$marker" "$body"$'\n\n'"$marker" released || return
+      # Do not republish an old stop reason or SHA after a revision change.
+      case $task in repair) body='**自動修正: 停止解除または対象変更を確認**' ;; review) body='**自動レビュー: 停止解除または対象変更を確認**' ;; esac
+      # A newer execution already owns the status comment, when present.
+      if [[ ! -f $pr_job/$task-start ]]; then
+        publish_task_status "$task" "$body" "$marker" existing || return
+      fi
       rm -f -- "$file" || return
-    elif [[ $current == "$key $stopped_head $phase $reason $count" && $delivery == sent ]]; then
+    elif [[ $current == "$key $stopped_head $phase $reason $count" && $delivery == sent && ! -f $pr_job/$task-start ]]; then
       return 0
     fi
   fi
@@ -120,21 +112,31 @@ reconcile_pr_stop() {
   body=$(pr_stop_message "$task" "$stopped_head" "$phase" "$reason" "$count" active) || return
   marker="<!-- issue-dev:pr-stop:$key -->"
   write_pr_stop "$file" "$current pending" || return
-  publish_pr_stop "$marker" "$body"$'\n\n'"$marker" active || return
-  write_pr_stop "$file" "$current sent"
+  publish_task_status "$task" "$body"$'\n\n'"$marker" "$marker" || return
+  write_pr_stop "$file" "$current sent" || return
+  rm -f -- "$pr_job/$task-start"
 }
 
 reconcile_pr_stops() (
-  local pr_job=$state/jobs/$repo/pr-$number head issue repair_signal review_signal rc=0
+  local pr_job=$state/jobs/$repo/pr-$number head issue repair_signal review_signal rc=0 task signal
   [[ -d $pr_job && -f $state/enabled ]] || return 0
-  jq -e '.trusted == true and .state == "OPEN"' <<< "$snap" >/dev/null || return 0
   exec 8>"$pr_job/reconcile.lock"
   flock -n 8 || return 0
+  if [[ -z $snap ]]; then snap=$(pr_snapshot "$number") || return; fi
+  # An unmanaged PR is never eligible for normal stop notifications, but an
+  # execution receipt can still retire its own already published live status.
+  jq -e --argjson number "$number" '.number == $number and (.trusted | type == "boolean")' \
+    <<< "$snap" >/dev/null || return 1
   head=$(jq -er '.head | select(test("^[a-f0-9]{40}$"))' <<< "$snap") || return
   issue=$(jq -r '.issue // empty' <<< "$snap") || return
   repair_signal=$(jq -r '.repair // empty' <<< "$snap") || return
   review_signal=$(jq -r '.review // empty' <<< "$snap") || return
-  reconcile_pr_stop repair "$head" "$issue" "$repair_signal" || rc=1
-  reconcile_pr_stop review "$head" "$issue" "$review_signal" || rc=1
+  for task in repair review; do
+    if jq -e '.trusted == true and .state == "OPEN"' <<< "$snap" >/dev/null; then
+      if [[ $task == repair ]]; then signal=$repair_signal; else signal=$review_signal; fi
+      reconcile_pr_stop "$task" "$head" "$issue" "$signal" || { rc=1; continue; }
+    fi
+    reconcile_pr_status "$task" || rc=1
+  done
   return "$rc"
 )

@@ -76,6 +76,7 @@ fragment IssueDevPullRequest on PullRequest {
     }
   }
   comments(first: 100) {
+    totalCount
     pageInfo {
       hasNextPage
     }
