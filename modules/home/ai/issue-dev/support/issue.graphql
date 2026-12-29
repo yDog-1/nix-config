@@ -58,6 +58,7 @@ query ($owner: String!, $name: String!, $number: Int!, $head: String!) {
       nodes {
         number
         state
+        closedAt
         author {
           __typename
           login

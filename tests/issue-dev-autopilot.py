@@ -1,4 +1,5 @@
 """Initial scheduler integration: real controller/git, fixture GitHub/Core/Pi."""
+import hashlib
 import json
 import os
 import select
@@ -49,10 +50,11 @@ def model(repo):
     return read(model_file(repo))
 
 
-def change_pr(repo, number, state, *, close=False, linked=True):
+def change_pr(repo, number, state, *, close=False, linked=True, closed_at="2026-01-01T00:00:00Z"):
     data = model(repo)
     pr = dict(number=number + 100, state=state, author=OWNER, baseRefName="main",
-              headRefName=f"issue-dev/issue-{number}", headRepository=dict(nameWithOwner=repo), isDraft=True)
+              headRefName=f"issue-dev/issue-{number}", headRepository=dict(nameWithOwner=repo), isDraft=True,
+              closedAt=closed_at if state == "CLOSED" else None)
     data["prs"] = [p for p in data["prs"] if p["number"] != pr["number"]] + [pr]
     target = data["issues"][str(number)]
     target["closedByPullRequestsReferences"] = conn([
@@ -141,6 +143,11 @@ def mock(name, args):
         log("queued", command)
         if not os.environ.get("QUEUE_ONLY"):
             os.execvp(command[0], command)
+    elif name == "git":
+        if os.environ.get("FAIL_FETCH") and "fetch" in args:
+            sys.exit(1)
+        git = os.environ["REAL_GIT"]
+        os.execv(git, [git, *args])
     else:
         assert name == "pi"
         prompt = args[-1]
@@ -150,6 +157,9 @@ def mock(name, args):
         if os.environ.get("HOLD_PI"):
             print(f"MOCK PI STARTED {os.getpgrp()} {os.getpid()}", flush=True)
             signal.pause()
+        elif os.environ.get("RECLOSE_PR_AT"):
+            change_pr(repo, number, "CLOSED", closed_at=os.environ["RECLOSE_PR_AT"])
+            sys.exit(1)
         elif not os.environ.get("NO_PR"):
             change_pr(repo, number, "OPEN")
 
@@ -190,7 +200,10 @@ def test(root):
     bin_dir.mkdir()
     bash = shutil.which("bash")
     assert bash
-    for name in ["gh", "ghq", "hc", "pi", "issue-dev"]:
+    real_git = shutil.which("git")
+    assert real_git
+    os.environ["REAL_GIT"] = real_git
+    for name in ["gh", "ghq", "hc", "pi", "git", "issue-dev"]:
         command = (f'exec bash "{controller}" "$@"' if name == "issue-dev" else
                    f'exec "{sys.executable}" "{Path(__file__).resolve()}" {name} "$@"')
         exe = bin_dir / name
@@ -232,6 +245,23 @@ def test(root):
         data = model(repo)
         fn(data)
         write(model_file(repo), data)
+
+    def journal(repo, number):
+        key = hashlib.sha256(b"initial").hexdigest()
+        return root / "state/jobs" / repo / f"issue-{number}/{key}.event"
+
+    # Exercise the literal copyable Markdown example, including formatting
+    # inserted by the documentation formatter, through the normal scheduler.
+    docs = Path(os.environ.get("AUTOPILOT_DOC", Path(__file__).resolve().parents[1] / "docs/issue-dev.md"))
+    example = docs.read_text().split("````markdown\n", 1)[1].split("````", 1)[0]
+    original = model(REPO)
+    documented_parent = issue(REPO, 50, labels=["agent:autopilot"])
+    documented_children = [issue(REPO, n, 50) for n in [101, 102]]
+    documented_parent.update(body=example, subIssues=conn(documented_children))
+    write(model_file(REPO), dict(issues={str(i["number"]): i for i in [documented_parent, *documented_children]}, prs=[]))
+    schedule(QUEUE_ONLY="1")
+    assert logs("queued")[-1][4] == "101" and logs("queued")[-1][-1] == "50"
+    write(model_file(REPO), original)
 
     # A pre-existing draft with no local journal/closing link still occupies the slot.
     change_pr(REPO, 60, "OPEN", linked=False)
@@ -358,8 +388,20 @@ def test(root):
     run("retry-issue", REPO, "2", status=1)
     edit(lambda d: d["issues"]["50"].update(labels=conn([label("agent:autopilot")])))
     run("retry-issue", REPO, "2")
+    schedule(status=1, FAIL_FETCH="1")
+    reconcile()
+    # The old closed PR #102 must not consume the remaining retry budget.
+    receipt = journal(REPO, 2).read_text().split()
+    assert receipt[:3] == ["1", "started", "exited"] and json.loads(receipt[-1]) == ["102@2026-01-01T00:00:00Z"]
+    # Even the same PR number is a new closure if it was reopened and closed again.
+    schedule(status=1, RECLOSE_PR_AT="2026-01-02T00:00:00Z")
+    reconcile()
+    assert journal(REPO, 2).read_text().split()[1:3] == ["blocked", "pr-closed"]
     schedule()
     assert starts() == [(REPO, 1), (OTHER, 1), (REPO, 2), (REPO, 2)]
+    run("retry-issue", REPO, "2")
+    schedule()
+    assert starts() == [(REPO, 1), (OTHER, 1), (REPO, 2), (REPO, 2), (REPO, 2)]
     change_pr(REPO, 2, "MERGED", close=True)
     reconcile()
     schedule()
@@ -370,6 +412,35 @@ def test(root):
     reconcile(OTHER)
     schedule(OTHER)
     assert starts()[-1] == (OTHER, 60) and "autopilot parent" not in logs("starts")[-1][2]
+    change_pr(OTHER, 60, "MERGED", close=True)
+    reconcile(OTHER)
+
+    # The old per-Issue scheduler could leave two blocked journals. Neither
+    # authorization nor the ability to advance can be inferred from age.
+    for n in [62, 63]:
+        edit(lambda d: d["issues"].update({str(n): issue(OTHER, n, labels=["agent:ready"])}), OTHER)
+        journal(OTHER, n).parent.mkdir(parents=True)
+        journal(OTHER, n).write_text(f"1 blocked no-associated-pr {n:032x} - 0\n")
+    legacy = journal(OTHER, 63).read_text()
+    before = starts()
+    schedule(OTHER)
+    assert starts() == before
+    journal(OTHER, 63).write_text(legacy.replace("no-associated-pr", "github-unavailable"))
+    run("retry-issue", OTHER, "62", status=1)
+    journal(OTHER, 63).write_text(legacy)
+    run("retry-issue", OTHER, "62")
+    run("retry-issue", OTHER, "63", status=1)
+    schedule(OTHER)
+    schedule(OTHER)
+    assert starts() == before + [(OTHER, 62)] and journal(OTHER, 63).read_text() == legacy
+    change_pr(OTHER, 62, "MERGED", close=True)
+    reconcile(OTHER)
+    assert journal(OTHER, 63).read_text().split()[1:4] == legacy.split()[1:4]
+    schedule(OTHER)
+    assert starts() == before + [(OTHER, 62)]
+    run("retry-issue", OTHER, "63")
+    schedule(OTHER)
+    assert starts() == before + [(OTHER, 62), (OTHER, 63)]
     print("issue-dev autopilot integration passed")
 
 

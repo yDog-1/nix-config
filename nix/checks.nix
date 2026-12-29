@@ -31,6 +31,7 @@
       nativeBuildInputs = [pkgs.bash pkgs.coreutils pkgs.git pkgs.gnugrep pkgs.jq pkgs.python3 pkgs.util-linux];
       CONTROLLER = "${runtime}/issue-dev.sh";
       SNAPSHOT_CONFIG = runtime;
+      AUTOPILOT_DOC = ../docs/issue-dev.md;
     } ''
       GH_TOKEN= python3 - "${runtime}" "${configFile."ghron/config.toml".source}" <<'PY'
       import subprocess

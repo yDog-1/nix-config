@@ -9,8 +9,9 @@ lock_initial_repo() {
 # durable reservations, including journals from before repository locking.
 # A missing journal alongside a session or start receipt is not proof of idle.
 initial_slot() {
-  local candidate=$1 dir item key file status count fresh
+  local candidate=$1 dir item key file status count reason nonce fresh retry_closed journal_baseline extra
   key=$(digest initial) || return 2
+  initial_retry_baseline "$state/jobs/$repo/issue-$candidate/$key.event" || return 2
   for dir in "$state/jobs/$repo/issue-"* "$state/sessions/$repo/issue-"*; do
     [[ -d $dir ]] || continue
     item=${dir##*/issue-}
@@ -20,17 +21,28 @@ initial_slot() {
       flock -n "$state/jobs/$repo/issue-$item/lock" true || return 1
     fi
     if [[ -f $file ]]; then
-      read -r count status _ < "$file" || return 2
-      [[ $count =~ ^[0-9]$ && $count -le $attempt_limit ]] || return 2
+      read -r count status reason nonce _ _ _ journal_baseline extra < "$file" || return 2
+      journal_baseline=${journal_baseline:--}
+      [[ $count =~ ^[0-9]$ && $count -le $attempt_limit && -z $extra ]] &&
+        valid_initial_baseline "$journal_baseline" || return 2
       case $status in
-        complete) ;;
-        started|done|blocked)
-          if [[ $item != "$candidate" ]]; then
-            log "$repo: initial implementation reserved by Issue #$item"
-            return 1
-          fi ;;
+        complete) continue ;;
+        started|done|blocked) [[ $item != "$candidate" ]] || continue ;;
         *) return 2 ;;
       esac
+      # Older schedulers could strand more than one stopped journal. Only an
+      # explicit retry may pass one proven stopped with no active PR. Keep
+      # the other journal and never skip an active or uncertain reservation.
+      if [[ ( ${3:-} == explicit-retry || $retry_closed != - ) && $status == blocked && $journal_baseline == - &&
+        ( $reason == no-associated-pr || $reason == pr-closed ) && $nonce =~ ^[a-f0-9]{32}$ &&
+        ! -e $state/jobs/$repo/issue-$item/initial-start ]]; then
+        fresh=$(issue_snapshot "$item") || return 2
+        if jq -e '.owned == true and .hasPR == false and (.implementation | IN("none", "closed"))' <<< "$fresh" >/dev/null; then
+          continue
+        fi
+      fi
+      log "$repo: initial implementation reserved by Issue #$item"
+      return 1
     elif [[ $dir == "$state/sessions/"* || -f $dir/initial-start ]]; then
       # A session can predate this scheduler (for example, a repair of a
       # manually created PR). Only verified completion makes it safe to skip.

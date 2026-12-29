@@ -120,22 +120,62 @@ initial_dependencies_ready() {
   return "$rc"
 }
 
+# A JSON array (including []) marks an explicit retry, with the exact closed
+# implementation PRs seen when it was authorized, including their close times
+# so a PR that reopens and closes again counts as a new closure.
+valid_initial_baseline() {
+  local closure='"[1-9][0-9]{0,9}@[0-9]{4}(-[0-9]{2}){2}T[0-9]{2}(:[0-9]{2}){2}Z"'
+  [[ $1 == - || $1 =~ ^\[(|$closure(,$closure)*)\]$ ]]
+}
+
+initial_retry_baseline() {
+  local extra
+  retry_closed=-
+  if [[ -f $1 ]]; then
+    read -r _ _ _ _ _ _ _ retry_closed extra < "$1" && [[ -z $extra ]] || return 1
+    retry_closed=${retry_closed:--}
+    valid_initial_baseline "$retry_closed"
+  fi
+}
+
+initial_implementation() {
+  local baseline=${retry_closed:--}
+  jq -er --argjson baseline "${baseline/#-/[]}" '
+    if .implementation == "closed" then
+      (.closedImplementationPRs | if type == "array" and length > 0 then . else error("missing closed PRs") end)
+      | if (. - $baseline | length) > 0 then "closed" else "none" end
+    else .implementation end
+  ' <<< "$1"
+}
+
+initial_attempt_pr_state_ready() {
+  [[ -f $record ]] || return 0
+  local retry_closed implementation
+  initial_retry_baseline "$record" || return 2
+  implementation=$(initial_implementation "$1") || return 2
+  [[ $implementation != closed ]]
+}
+
+record_initial() {
+  record_result "$@" "${parent:--}" "${retry_closed:--}"
+}
+
 block_initial() {
   local nonce
   nonce=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n') || return
   [[ $nonce =~ ^[a-f0-9]{32}$ ]] || return 1
-  record_result blocked "$1" "$nonce" - "$2" "${parent:--}"
+  record_initial blocked "$1" "$nonce" - "$2"
 }
 
 finish_initial() {
   local fresh reason=github-unavailable
   if fresh=$(issue_snapshot "$number") && jq -e '.owned == true and (.hasPR | type == "boolean")' <<< "$fresh" >/dev/null; then
     if jq -e '.implementation | IN("open", "merged", "complete")' <<< "$fresh" >/dev/null; then
-      record_result done - - - "$1" "${parent:--}"
+      record_initial done - - - "$1" || return
       log "finished $repo Issue #$number: associated PR confirmed"
       return
     fi
-    case $(jq -r '.implementation' <<< "$fresh") in
+    case $(initial_implementation "$fresh") in
       closed) reason=pr-closed ;;
       none) reason=no-associated-pr ;;
     esac
@@ -146,21 +186,29 @@ finish_initial() {
 
 read_initial_record() {
   local recorded_parent extra
-  read -r attempts result reason nonce delivery cursor recorded_parent extra < "$record" &&
+  read -r attempts result reason nonce delivery cursor recorded_parent retry_closed extra < "$record" &&
     [[ $attempts =~ ^[0-9]$ && $attempts -le $attempt_limit && ${cursor:-0} =~ ^[0-9]+$ && -z $extra ]] || return 1
+  retry_closed=${retry_closed:--}
+  valid_initial_baseline "$retry_closed" || return 1
   parent=${recorded_parent#-}
   [[ -z $parent ]] || valid_number "$parent"
 }
 
 rearm_initial() {
   [[ -f $state/enabled ]] || { log 'automation is disabled'; return 1; }
+  # Keep other stopped records intact. Another runnable, active, or uncertain
+  # reservation must settle before consuming this explicit retry command.
+  initial_slot "$number" "$number" explicit-retry || return
+  local retry_closed
+  retry_closed=$(jq -ce '.closedImplementationPRs | select(type == "array")' <<< "$2") || return 2
+  valid_initial_baseline "$retry_closed" || return 2
   attempts=0
-  record_result started - - - "$1" "${parent:--}" || return
+  record_initial started - - - "$1" || return 2
   log "$repo Issue #$number scheduled for retry on the next poll"
 }
 
 retry_issue() {
-  local fresh reason nonce delivery cursor
+  local fresh reason nonce delivery cursor retry_closed
   lock_initial_repo || { log "$repo: initial implementation is busy"; return 1; }
   select_record issue "$number" initial
   [[ -f $record ]] || { log "$repo Issue #$number has no initial run to retry"; return 1; }
@@ -175,7 +223,7 @@ retry_issue() {
     log "$repo Issue #$number is not ready or already has an associated PR"
     return 1
   fi
-  rearm_initial "${cursor:-0}"
+  rearm_initial "${cursor:-0}" "$fresh"
 }
 
 retry_authorized() {
@@ -185,7 +233,7 @@ retry_authorized() {
 }
 
 reconcile_issue() (
-  local reason nonce delivery cursor comments marker message fresh notice notice_id command_id
+  local reason nonce delivery cursor comments marker message fresh notice notice_id command_id retry_closed
   select_record issue "$number" initial
   [[ -f $record ]] || return 0
   exec 9>"$job/lock"
@@ -202,7 +250,7 @@ reconcile_issue() (
       fi
     else
       jq -e '.owned == true' <<< "$fresh" >/dev/null || return 1
-      implementation=$(jq -er '.implementation' <<< "$fresh") || return
+      implementation=$(initial_implementation "$fresh") || return
     fi
     case $implementation in
       open|merged|complete)
@@ -212,7 +260,7 @@ reconcile_issue() (
           touch "$job/initial-completion-pending" || return
         fi
         if [[ $result != "$next" ]]; then
-          record_result "$next" - - - "${cursor:-0}" "${parent:--}" || return
+          record_initial "$next" - - - "${cursor:-0}" || return
           result=$next
         fi ;;
       closed|none)
@@ -221,7 +269,8 @@ reconcile_issue() (
           if [[ $implementation == none ]]; then stop=github-unavailable; fi
           block_initial "$stop" "${cursor:-0}" || return
           read_initial_record || return 1
-        elif [[ $result == started && $attempts -gt 0 && ( $implementation == closed || $attempts -eq $attempt_limit || $reason != exited ) ]]; then
+        elif [[ $result == started && ( $implementation == closed ||
+          ( $attempts -gt 0 && ( $attempts -eq $attempt_limit || $reason != exited ) ) ) ]]; then
           local stop=worker-interrupted
           if [[ $implementation == closed ]]; then stop=pr-closed
           elif [[ $attempts -eq $attempt_limit ]]; then stop=attempt-limit; fi
@@ -271,17 +320,17 @@ reconcile_issue() (
     # An updated comment keeps its old ID. Record the pre-write high-water
     # mark before attempting delivery so older commands cannot authorize retry.
     cursor=$(jq -r --argjson cursor "${cursor:-0}" '[ $cursor, .[].id ] | max' <<< "$comments") || return
-    record_result blocked "$reason" "$nonce" - "$cursor" "${parent:--}" || return
+    record_initial blocked "$reason" "$nonce" - "$cursor" || return
     message+=$'\n\nIssueがOpenで着手許可（`agent:ready` または親Issueの承認）があり、対応PRがなければ、新しいコメントの先頭行に `/agent retry` と書いて再開できます。'
     status_write "$notice" "$message"$'\n\n'"$marker"$'\n'"$(status_marker initial)" || return
-    record_result blocked "$reason" "$nonce" sent "$cursor" "${parent:--}" || return
+    record_initial blocked "$reason" "$nonce" sent "$cursor" || return
     rm -f -- "$job/initial-start"
     return
   fi
   rm -f -- "$job/initial-start" || return
   notice_id=$(jq -r '.id' <<< "$notice") || return
   case $delivery in
-    -|sent) record_result blocked "$reason" "$nonce" "$notice_id" "${cursor:-0}" "${parent:--}" || return ;;
+    -|sent) record_initial blocked "$reason" "$nonce" "$notice_id" "${cursor:-0}" || return ;;
     "$notice_id") ;;
     *) return 0 ;;
   esac
@@ -294,7 +343,10 @@ reconcile_issue() (
   fresh=$(issue_snapshot "$number") || return
   retry_authorized "$fresh" || return 0
   # Store consumption and permission to run in the same journal replacement.
-  rearm_initial "$command_id"
+  local retry_rc=0
+  rearm_initial "$command_id" "$fresh" || retry_rc=$?
+  # A competing reservation leaves the command unused for a later pass.
+  return "$((retry_rc == 2))"
 )
 
 reconcile_issues() (
@@ -323,8 +375,8 @@ snapshot_event() {
   if [[ $kind == issue ]]; then
     issue_needs_pr "$snap" || return "$?"
     pending issue "$number" initial || return 1
-    # Don't reuse a failure budget when GitHub already shows an unmerged close.
-    if ((attempts > 0)) && jq -e '.implementation == "closed"' <<< "$snap" >/dev/null; then return 1; fi
+    # Recheck before dispatch if this is a retry or a prior attempt exists.
+    initial_attempt_pr_state_ready "$snap" || return "$?"
     return 0
   else
     jq -e '.trusted == true' <<< "$snap" >/dev/null || return 1
@@ -679,6 +731,7 @@ run_event() {
     return 0
   fi
   local branch="issue-dev/issue-$id" base head base_head target fetch_status=0 prepare_status=0 fetch_log fetch_output=''
+  local retry_closed=-
   if [[ $kind == pr ]]; then
     head=$(jq -er '.head | select(test("^[a-f0-9]{40}$"))' <<< "$snap")
   fi
@@ -706,7 +759,8 @@ run_event() {
     initial_dependencies_ready || return 0
     fresh=$(issue_snapshot "$number") || return 1
     [[ $(jq -r '.base' <<< "$fresh") == "$expected_base" ]] || return 0
-    issue_needs_pr "$fresh" || return 0
+    issue_needs_pr "$fresh" && initial_attempt_pr_state_ready "$fresh" || return 0
+    initial_retry_baseline "$record" || return 1
     [[ -f $state/enabled ]] || return 0
     if ((prepare_status == 3)); then
       local reason='未試行のworktreeに最新ベースが含まれず、安全にfast-forwardできません。既存の作業は保持しました。'
@@ -727,7 +781,7 @@ run_event() {
     if [[ -f $record ]]; then read -r _ _ _ _ _ cursor _ < "$record"; fi
     local phase=-
     if ((fetch_status || prepare_status)); then phase=exited; fi
-    record_result started "$phase" - - "${cursor:-0}" "${parent:--}" || return
+    record_initial started "$phase" - - "${cursor:-0}" || return
   else
     record_result started prepare "$head"
   fi
@@ -771,7 +825,7 @@ run_event() {
   ) 3> >(observe_pi_start) | tee "$job/last.log" || pi_rc=$?
   if [[ $kind == issue ]]; then
     if ((pi_rc)); then
-      record_result started exited - - "${cursor:-0}" "${parent:--}" || return
+      record_initial started exited - - "${cursor:-0}" || return
       return "$pi_rc"
     fi
     finish_initial "${cursor:-0}"

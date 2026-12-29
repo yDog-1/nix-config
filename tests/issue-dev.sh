@@ -387,7 +387,7 @@ fixture() {
 
 issue_snapshot_file() {
   jq -n --argjson eligible "$1" --argjson hasPR "$2" \
-    '{eligible:$eligible,owned:true,base:"main",hasPR:$hasPR,implementation:(if $hasPR then "open" else "none" end)}' > "$ISSUE_DEV_CONFIG/issue.json"
+    '{eligible:$eligible,owned:true,base:"main",hasPR:$hasPR,closedImplementationPRs:[],implementation:(if $hasPR then "open" else "none" end)}' > "$ISSUE_DEV_CONFIG/issue.json"
 }
 
 # No repair/review work is requested while CI is pending. The failure and

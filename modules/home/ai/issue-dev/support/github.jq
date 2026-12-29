@@ -36,6 +36,9 @@ def issue($base):
   | ($repository | branch_prs) as $branch
   | ($branch | map(select((.author | owner) and .baseRefName == $base))) as $managed
   | ([ $managed[] | select(.state == "MERGED") | .number ]) as $merged
+  | ([$managed[] | select(.state == "CLOSED")
+       | require(.closedAt | type == "string" and (try (fromdateiso8601 | todateiso8601) catch null) == .)
+       | "\(.number)@\(.closedAt)"] | sort) as $closed
   | (.author | owner) as $owned
   | ($labels | index("agent:autopilot") != null) as $autopilot
   | {eligible: (.state == "OPEN" and $owned and ($autopilot | not) and ($labels | index("agent:ready") != null)),
@@ -43,12 +46,13 @@ def issue($base):
      leaf: (.subIssues.totalCount == 0 and ($autopilot | not)),
      parent: (if (.parent.repository.nameWithOwner | same_repo) then (.parent | {id,number}) else null end),
      base: $base, hasPR: (($linked | any(active_pr)) or ($branch | any(active_pr))),
+     closedImplementationPRs: $closed,
      implementation: (if any($managed[]; .state == "OPEN") then "open"
        elif ($merged | length) > 0 then
          if .state == "CLOSED" and .stateReason == "COMPLETED" and
            any($linked[]; .state == "MERGED" and (.repository.nameWithOwner | same_repo) and
                (.number as $pr | $merged | index($pr) != null)) then "complete" else "merged" end
-       elif any($managed[]; .state == "CLOSED") then "closed" else "none" end)};
+       elif ($closed | length) > 0 then "closed" else "none" end)};
 
 def queue_numbers: full_nodes | map(.number | require(pr_number)) | unique_key(.) | sort;
 def initial_prs:
@@ -63,11 +67,12 @@ def initial_prs:
 def grants:
   # Require an exact leading section, not a heading inside quoted examples.
   split("\n") | map(sub("\r$"; ""))
-  | if .[0:2] != ["## Issue-dev autopilot", "```issue-dev"] or
+  | if .[0] != "## Issue-dev autopilot" or
       ([.[] | select(. == "## Issue-dev autopilot")] | length) != 1 then [] else
-      (.[2:] | index("```")) as $end
-      | if $end == null or $end == 0 or $end > 100 or (.[3+$end] // "") != "" then [] else
-          .[2:2+$end]
+      (if .[1] == "" then .[2:] else .[1:] end)
+      | (.[1:] | index("```")) as $end
+      | if .[0] != "```issue-dev" or $end == null or $end == 0 or $end > 100 or (.[2+$end] // "") != "" then [] else
+          .[1:1+$end]
           | if all(.[]; test("\\A- #[1-9][0-9]{0,9}: repo-only\\z")) then
               map(capture("#(?<id>[0-9]+):").id | tonumber)
               | if (unique | length) == length then . else [] end
