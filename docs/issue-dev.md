@@ -4,6 +4,8 @@
 
 ## 初回の準備
 
+すでに旧配置で運用中の場合は、先に[旧配置からの切り替え](#旧配置からの切り替え)を参照してください。
+
 1. `home-manager switch --flake .#ydog-1` を実行します。ghronは上流の`main`が公開するNixパッケージを`flake.lock`で固定してインストールします。Home Managerはghronの設定、ユーザー用の起動ラッパー、`~/.config/issue-dev/prompts/`のPiプロンプトを配置します。実行コードとクエリは`issue-dev`パッケージのNixストア内にあり、layatは不要です。
 2. `gh auth status --hostname github.com`で、`yDog-1`が現在のアカウントであることを確認します。`gh`の保存済み認証を使います。停止通知を投稿するため、対象リポジトリのIssueへの書き込み権限が必要です。サービスは検出時だけ`GH_TOKEN`をghronへ渡します。ghronはフックへ`GH_TOKEN`を渡しません。Piは既存のHome ManagerのラッパーとSOPSの設定を使います。
 3. `ghq list`で対象cloneを確認します。初期値は`yDog-1/kelpi`、`yDog-1/herdr-kt`、`yDog-1/ghron`です。cloneは`$(ghq root)/github.com/yDog-1/<repo>`に置き、`origin`を該当するGitHubリポジトリに向けます。非公開リポジトリの場合は、HTTPSで非対話fetchできるGit認証も確認します。
@@ -159,7 +161,29 @@ nix flake check --print-build-logs
 
 Home Managerを使わず運用する場合は、`issue-dev`に加えて`git`、`gh`、`ghq`、`hc`、`pi`を`PATH`に用意してください。許可するリポジトリを`${XDG_CONFIG_HOME:-$HOME/.config}/issue-dev/repos`に1行ずつ、Piプロンプトを同じディレクトリの`implement.md`と`review.md`に配置します。パッケージ単体には利用者固有の認証確認やタイマーは含まれません。
 
-既存ホストでは状態の移行操作は不要です。XDG状態パス、記録、ロック、worktree、セッションは従来どおりです。旧配置の実装ファイルは読み込まれません。独自のPiプロンプトを使っている場合は、適用前にHome Manager側のプロンプトに反映してください。
+## 旧配置からの切り替え
+
+これは将来の切り替え手順です。この変更の検証では実機に適用せず、クロ丸にも本番適用しません。新パッケージは旧配置の実装ファイルを読みませんが、旧ワーカーはPiの終了後も旧配置のGraphQLファイルを使って結果を照合します。稼働中にHome Managerの旧リンクを外すと、照合に失敗して `github-unavailable` で停止することがあります。
+
+1. 旧タイマーだけを止めて、新しい巡回を止めます。実行中のサービスやワーカーは強制終了せず、手動の巡回・検出・ワーカー起動も控えます。
+
+   ```bash
+   systemctl --user stop issue-dev-poll.timer
+   ```
+
+2. タイマーが停止し、旧 `issue-dev-poll.service` の巡回（ghronと検出フックを含む）が終了したことを確認します。サービスとは別にherdr Coreで稼働する実装・修正・レビューワーカーも、Piだけでなく結果照合と記録まで終了したことを確認します。手動で起動した旧プロセスがあればそれも対象です。サービスが非稼働というだけではワーカーの終了は確認できません。旧処理が残っている、または終了を確認できない間は切り替えません。
+
+   ```bash
+   systemctl --user show issue-dev-poll.timer issue-dev-poll.service -p Id -p ActiveState -p SubState
+   hc ls --table
+   ```
+
+3. 旧処理がすべて終了してから、新しいチェックアウトで `home-manager switch --flake .#ydog-1` を実行します。独自のPiプロンプトを使っている場合は、適用前にHome Manager側のプロンプトに反映します。同じ `$XDG_STATE_HOME`（未設定なら `$HOME/.local/state`）を使い、`issue-dev` 配下の `enabled`、ロックファイル、試行記録・ログ、Pi履歴、worktreeを削除・初期化しません。
+4. 適用に成功したら、切り替え前に稼働していたタイマーを同じ状態のまま再開します。`enabled` がなかった場合は作成せず、自動起動を無効のままにします。
+
+   ```bash
+   systemctl --user start issue-dev-poll.timer
+   ```
 
 ## 運用上の制約
 
