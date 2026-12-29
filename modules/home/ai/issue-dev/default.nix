@@ -1,6 +1,7 @@
 {
   config,
   inputs,
+  issueDevPackage,
   lib,
   pkgs,
   ...
@@ -18,18 +19,14 @@
   runner = pkgs.writeShellScriptBin "issue-dev" ''
     export PATH=${lib.makeBinPath [
       config.programs.pi-coding-agent.package
-      pkgs.coreutils
       pkgs.git
       pkgs.gh
       pkgs.ghq
-      pkgs.gnugrep
       pkgs.herdr-core
-      pkgs.jq
-      pkgs.python3
-      pkgs.util-linux
     ]}:"$PATH"
     unset GH_TOKEN GITHUB_TOKEN GH_REPO GH_DEBUG
     export ISSUE_DEV_CONFIG=${lib.escapeShellArg configDir}
+    export ISSUE_DEV_PROMPTS=${lib.escapeShellArg "${configDir}/prompts"}
     export ISSUE_DEV_STATE=${lib.escapeShellArg stateDir}
     export ISSUE_DEV_LAUNCHER="$0"
     if [[ ( ''${1:-} == run || ''${1:-} == retry-issue || ''${1:-} == reconcile-issues || ''${1:-} == schedule-initial ) && -f "$ISSUE_DEV_STATE/enabled" ]]; then
@@ -38,7 +35,7 @@
         exit 1
       fi
     fi
-    exec ${lib.getExe pkgs.bash} "$ISSUE_DEV_CONFIG/issue-dev.sh" "$@"
+    exec ${lib.getExe issueDevPackage} "$@"
   '';
 
   poll = pkgs.writeShellScript "issue-dev-poll" ''
@@ -63,8 +60,7 @@
     done
     exit "$rc"
   '';
-  prQuery = query: pkgs.writeText (baseNameOf query) (builtins.readFile query + builtins.readFile ./support/pr-fields.graphql);
-  openPRs = prQuery ./support/open-prs.graphql;
+  openPRs = "${issueDevPackage}/share/issue-dev/open-prs.graphql";
   jobFor = repo: {
     command = [(lib.getExe runner) "detect-pr" repo];
     graphql = {
@@ -96,20 +92,8 @@ in {
       jobs = map jobFor repos;
     };
     "issue-dev/repos".text = lib.concatLines repos;
-    "issue-dev/issue-dev.sh".source = ./support/issue-dev.sh;
-    "issue-dev/pr-stops.sh".source = ./support/pr-stops.sh;
-    "issue-dev/status.sh".source = ./support/status.sh;
-    "issue-dev/initial.sh".source = ./support/initial.sh;
-    "issue-dev/initial-queue.graphql".source = ./support/initial-queue.graphql;
-    "issue-dev/initial-prs.graphql".source = ./support/initial-prs.graphql;
-    "issue-dev/autopilot-parent.graphql".source = ./support/autopilot-parent.graphql;
-    "issue-dev/start-pi.py".source = ./support/start-pi.py;
-    "issue-dev/github.sh".source = ./support/github.sh;
-    "issue-dev/github.jq".source = ./support/github.jq;
-    "issue-dev/issue.graphql".source = ./support/issue.graphql;
-    "issue-dev/issue-dependencies.graphql".source = ./support/issue-dependencies.graphql;
-    "issue-dev/pr.graphql".source = prQuery ./support/pr.graphql;
-    "issue-dev/pr-comments.graphql".source = ./support/pr-comments.graphql;
+    "issue-dev/prompts/implement.md".source = ./implement.md;
+    "issue-dev/prompts/review.md".source = ./review.md;
   };
 
   systemd.user.services.issue-dev-poll = {

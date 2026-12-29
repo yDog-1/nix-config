@@ -5,7 +5,7 @@ _issue_dev_snapshot() {
   if [[ $kind == merged ]]; then query=issue; fi
   local number_arg=()
   if [[ -n $requested ]]; then number_arg=(-F "number=$requested"); fi
-  response=$(gh api graphql -F "query=@$config_dir/$query.graphql" \
+  response=$(gh api graphql -F "query=@$runtime_dir/$query.graphql" \
     -f "owner=${repo%%/*}" -f "name=${repo#*/}" "${number_arg[@]}" "$@") || return
   _issue_dev_normalize "$kind" "$requested" <<<"$response"
 } 2>/dev/null
@@ -28,7 +28,7 @@ _issue_dev_complete_pr_comments() {
     printf '%s\n' "$original"
     return
   fi
-  pages=$(gh api graphql --paginate --slurp -F "query=@$config_dir/pr-comments.graphql" \
+  pages=$(gh api graphql --paginate --slurp -F "query=@$runtime_dir/pr-comments.graphql" \
     -f "owner=${repo%%/*}" -f "name=${repo#*/}" -F "number=$page_number") || return
   printf '%s\n%s\n' "$original" "$pages" | jq -ces --arg kind "$kind" --arg repo "$repo" '
     def require($ok): if $ok then . else error("incomplete PR comment pagination") end;
@@ -65,7 +65,7 @@ _issue_dev_normalize() {
     # No fallback is needed for Issue snapshots.
     jq -ces 'select(length == 1) | .[0]'
   fi | jq -ces --arg kind "$kind" --arg repo "$repo" --arg number "$requested" --arg head "issue-dev/issue-$requested" \
-    -f "$config_dir/github.jq"
+    -f "$runtime_dir/github.jq"
 } 2>/dev/null
 
 issue_snapshot() {
@@ -82,7 +82,7 @@ issue_candidate_number() {
 
 issue_dependencies() {
   local response
-  response=$(gh api graphql -F "query=@$config_dir/issue-dependencies.graphql" \
+  response=$(gh api graphql -F "query=@$runtime_dir/issue-dependencies.graphql" \
     -f "owner=${repo%%/*}" -f "name=${repo#*/}" -F "number=$1") || return
   jq -ces --arg repo "$repo" --arg number "$1" '
     def text: type == "string" and length > 0;

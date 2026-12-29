@@ -1,4 +1,5 @@
 """Initial scheduler integration: real controller/git, fixture GitHub/Core/Pi."""
+import fcntl
 import hashlib
 import json
 import os
@@ -98,7 +99,7 @@ def gh(args):
                 node["pullRequests"]["pageInfo"]["hasNextPage"] = True
         elif query in {"autopilot-parent.graphql", "issue.graphql", "issue-dependencies.graphql"}:
             mutation = os.environ.get("CHECKOUT_RACE")
-            tree = Path(os.environ["ISSUE_DEV_STATE"], "worktrees", repo, "issue-1", ".git")
+            tree = Path(os.environ["XDG_STATE_HOME"], "issue-dev", "worktrees", repo, "issue-1", ".git")
             if mutation and tree.exists():
                 if mutation == "parent":
                     issues["50"]["labels"] = conn([])
@@ -162,6 +163,7 @@ def mock(name, args):
         _, _, repo, _, number, *_ = prompt.split()
         number = int(number.removeprefix("#"))
         log("starts", [repo, number, prompt])
+        log("sessions", [args[args.index("--session-dir") + 1], args[args.index("--session-id") + 1], os.getcwd()])
         if os.environ.get("HOLD_PI"):
             print(f"MOCK PI STARTED {os.getpgrp()} {os.getpid()}", flush=True)
             signal.pause()
@@ -191,19 +193,19 @@ def init(repo):
 
 
 def test(root):
-    os.environ.update(MOCK_ROOT=str(root), ISSUE_DEV_STATE=str(root / "state"), HOME=str(root),
-                      GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=str(root / "gitconfig"))
-    controller = Path(os.environ.get("CONTROLLER", Path(__file__).resolve().parents[1] /
-                                     "modules/home/ai/issue-dev/support/issue-dev.sh")).resolve()
-    config = root / "config"
-    config.mkdir()
-    for entry in Path(os.environ.get("SNAPSHOT_CONFIG", controller.parent)).iterdir():
-        if entry.is_file():
-            shutil.copyfile(entry, config / entry.name)
-    os.environ["ISSUE_DEV_CONFIG"] = str(config)
+    state_home = root / "state-home"
+    state = state_home / "issue-dev"
+    config_home = root / "config-home"
+    config = config_home / "issue-dev"
+    os.environ.update(MOCK_ROOT=str(root), XDG_STATE_HOME=str(state_home), XDG_CONFIG_HOME=str(config_home),
+                      HOME=str(root), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=str(root / "gitconfig"),
+                      GIT_ALLOW_PROTOCOL="file")
+    config.mkdir(parents=True)
     (config / "repos").write_text(f"{REPO}\n{OTHER}\n")
-    (root / "state").mkdir()
-    (root / "state/enabled").touch()
+    (config / "implement.md").write_text("Implement the fixture issue.\n")
+    state.mkdir(parents=True)
+    (state / "enabled").touch()
+    package = Path(os.environ["ISSUE_DEV_BIN"])
     bin_dir = root / "bin"
     bin_dir.mkdir()
     bash = shutil.which("bash")
@@ -211,13 +213,11 @@ def test(root):
     real_git = shutil.which("git")
     assert real_git
     os.environ["REAL_GIT"] = real_git
-    for name in ["gh", "ghq", "hc", "pi", "git", "issue-dev"]:
-        command = (f'exec bash "{controller}" "$@"' if name == "issue-dev" else
-                   f'exec "{sys.executable}" "{Path(__file__).resolve()}" {name} "$@"')
+    for name in ["gh", "ghq", "hc", "pi", "git"]:
         exe = bin_dir / name
-        exe.write_text(f'#!{bash}\n{command}\n')
+        exe.write_text(f'#!{bash}\nexec "{sys.executable}" "{Path(__file__).resolve()}" {name} "$@"\n')
         exe.chmod(0o700)
-    os.environ.update(PATH=f'{bin_dir}:{os.environ["PATH"]}', ISSUE_DEV_LAUNCHER=str(bin_dir / "issue-dev"))
+    os.environ.update(PATH=f'{bin_dir}:{os.environ["PATH"]}')
 
     def git(*args):
         sp.run(["git", *map(str, args)], check=True, timeout=10, capture_output=True)
@@ -232,8 +232,8 @@ def test(root):
         git("clone", url, root / "ghq/github.com" / repo)
         init(repo)
 
-    def run(*args, status=0, **env):
-        proc = sp.run(["issue-dev", *args], env=os.environ | env, timeout=25, capture_output=True, text=True)
+    def run(*args, status=0, stdin="", **env):
+        proc = sp.run([package, *args], env=os.environ | env, input=stdin, timeout=25, capture_output=True, text=True)
         assert proc.returncode == status, (args, proc.returncode, proc.stdout, proc.stderr)
 
     def logs(name):
@@ -256,7 +256,9 @@ def test(root):
 
     def journal(repo, number):
         key = hashlib.sha256(b"initial").hexdigest()
-        return root / "state/jobs" / repo / f"issue-{number}/{key}.event"
+        return state / "jobs" / repo / f"issue-{number}/{key}.event"
+
+    run("detect-pr", REPO, status=2, stdin="not JSON\n")
 
     # Exercise the literal copyable Markdown example, including formatting
     # inserted by the documentation formatter, through the normal scheduler.
@@ -336,17 +338,17 @@ def test(root):
     before = logs("queued")
     schedule()
     assert starts() == [] and logs("queued") == before
-    assert not list((root / "state/jobs").rglob("*.event"))
+    assert not list((state / "jobs").rglob("*.event"))
     write(model_file(REPO), original)
 
     # Authorization or dependencies can change after the worker has its slot
     # and prepared a checkout. Neither invalidation consumes an attempt.
     schedule(CHECKOUT_RACE="parent")
-    assert starts() == [] and not list((root / "state/jobs").rglob("*.event"))
+    assert starts() == [] and not list((state / "jobs").rglob("*.event"))
     edit(lambda d: d["issues"]["50"].update(labels=conn([label("agent:autopilot")])))
-    git("-C", root / "ghq/github.com" / REPO, "worktree", "remove", root / "state/worktrees" / REPO / "issue-1")
+    git("-C", root / "ghq/github.com" / REPO, "worktree", "remove", state / "worktrees" / REPO / "issue-1")
     schedule(CHECKOUT_RACE="dependencies")
-    assert starts() == [] and not list((root / "state/jobs").rglob("*.event"))
+    assert starts() == [] and not list((state / "jobs").rglob("*.event"))
     edit(lambda d: d["issues"]["1"].update(blockedBy=conn([])))
 
     # Two already-queued dispatches contend. Hold the first Pi, attempt a
@@ -354,7 +356,7 @@ def test(root):
     schedule(QUEUE_ONLY="1")
     schedule(QUEUE_ONLY="1")
     first, second = logs("queued")[-2:]
-    assert first == second
+    assert first == second and first[0] == str(package)
     with sp.Popen(first, text=True, stdout=sp.PIPE, stderr=sp.STDOUT,
                   env=os.environ | {"HOLD_PI": "1"}, start_new_session=True) as worker:
         pi_group, pidfds = None, []
@@ -497,7 +499,52 @@ def test(root):
     run("retry-issue", OTHER, "63")
     schedule(OTHER)
     assert starts() == before + [(OTHER, 62), (OTHER, 63)]
-    print("issue-dev autopilot integration passed")
+    # Reuse an old layout without resetting or adopting another worktree.
+    change_pr(OTHER, 63, "MERGED", close=True)
+    reconcile(OTHER)
+    edit(lambda d: d["issues"].update({"64": issue(OTHER, 64, labels=["agent:ready"])}), OTHER)
+    change_pr(OTHER, 64, "OPEN")  # a linked, unmerged Draft
+    record = journal(OTHER, 64)
+    record.parent.mkdir()
+    legacy = f"2 blocked no-associated-pr {64:032x} - 0\n"
+    record.write_text(legacy)
+    (record.parent / "owned").touch()
+    tree = state / "worktrees" / OTHER / "issue-64"
+    git("-C", root / "ghq/github.com" / OTHER, "worktree", "add", "-b", "issue-dev/issue-64", tree, "main")
+    dirty = tree / "local-edit"
+    dirty.write_text("staged work\n")
+    git("-C", tree, "add", dirty)
+    dirty.write_text("more local work\n")
+    git_state = sp.check_output(["git", "-C", tree, "status", "--porcelain"])
+    assert git_state == b"AM local-edit\n"
+    session_dir = state / "sessions" / OTHER / "issue-64"
+    session_dir.mkdir(parents=True)
+    session_id = "yDog-1-other-issue-64"
+    history = session_dir / f"2026-01-01T00-00-00-000Z_{session_id}.jsonl"
+    history.write_text(json.dumps(dict(type="session", id=session_id)) + "\n")
+    history_before = history.read_bytes()
+    before = starts()
+    schedule(OTHER)
+    run("retry-issue", OTHER, "64", status=1)
+    assert starts() == before and record.read_text() == legacy
+    change_pr(OTHER, 64, "CLOSED")
+    schedule(OTHER)
+    assert starts() == before and record.read_text() == legacy
+
+    with (state / "jobs" / OTHER / "initial.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        schedule(OTHER)
+        run("retry-issue", OTHER, "64", status=1)
+        assert starts() == before and record.read_text() == legacy
+    run("retry-issue", OTHER, "64")
+    assert starts() == before and record.read_text().split()[:2] == ["0", "started"]
+    schedule(OTHER)
+    schedule(OTHER)
+    assert starts() == before + [(OTHER, 64)] and record.read_text().split()[:2] == ["1", "done"]
+    assert logs("sessions")[-1] == [str(session_dir), session_id, str(tree)]
+    assert history.read_bytes() == history_before and dirty.read_text() == "more local work\n"
+    assert sp.check_output(["git", "-C", tree, "status", "--porcelain"]) == git_state
+    print("issue-dev autopilot and legacy state integration passed")
 
 
 if __name__ == "__main__":

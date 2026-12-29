@@ -2,7 +2,7 @@
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
-export CONTROLLER="${CONTROLLER:-$root/modules/home/ai/issue-dev/support/issue-dev.sh}"
+export CONTROLLER="${CONTROLLER:-${SNAPSHOT_CONFIG:-$root/packages/issue-dev/runtime}/issue-dev.sh}"
 if [[ $CONTROLLER != /* ]]; then CONTROLLER="$PWD/$CONTROLLER"; fi
 if [[ ! -f $CONTROLLER ]]; then
   printf 'SKIP: controller not present: %s\n' "$CONTROLLER" >&2
@@ -19,10 +19,11 @@ export GIT_ALLOW_PROTOCOL=file GIT_TERMINAL_PROMPT=0
 export TEST_REPO=yDog-1/widget TEST_ISSUE=42 TEST_PR=87 TEST_SEED="$scratch/seed"
 export TEST_URL="https://github.com/$TEST_REPO.git"
 export TEST_HEAD_REF="issue-dev/issue-$TEST_ISSUE"
-mkdir -p "$HOME" "$scratch/bin" "$scratch/config"
+mkdir -p "$HOME" "$scratch/bin" "$scratch/config" "$scratch/runtime"
 support=$(dirname -- "$CONTROLLER")
-cp -- "$support"/{pr-stops.sh,status.sh,initial.sh,start-pi.py,initial-prs.graphql,issue-dependencies.graphql} "$scratch/config/"
-cp -- "$support/github.sh" "$scratch/config/github-base.sh"
+cp -- "$CONTROLLER" "$scratch/runtime/issue-dev.sh"
+cp -- "$support"/{pr-stops.sh,status.sh,initial.sh,start-pi.py,initial-prs.graphql,issue-dependencies.graphql} "$scratch/runtime/"
+cp -- "$support/github.sh" "$scratch/runtime/github-base.sh"
 export PATH="$scratch/bin:$PATH"
 
 fail() {
@@ -40,8 +41,8 @@ assert_eq() {
   [[ $1 == "$2" ]] || fail "$3: expected <$1>, got <$2>"
 }
 
-cat > "$scratch/config/github.sh" <<'MOCK'
-if [[ -n ${config_dir:-} ]]; then source "$config_dir/github-base.sh"; fi
+cat > "$scratch/runtime/github.sh" <<'MOCK'
+if [[ -n ${runtime_dir:-} ]]; then source "$runtime_dir/github-base.sh"; fi
 initial_pr_inventory_mock() { printf '[]\n'; }
 _issue_dev_snapshot() {
   [[ $1 == initial-prs ]] && initial_pr_inventory_mock
@@ -101,7 +102,7 @@ update_issue_comment() {
   [[ ${TEST_POST_RESULT:-} != ambiguous ]]
 }
 MOCK
-source "$scratch/config/github.sh"
+source "$scratch/runtime/github.sh"
 printf '%s\n' "$TEST_REPO" > "$scratch/config/repos"
 printf 'Implement the test issue.\n' > "$scratch/config/implement.md"
 printf 'Review the test PR.\n' > "$scratch/config/review.md"
@@ -220,12 +221,12 @@ if [[ $# == 3 && $1 == user && $2 == --jq && $3 == .login ]]; then
   exit
 fi
 if [[ ${1:-} == graphql ]]; then
-  if [[ " $* " == *" query=@$ISSUE_DEV_CONFIG/initial-prs.graphql "* ]]; then
+  if [[ " $* " == *" query=@${CONTROLLER%/*}/initial-prs.graphql "* ]]; then
     jq -n --arg repo "$TEST_REPO" '{data:{repository:{nameWithOwner:$repo,
       pullRequests:{totalCount:0,pageInfo:{hasNextPage:false},nodes:[]}}}}'
     exit
   fi
-  if [[ " $* " == *" query=@$ISSUE_DEV_CONFIG/issue-dependencies.graphql "* ]]; then
+  if [[ " $* " == *" query=@${CONTROLLER%/*}/issue-dependencies.graphql "* ]]; then
     [[ $* == *" -f owner=${TEST_REPO%%/*} -f name=${TEST_REPO#*/} -F number=$TEST_ISSUE" ]] || exit 2
     [[ ${TEST_DEPENDENCIES_UNAVAILABLE:-0} != 1 ]] || { echo 'private diagnostic' >&2; exit 1; }
     if [[ -f $TEST_LOG/dependencies-after-checkout.json &&
@@ -245,7 +246,7 @@ if [[ ${1:-} == graphql ]]; then
     printf 'unexpected GraphQL request: %s\n' "$*" >&2
     exit 2
   }
-  if [[ " $* " == *" query=@$ISSUE_DEV_CONFIG/pr-comments.graphql "* ]]; then
+  if [[ " $* " == *" query=@${CONTROLLER%/*}/pr-comments.graphql "* ]]; then
     [[ " $* " == *' --paginate --slurp '* ]] || exit 2
     jq --arg incomplete "${TEST_INCOMPLETE_COMMENT_PAGES:-0}" '[. as $pr | (.comments.nodes | length) as $count |
       range(0; $count; 100) as $start |
@@ -376,6 +377,8 @@ fixture() {
   export ISSUE_DEV_CONFIG="$dir/config" ISSUE_DEV_STATE="$dir/state" TEST_LOG="$dir/log" GHQ_ROOT="$dir/ghq"
   mkdir -p "$ISSUE_DEV_STATE" "$TEST_LOG" "$GHQ_ROOT/github.com"
   cp -R -- "$scratch/config" "$ISSUE_DEV_CONFIG"
+  cp -R -- "$scratch/runtime" "$dir/runtime"
+  export CONTROLLER="$dir/runtime/issue-dev.sh"
   seed push -q "$TEST_URL" "+$stale_base:refs/heads/main" "+$head1:refs/heads/$TEST_HEAD_REF"
   git clone -q --single-branch --branch main "$TEST_URL" "$GHQ_ROOT/github.com/$TEST_REPO"
   seed push -q "$TEST_URL" main
@@ -410,7 +413,7 @@ pr_candidate_fixture() {
 }
 
 enable_pr_candidate_fixture() {
-  cp -- "$snapshot_config/"{github.sh,github.jq,pr.graphql,pr-comments.graphql} "$ISSUE_DEV_CONFIG/"
+  cp -- "$snapshot_config/"{github.sh,github.jq,pr.graphql,pr-comments.graphql} "$(dirname -- "$CONTROLLER")/"
   jq -n --arg repo "$TEST_REPO" --argjson number "$TEST_PR" --argjson issue "$TEST_ISSUE" \
     --arg head "$head1" --arg base "$base" --arg branch "$TEST_HEAD_REF" '
     def conn($nodes): {pageInfo:{hasNextPage:false},nodes:$nodes};
