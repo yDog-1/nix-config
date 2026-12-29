@@ -120,22 +120,33 @@ initial_dependencies_ready() {
   return "$rc"
 }
 
-# A JSON array (including []) marks an explicit retry, with the exact closed
-# implementation PRs seen when it was authorized, including their close times
-# so a PR that reopens and closes again counts as a new closure.
+# The closure baseline is independent of explicit retry authorization. Store
+# close times so a PR that reopens and closes again counts as a new closure.
 valid_initial_baseline() {
   local closure='"[1-9][0-9]{0,9}@[0-9]{4}(-[0-9]{2}){2}T[0-9]{2}(:[0-9]{2}){2}Z"'
   [[ $1 == - || $1 =~ ^\[(|$closure(,$closure)*)\]$ ]]
 }
 
+validate_initial_context() {
+  retry_closed=${retry_closed:--}
+  valid_initial_baseline "$retry_closed" || return 1
+  # Older records without an explicit marker never bypass another reservation.
+  retry_kind=${retry_kind:-ordinary}
+  [[ $retry_kind == ordinary || ( $retry_kind == explicit && $retry_closed != - ) ]]
+}
+
 initial_retry_baseline() {
   local extra
-  retry_closed=-
+  retry_closed=- retry_kind=ordinary
   if [[ -f $1 ]]; then
-    read -r _ _ _ _ _ _ _ retry_closed extra < "$1" && [[ -z $extra ]] || return 1
-    retry_closed=${retry_closed:--}
-    valid_initial_baseline "$retry_closed"
+    read -r _ _ _ _ _ _ _ retry_closed retry_kind extra < "$1" && [[ -z $extra ]] || return 1
+    validate_initial_context
   fi
+}
+
+capture_initial_baseline() {
+  retry_closed=$(jq -ce '.closedImplementationPRs | select(type == "array")' <<< "$1") &&
+    valid_initial_baseline "$retry_closed"
 }
 
 initial_implementation() {
@@ -150,14 +161,14 @@ initial_implementation() {
 
 initial_attempt_pr_state_ready() {
   [[ -f $record ]] || return 0
-  local retry_closed implementation
+  local retry_closed retry_kind implementation
   initial_retry_baseline "$record" || return 2
   implementation=$(initial_implementation "$1") || return 2
   [[ $implementation != closed ]]
 }
 
 record_initial() {
-  record_result "$@" "${parent:--}" "${retry_closed:--}"
+  record_result "$@" "${parent:--}" "${retry_closed:--}" "${retry_kind:-ordinary}"
 }
 
 block_initial() {
@@ -186,10 +197,9 @@ finish_initial() {
 
 read_initial_record() {
   local recorded_parent extra
-  read -r attempts result reason nonce delivery cursor recorded_parent retry_closed extra < "$record" &&
-    [[ $attempts =~ ^[0-9]$ && $attempts -le $attempt_limit && ${cursor:-0} =~ ^[0-9]+$ && -z $extra ]] || return 1
-  retry_closed=${retry_closed:--}
-  valid_initial_baseline "$retry_closed" || return 1
+  read -r attempts result reason nonce delivery cursor recorded_parent retry_closed retry_kind extra < "$record" &&
+    [[ $attempts =~ ^[0-9]$ && $attempts -le $attempt_limit && ${cursor:-0} =~ ^[0-9]+$ && -z $extra ]] &&
+    validate_initial_context || return 1
   parent=${recorded_parent#-}
   [[ -z $parent ]] || valid_number "$parent"
 }
@@ -199,16 +209,15 @@ rearm_initial() {
   # Keep other stopped records intact. Another runnable, active, or uncertain
   # reservation must settle before consuming this explicit retry command.
   initial_slot "$number" "$number" explicit-retry || return
-  local retry_closed
-  retry_closed=$(jq -ce '.closedImplementationPRs | select(type == "array")' <<< "$2") || return 2
-  valid_initial_baseline "$retry_closed" || return 2
+  local retry_closed retry_kind=explicit
+  capture_initial_baseline "$2" || return 2
   attempts=0
   record_initial started - - - "$1" || return 2
   log "$repo Issue #$number scheduled for retry on the next poll"
 }
 
 retry_issue() {
-  local fresh reason nonce delivery cursor retry_closed
+  local fresh reason nonce delivery cursor retry_closed retry_kind
   lock_initial_repo || { log "$repo: initial implementation is busy"; return 1; }
   select_record issue "$number" initial
   [[ -f $record ]] || { log "$repo Issue #$number has no initial run to retry"; return 1; }
@@ -233,7 +242,7 @@ retry_authorized() {
 }
 
 reconcile_issue() (
-  local reason nonce delivery cursor comments marker message fresh notice notice_id command_id retry_closed
+  local reason nonce delivery cursor comments marker message fresh notice notice_id command_id retry_closed retry_kind
   select_record issue "$number" initial
   [[ -f $record ]] || return 0
   exec 9>"$job/lock"
@@ -731,9 +740,12 @@ run_event() {
     return 0
   fi
   local branch="issue-dev/issue-$id" base head base_head target fetch_status=0 prepare_status=0 fetch_log fetch_output=''
-  local retry_closed=-
+  local retry_closed=- retry_kind=ordinary
   if [[ $kind == pr ]]; then
     head=$(jq -er '.head | select(test("^[a-f0-9]{40}$"))' <<< "$snap")
+  else
+    initial_retry_baseline "$record" || return 1
+    if [[ ! -f $record ]]; then capture_initial_baseline "$snap" || return 1; fi
   fi
   # Buffer diagnostics until we know whether this preflight counts as an attempt.
   fetch_log=$(mktemp "$job/.fetch.XXXXXX")
@@ -759,9 +771,16 @@ run_event() {
     initial_dependencies_ready || return 0
     fresh=$(issue_snapshot "$number") || return 1
     [[ $(jq -r '.base' <<< "$fresh") == "$expected_base" ]] || return 0
-    issue_needs_pr "$fresh" && initial_attempt_pr_state_ready "$fresh" || return 0
-    initial_retry_baseline "$record" || return 1
+    issue_needs_pr "$fresh" || return 0
     [[ -f $state/enabled ]] || return 0
+    local implementation
+    implementation=$(initial_implementation "$fresh") || return 1
+    if [[ $implementation == closed ]]; then
+      # Preserve the first baseline even when a PR closes during preflight.
+      # Existing journals are handled by reconciliation, without another try.
+      if [[ ! -f $record ]]; then block_initial pr-closed 0 || return; fi
+      return 0
+    fi
     if ((prepare_status == 3)); then
       local reason='未試行のworktreeに最新ベースが含まれず、安全にfast-forwardできません。既存の作業は保持しました。'
       log "$repo Issue #$number: $reason"

@@ -9,9 +9,11 @@ lock_initial_repo() {
 # durable reservations, including journals from before repository locking.
 # A missing journal alongside a session or start receipt is not proof of idle.
 initial_slot() {
-  local candidate=$1 dir item key file status count reason nonce fresh retry_closed journal_baseline extra
+  local candidate=$1 dir item key file status count reason nonce fresh retry_closed retry_kind
+  local journal_baseline journal_kind extra
   key=$(digest initial) || return 2
   initial_retry_baseline "$state/jobs/$repo/issue-$candidate/$key.event" || return 2
+  local candidate_kind=$retry_kind
   for dir in "$state/jobs/$repo/issue-"* "$state/sessions/$repo/issue-"*; do
     [[ -d $dir ]] || continue
     item=${dir##*/issue-}
@@ -21,10 +23,9 @@ initial_slot() {
       flock -n "$state/jobs/$repo/issue-$item/lock" true || return 1
     fi
     if [[ -f $file ]]; then
-      read -r count status reason nonce _ _ _ journal_baseline extra < "$file" || return 2
-      journal_baseline=${journal_baseline:--}
-      [[ $count =~ ^[0-9]$ && $count -le $attempt_limit && -z $extra ]] &&
-        valid_initial_baseline "$journal_baseline" || return 2
+      read -r count status reason nonce _ _ _ retry_closed retry_kind extra < "$file" || return 2
+      [[ $count =~ ^[0-9]$ && $count -le $attempt_limit && -z $extra ]] && validate_initial_context || return 2
+      journal_baseline=$retry_closed journal_kind=$retry_kind
       case $status in
         complete) continue ;;
         started|done|blocked) [[ $item != "$candidate" ]] || continue ;;
@@ -33,7 +34,8 @@ initial_slot() {
       # Older schedulers could strand more than one stopped journal. Only an
       # explicit retry may pass one proven stopped with no active PR. Keep
       # the other journal and never skip an active or uncertain reservation.
-      if [[ ( ${3:-} == explicit-retry || $retry_closed != - ) && $status == blocked && $journal_baseline == - &&
+      if [[ ( ${3:-} == explicit-retry || $candidate_kind == explicit ) && $status == blocked &&
+        $journal_baseline == - && $journal_kind == ordinary &&
         ( $reason == no-associated-pr || $reason == pr-closed ) && $nonce =~ ^[a-f0-9]{32}$ &&
         ! -e $state/jobs/$repo/issue-$item/initial-start ]]; then
         fresh=$(issue_snapshot "$item") || return 2

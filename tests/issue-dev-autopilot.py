@@ -38,8 +38,16 @@ def issue(repo, number, parent=None, *, labels=(), state="OPEN", author=OWNER):
                 author=author, repository=dict(nameWithOwner=repo, id=repo),
                 url=f"https://github.com/{repo}/issues/{number}",
                 parent=dict(id=f"{repo}-{parent}", number=parent, repository=dict(nameWithOwner=repo)) if parent else None,
-                body="", labels=conn(list(map(label, labels))), subIssues=conn([]), blockedBy=conn([]),
+                body="", editor=None, lastEditedAt=None, includesCreatedEdit=False,
+                userContentEdits=edit_history([]), labels=conn(list(map(label, labels))),
+                subIssues=conn([]), blockedBy=conn([]),
                 closedByPullRequestsReferences=conn([]))
+
+
+def edit_history(nodes):
+    history = conn(nodes)
+    history["pageInfo"]["hasPreviousPage"] = False
+    return history
 
 
 def model_file(repo):
@@ -256,11 +264,37 @@ def test(root):
     example = docs.read_text().split("````markdown\n", 1)[1].split("````", 1)[0]
     original = model(REPO)
     documented_parent = issue(REPO, 50, labels=["agent:autopilot"])
-    documented_children = [issue(REPO, n, 50) for n in [101, 102]]
+    documented_children = [issue(REPO, n, 50) for n in [100, 101, 102]]
     documented_parent.update(body=example, subIssues=conn(documented_children))
     write(model_file(REPO), dict(issues={str(i["number"]): i for i in [documented_parent, *documented_children]}, prs=[]))
     schedule(QUEUE_ONLY="1")
-    assert logs("queued")[-1][4] == "101" and logs("queued")[-1][-1] == "50"
+    approved = logs("queued")[-1]
+    assert approved[4] == "101" and approved[-1] == "50"
+
+    # A third party adds a lower-numbered real child, without changing the
+    # author's identity. Neither fresh selection nor a queued job may proceed.
+    outsider = dict(__typename="User", login="outside-editor")
+    outside_edit = dict(id="edit-outsider", editedAt="2026-01-02T01:00:00Z", deletedAt=None, editor=outsider)
+    owner_edit = dict(id="edit-owner", editedAt="2026-01-02T02:00:00Z", deletedAt=None, editor=OWNER)
+    expanded = example.replace("- #101: repo-only", "- #100: repo-only\n- #101: repo-only")
+    edit(lambda d: d["issues"]["50"].update(body=expanded, editor=outsider, lastEditedAt=outside_edit["editedAt"],
+                                            includesCreatedEdit=True, userContentEdits=edit_history([outside_edit])))
+    before = logs("queued")
+    run(*approved[1:])
+    schedule()
+    assert starts() == [] and logs("queued") == before
+    # An unrelated owner edit does not make the third-party change trusted.
+    edit(lambda d: d["issues"]["50"].update(editor=OWNER, lastEditedAt=owner_edit["editedAt"],
+                                            userContentEdits=edit_history([owner_edit, outside_edit])))
+    schedule()
+    assert starts() == [] and logs("queued") == before
+    edit(lambda d: d["issues"]["50"].pop("userContentEdits"))
+    schedule(status=1)
+    assert starts() == [] and logs("queued") == before
+    # A GitHub-verified owner-only history can authorize an edited list.
+    edit(lambda d: d["issues"]["50"].update(userContentEdits=edit_history([owner_edit])))
+    schedule(QUEUE_ONLY="1")
+    assert logs("queued")[-1][4] == "100"
     write(model_file(REPO), original)
 
     # A pre-existing draft with no local journal/closing link still occupies the slot.
@@ -392,7 +426,8 @@ def test(root):
     reconcile()
     # The old closed PR #102 must not consume the remaining retry budget.
     receipt = journal(REPO, 2).read_text().split()
-    assert receipt[:3] == ["1", "started", "exited"] and json.loads(receipt[-1]) == ["102@2026-01-01T00:00:00Z"]
+    assert receipt[:3] == ["1", "started", "exited"] and receipt[-1] == "explicit"
+    assert json.loads(receipt[-2]) == ["102@2026-01-01T00:00:00Z"]
     # Even the same PR number is a new closure if it was reopened and closed again.
     schedule(status=1, RECLOSE_PR_AT="2026-01-02T00:00:00Z")
     reconcile()
@@ -410,8 +445,29 @@ def test(root):
     change_pr(OTHER, 1, "MERGED", close=True)
     edit(lambda d: d["issues"]["60"].update(labels=conn([label("agent:ready")])), OTHER)
     reconcile(OTHER)
+    # A journal-less ready Issue can already have an old closed PR. Capture
+    # it before fetch and keep the remaining budget after a transient failure.
+    change_pr(OTHER, 60, "CLOSED")
+    assert not journal(OTHER, 60).exists()
+    schedule(OTHER, status=1, FAIL_FETCH="1")
+    reconcile(OTHER)
+    receipt = journal(OTHER, 60).read_text().split()
+    assert receipt[:3] == ["1", "started", "exited"] and receipt[-1] == "ordinary"
+    assert json.loads(receipt[-2]) == ["160@2026-01-01T00:00:00Z"]
+
+    # The baseline itself is not permission to pass a separate reservation.
+    edit(lambda d: d["issues"].update({"61": issue(OTHER, 61)}), OTHER)
+    journal(OTHER, 61).parent.mkdir(parents=True)
+    journal(OTHER, 61).write_text(f"1 blocked no-associated-pr {61:032x} - 0\n")
+    before = starts()
+    schedule(OTHER)
+    run("run", "issue", OTHER, "60")
+    assert starts() == before and journal(OTHER, 60).read_text().split() == receipt
+    change_pr(OTHER, 61, "MERGED", close=True)
+    reconcile(OTHER)
     schedule(OTHER)
     assert starts()[-1] == (OTHER, 60) and "autopilot parent" not in logs("starts")[-1][2]
+    assert journal(OTHER, 60).read_text().split()[0] == "2"
     change_pr(OTHER, 60, "MERGED", close=True)
     reconcile(OTHER)
 

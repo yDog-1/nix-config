@@ -1,6 +1,7 @@
 def require($ok): if $ok then . else error("incomplete GitHub response") end;
 def text: type == "string" and length > 0;
 def oid: text and test("^[0-9a-f]{40}$");
+def timestamp: type == "string" and (try (fromdateiso8601 | todateiso8601) catch null) == .;
 def pr_number: type == "number" and . >= 1 and . <= 9999999999 and floor == .;
 def bool: type == "boolean";
 def oneof($values): . as $value | $values | index($value) != null;
@@ -37,7 +38,7 @@ def issue($base):
   | ($branch | map(select((.author | owner) and .baseRefName == $base))) as $managed
   | ([ $managed[] | select(.state == "MERGED") | .number ]) as $merged
   | ([$managed[] | select(.state == "CLOSED")
-       | require(.closedAt | type == "string" and (try (fromdateiso8601 | todateiso8601) catch null) == .)
+       | require(.closedAt | timestamp)
        | "\(.number)@\(.closedAt)"] | sort) as $closed
   | (.author | owner) as $owned
   | ($labels | index("agent:autopilot") != null) as $autopilot
@@ -79,12 +80,24 @@ def grants:
             else [] end
         end
     end;
+def owner_body:
+  # An owner edit of unrelated text must not ratify a prior third-party grant.
+  require(has("editor") and has("lastEditedAt") and (.includesCreatedEdit | bool))
+  | (.userContentEdits | require(.pageInfo.hasPreviousPage == false)
+     | full_nodes | require(all(.[]; (.id | text) and (.editedAt | timestamp) and has("editor") and has("deletedAt")))
+     | unique_key(.id)) as $edits
+  | if ($edits | length) == 0 then
+      .editor == null and .lastEditedAt == null and .includesCreatedEdit == false
+    else
+      (.editor | owner) and .lastEditedAt == ($edits | map(.editedAt) | max)
+      and all($edits[]; .deletedAt == null and (.editor | owner))
+    end;
 def autopilot_parent:
   .issue | require(.number == ($number | tonumber) and (.id | text) and (.state | issue_state)
     and has("author") and (.author | actor))
   | if .state != "OPEN" or (.author | owner | not) then {id: .id, children: []} else
       label_names as $labels
-      | if ($labels | index("agent:autopilot")) == null then {id: .id, children: []} else
+      | if ($labels | index("agent:autopilot")) == null or (owner_body | not) then {id: .id, children: []} else
           (.body | require(type == "string") | grants) as $grants
           | (.subIssues | full_nodes | map(require((.id | text) and (.number | pr_number) and (.state | issue_state)
               and has("author") and (.author | actor) and (.repository.nameWithOwner | repo_name)))

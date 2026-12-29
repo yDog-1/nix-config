@@ -196,6 +196,8 @@ parent_fixture=$(jq -n '
   def child($n): {id:"id\($n)",number:$n,state:"OPEN",author:author,repository:{nameWithOwner:"yDog-1/widget"}};
   {data:{repository:{nameWithOwner:"yDog-1/widget",issue:{id:"p",number:50,state:"OPEN",author:author,
     body:"## Issue-dev autopilot\n```issue-dev\n- #4: repo-only\n- #3: repo-only\n- #2: repo-only\n- #1: repo-only\n```",
+    editor:null,lastEditedAt:null,includesCreatedEdit:false,
+    userContentEdits:(conn([]) | .pageInfo.hasPreviousPage = false),
     labels:conn([{name:"agent:autopilot"}]),subIssues:conn([child(4), child(1),
       (child(2) | .repository.nameWithOwner = "yDog-1/another"),
       (child(3) | .author.login = "another"), child(5)])}}}}')
@@ -206,7 +208,8 @@ for mutation in '.state = "CLOSED"' '.author.__typename = "Bot"' '.labels.nodes[
   fixture=$(jq ".data.repository.issue |= ($mutation)" <<< "$parent_fixture")
   _issue_dev_snapshot autopilot-parent 50 | jq -e '.children == []' >/dev/null
 done
-for mutation in '.subIssues.pageInfo.hasNextPage = true' '.subIssues.totalCount += 1' '.number = 52'; do
+for mutation in '.subIssues.pageInfo.hasNextPage = true' '.subIssues.totalCount += 1' '.number = 52' \
+  '.userContentEdits.pageInfo.hasNextPage = true' '.userContentEdits.totalCount += 1' 'del(.editor)'; do
   fixture=$(jq ".data.repository.issue |= ($mutation)" <<< "$parent_fixture")
   if _issue_dev_snapshot autopilot-parent 50; then
     printf 'FAIL: incomplete parent snapshot accepted: %s\n' "$mutation" >&2
