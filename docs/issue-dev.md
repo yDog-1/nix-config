@@ -4,7 +4,7 @@
 
 ## 初回の準備
 
-1. `home-manager switch --flake .#ydog-1` と `nix develop --command layat apply ydog-1` を実行します。ghronは上流の`main`が公開するNixパッケージを`flake.lock`で固定してインストールします。Home Managerはghronの設定と`issue-dev`の実行ファイル・補助ファイルを配置します。layatは`implement.md`と`review.md`だけを`~/.config/issue-dev/`に配置します。
+1. `home-manager switch --flake .#ydog-1` を実行します。ghronは上流の`main`が公開するNixパッケージを`flake.lock`で固定してインストールします。Home Managerはghronの設定、ユーザー用の起動ラッパー、`~/.config/issue-dev/prompts/`のPiプロンプトを配置します。実行コードとクエリは`issue-dev`パッケージのNixストア内にあり、layatは不要です。
 2. `gh auth status --hostname github.com`で、`yDog-1`が現在のアカウントであることを確認します。`gh`の保存済み認証を使います。停止通知を投稿するため、対象リポジトリのIssueへの書き込み権限が必要です。サービスは検出時だけ`GH_TOKEN`をghronへ渡します。ghronはフックへ`GH_TOKEN`を渡しません。Piは既存のHome ManagerのラッパーとSOPSの設定を使います。
 3. `ghq list`で対象cloneを確認します。初期値は`yDog-1/kelpi`、`yDog-1/herdr-kt`、`yDog-1/ghron`です。cloneは`$(ghq root)/github.com/yDog-1/<repo>`に置き、`origin`を該当するGitHubリポジトリに向けます。非公開リポジトリの場合は、HTTPSで非対話fetchできるGit認証も確認します。
 4. `hc server status`でローカルCoreを確認します。Desktopは不要です。ログアウト中に動かす場合は、`loginctl show-user "$USER" -p Linger`でユーザーのsystemdが維持されることを確認します。
@@ -137,13 +137,31 @@ Piの終了とともにherdrターミナルを削除します。`$state/jobs/<ow
 
 未コミットの変更、未追跡・無視されたファイル、未マージのコミットを含むworktreeは残します。不要と確認したファイルを整理すると、次の検出時に再確認します。ローカルブランチとPi履歴は自動削除しません。
 
-## 検証と制約
+## 単体ビルドと検証
+
+新しいチェックアウトから、個人のHome ManagerプロファイルやGitHub認証なしで実行できます。
+
+```bash
+nix build --no-link .#issue-dev
+nix build --no-link --print-build-logs .#checks.x86_64-linux.issue-dev-standalone
+```
+
+単体テストでは一時Gitリポジトリと模擬GitHub・Pi・herdr Coreを使います。旧配置と同じXDG状態パスにある試行記録、セッション、変更済みworktree、実行中のロックを引き継ぎ、未マージDraftやロックがある間は再起動せず、明示的に再試行したときだけ同じセッションを使うことも検証します。
+
+Home Managerとの結合チェックとリポジトリ全体のチェックは別に実行します。ホストへの適用は不要です。
 
 ```bash
 nix build --no-link .#checks.x86_64-linux.issue-dev
+nix flake check --print-build-logs
 ```
 
-チェックは生成されたghronのジョブ、Issue・PRクエリ、実行時のリポジトリ一覧を検証します。動作テストには一時Gitリポジトリと模擬GitHub・Pi・herdr CLIを使います。
+結合チェックはghronの生成設定・クエリ、実行時のリポジトリ一覧、タイマーのサービスが単体ビルドと同じパッケージを呼ぶことを検証します。
+
+Home Managerを使わず運用する場合は、`issue-dev`に加えて`git`、`gh`、`ghq`、`hc`、`pi`を`PATH`に用意してください。許可するリポジトリを`${XDG_CONFIG_HOME:-$HOME/.config}/issue-dev/repos`に1行ずつ、Piプロンプトを同じディレクトリの`implement.md`と`review.md`に配置します。パッケージ単体には利用者固有の認証確認やタイマーは含まれません。
+
+既存ホストでは状態の移行操作は不要です。XDG状態パス、記録、ロック、worktree、セッションは従来どおりです。旧配置の実装ファイルは読み込まれません。独自のPiプロンプトを使っている場合は、適用前にHome Manager側のプロンプトに反映してください。
+
+## 運用上の制約
 
 GitHubだけで行う実機試験は、通常の運用対象から分離した検証用リポジトリとIssueを1件使います。Issueにコメントを書ける認証を用意し、自動マージは有効にしないでください。`agent:ready`で開始し、初回はPRを作らずに停止させます。停止通知が1件届くことを確認し、新しい`/agent retry`コメントから、対応PRの作成、レビュー指摘、修正後の新しいHEADへの再レビューまでをGitHub上で確認します。必須承認は従来どおり人が行います。
 

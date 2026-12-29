@@ -2,7 +2,9 @@
 set -euo pipefail
 umask 077
 
+runtime_dir=$(dirname -- "${BASH_SOURCE[0]}")
 config_dir=${ISSUE_DEV_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/issue-dev}
+prompt_dir=${ISSUE_DEV_PROMPTS:-$config_dir}
 state=${ISSUE_DEV_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/issue-dev}
 launcher=${ISSUE_DEV_LAUNCHER:-issue-dev}
 readonly attempt_limit=3 repair_limit=8
@@ -19,13 +21,13 @@ if [[ ! -f $state/enabled ]]; then
   exit 0
 fi
 # shellcheck source=github.sh
-source "$config_dir/github.sh"
+source "$runtime_dir/github.sh"
 # shellcheck source=pr-stops.sh
-source "$config_dir/pr-stops.sh"
+source "$runtime_dir/pr-stops.sh"
 # shellcheck source=status.sh
-source "$config_dir/status.sh"
+source "$runtime_dir/status.sh"
 # shellcheck source=initial.sh
-source "$config_dir/initial.sh"
+source "$runtime_dir/initial.sh"
 parent=''
 
 select_record() {
@@ -837,10 +839,10 @@ run_event() {
   (
     cd "$tree" || exit 1
     pi_path=$(type -P pi) && command -v timeout >/dev/null || exit 127
-    timeout --kill-after=20s "${ISSUE_DEV_TIMEOUT:-60m}" python3 "$config_dir/start-pi.py" "$pi_path" -p --no-approve --no-extensions --no-mcp \
+    timeout --kill-after=20s "${ISSUE_DEV_TIMEOUT:-60m}" python3 "$runtime_dir/start-pi.py" "$pi_path" -p --no-approve --no-extensions --no-mcp \
       --no-skills --no-prompt-templates --no-themes --no-context-files \
       --session-dir "$sessions" --session-id "$session" --name "$repo/$role#$id" \
-      --append-system-prompt "$config_dir/$role_prompt.md" -- "$prompt"
+      --append-system-prompt "$prompt_dir/$role_prompt.md" -- "$prompt"
   ) 3> >(observe_pi_start) | tee "$job/last.log" || pi_rc=$?
   if [[ $kind == issue ]]; then
     if ((pi_rc)); then

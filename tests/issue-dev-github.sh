@@ -2,9 +2,9 @@
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
-config_dir=${SNAPSHOT_CONFIG:-$root/modules/home/ai/issue-dev/support}
+runtime_dir=${SNAPSHOT_CONFIG:-$root/packages/issue-dev/runtime}
 repo=yDog-1/widget
-source "$config_dir/github.sh"
+source "$runtime_dir/github.sh"
 
 gh() {
   if [[ -v post_calls ]]; then
