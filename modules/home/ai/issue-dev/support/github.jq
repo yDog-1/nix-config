@@ -1,6 +1,7 @@
 def require($ok): if $ok then . else error("incomplete GitHub response") end;
 def text: type == "string" and length > 0;
 def oid: text and test("^[0-9a-f]{40}$");
+def timestamp: type == "string" and (try (fromdateiso8601 | todateiso8601) catch null) == .;
 def pr_number: type == "number" and . >= 1 and . <= 9999999999 and floor == .;
 def bool: type == "boolean";
 def oneof($values): . as $value | $values | index($value) != null;
@@ -13,17 +14,99 @@ def same_repo: . != null and (ascii_downcase == ($repo | ascii_downcase));
 def has_label($name): .labels | nodes | any(.name == $name);
 def active_pr: require(.state | pr_state) | .state != "CLOSED";
 
+def repo_name: type == "string" and test("\\A[A-Za-z0-9-]+/[A-Za-z0-9_.-]+\\z");
+def issue_state: oneof(["OPEN", "CLOSED"]);
+def actor: . == null or ((.__typename | text) and (.login | text));
+def count: type == "number" and floor == . and . >= 0;
+def full_nodes: . as $conn | nodes | require(length == $conn.totalCount and length <= 100);
+def unique_key(f): require((unique_by(f) | length) == length);
+def label_names: .labels | full_nodes | map(.name | require(text));
 def branch_prs:
-  .branchPRs | nodes | map(require((.state | pr_state) and has("headRepository") and (.headRefName | text))
-    | select((.headRepository.nameWithOwner | same_repo) and .headRefName == $head));
+  .branchPRs | full_nodes | map(require((.number | pr_number) and (.state | pr_state)
+    and has("headRepository") and (.headRefName | text) and (.baseRefName | text) and (.author | actor))
+    | select((.headRepository.nameWithOwner | same_repo) and .headRefName == $head)) | unique_key(.number);
 def issue($base):
   . as $repository | .issue
-  | require(.state | oneof(["OPEN", "CLOSED"]))
-  | has_label("agent:ready") as $ready
-  | (.closedByPullRequestsReferences | nodes | map(active_pr) | any) as $linked
-  | ($repository | branch_prs | map(active_pr) | any) as $branched
-  | {eligible: (.state == "OPEN" and (.author | owner) and $ready),
-     base: $base, hasPR: ($linked or $branched)};
+  | require(.number == ($number | tonumber) and (.id | text) and (.state | issue_state)
+    and has("stateReason") and (.stateReason | oneof([null,"REOPENED","COMPLETED","NOT_PLANNED","DUPLICATE"]))
+    and has("parent") and (.parent | . == null or ((.id | text) and (.number | pr_number) and (.repository.nameWithOwner | repo_name)))
+    and (.subIssues.totalCount | count) and has("author") and (.author | actor))
+  | label_names as $labels
+  | (.closedByPullRequestsReferences | full_nodes | map(require((.number | pr_number) and (.state | pr_state)
+        and (.repository.nameWithOwner | repo_name))) | unique_key([.repository.nameWithOwner, .number])) as $linked
+  | ($repository | branch_prs) as $branch
+  | ($branch | map(select((.author | owner) and .baseRefName == $base))) as $managed
+  | ([ $managed[] | select(.state == "MERGED") | .number ]) as $merged
+  | ([$managed[] | select(.state == "CLOSED")
+       | require(.closedAt | timestamp)
+       | "\(.number)@\(.closedAt)"] | sort) as $closed
+  | (.author | owner) as $owned
+  | ($labels | index("agent:autopilot") != null) as $autopilot
+  | {eligible: (.state == "OPEN" and $owned and ($autopilot | not) and ($labels | index("agent:ready") != null)),
+     owned: $owned, open: (.state == "OPEN"), issueId: .id,
+     leaf: (.subIssues.totalCount == 0 and ($autopilot | not)),
+     parent: (if (.parent.repository.nameWithOwner | same_repo) then (.parent | {id,number}) else null end),
+     base: $base, hasPR: (($linked | any(active_pr)) or ($branch | any(active_pr))),
+     closedImplementationPRs: $closed,
+     implementation: (if any($managed[]; .state == "OPEN") then "open"
+       elif ($merged | length) > 0 then
+         if .state == "CLOSED" and .stateReason == "COMPLETED" and
+           any($linked[]; .state == "MERGED" and (.repository.nameWithOwner | same_repo) and
+               (.number as $pr | $merged | index($pr) != null)) then "complete" else "merged" end
+       elif ($closed | length) > 0 then "closed" else "none" end)};
+
+def queue_numbers: full_nodes | map(.number | require(pr_number)) | unique_key(.) | sort;
+def initial_prs:
+  .pullRequests | full_nodes | unique_key(.number)
+  | map(require((.number | pr_number) and .state == "OPEN" and (.headRefName | text)
+      and has("headRepository") and (.headRepository | . == null or (.nameWithOwner | repo_name))
+      and has("author") and (.author | actor))
+    | select(.headRefName | test("\\Aissue-dev/issue-[1-9][0-9]{0,9}\\z"))
+    | select((.author | owner) and (.headRepository == null or (.headRepository.nameWithOwner | same_repo)))
+    | .number);
+
+def grants:
+  # Require an exact leading section, not a heading inside quoted examples.
+  split("\n") | map(sub("\r$"; ""))
+  | if .[0] != "## Issue-dev autopilot" or
+      ([.[] | select(. == "## Issue-dev autopilot")] | length) != 1 then [] else
+      (if .[1] == "" then .[2:] else .[1:] end)
+      | (.[1:] | index("```")) as $end
+      | if .[0] != "```issue-dev" or $end == null or $end == 0 or $end > 100 or (.[2+$end] // "") != "" then [] else
+          .[1:1+$end]
+          | if all(.[]; test("\\A- #[1-9][0-9]{0,9}: repo-only\\z")) then
+              map(capture("#(?<id>[0-9]+):").id | tonumber)
+              | if (unique | length) == length then . else [] end
+            else [] end
+        end
+    end;
+def owner_body:
+  # An owner edit of unrelated text must not ratify a prior third-party grant.
+  require(has("editor") and has("lastEditedAt") and (.includesCreatedEdit | bool))
+  | (.userContentEdits | require(.pageInfo.hasPreviousPage == false)
+     | full_nodes | require(all(.[]; (.id | text) and (.editedAt | timestamp) and has("editor") and has("deletedAt")))
+     | unique_key(.id)) as $edits
+  | if ($edits | length) == 0 then
+      .editor == null and .lastEditedAt == null and .includesCreatedEdit == false
+    else
+      (.editor | owner) and .lastEditedAt == ($edits | map(.editedAt) | max)
+      and all($edits[]; .deletedAt == null and (.editor | owner))
+    end;
+def autopilot_parent:
+  .issue | require(.number == ($number | tonumber) and (.id | text) and (.state | issue_state)
+    and has("author") and (.author | actor))
+  | if .state != "OPEN" or (.author | owner | not) then {id: .id, children: []} else
+      label_names as $labels
+      | if ($labels | index("agent:autopilot")) == null or (owner_body | not) then {id: .id, children: []} else
+          (.body | require(type == "string") | grants) as $grants
+          | (.subIssues | full_nodes | map(require((.id | text) and (.number | pr_number) and (.state | issue_state)
+              and has("author") and (.author | actor) and (.repository.nameWithOwner | repo_name)))
+            | unique_key(.id) | unique_key([.repository.nameWithOwner, .number])) as $children
+          | {id: .id, children: [$children[] | select(.state == "OPEN" and (.author | owner) and
+              (.repository.nameWithOwner | same_repo) and (.number as $child | $grants | index($child) != null))
+              | {number,id}] | sort_by(.number)}
+        end
+    end;
 
 def check:
   if .__typename == "CheckRun" then
@@ -134,11 +217,17 @@ require(length == 1) | .[0]
     | if $kind == "pr" then
         .pullRequest | require((.number | tostring) == $number) | pr
       else
-        (.defaultBranchRef.name | require(text)) as $base
-        | if $kind == "issue" then issue($base)
+        require(.nameWithOwner | same_repo)
+        | if $kind == "initial-queue" then {ready: (.ready | queue_numbers), parents: (.parents | queue_numbers)}
+          elif $kind == "initial-prs" then initial_prs
+          elif $kind == "autopilot-parent" then autopilot_parent
           else
-            branch_prs | map(select((.author | owner) and .baseRefName == $base and .state == "MERGED")
-              | .number | require(type == "number" and . > 0 and floor == .)) | max // ""
+            (.defaultBranchRef.name | require(text)) as $base
+            | if $kind == "issue" then issue($base)
+              else
+                branch_prs | map(select((.author | owner) and .baseRefName == $base and .state == "MERGED")
+                  | .number) | max // ""
+              end
           end
       end
   end
