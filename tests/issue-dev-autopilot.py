@@ -14,6 +14,7 @@ from pathlib import Path
 
 OWNER = dict(__typename="User", login="yDog-1")
 REPO, OTHER = "yDog-1/widget", "yDog-1/other"
+WAIT_MARKER = "<!-- issue-dev:status:initial-reservation -->"
 
 
 def read(path):
@@ -156,6 +157,10 @@ def gh(args):
             comments = [dict(c, body=body[5:]) if c["id"] == comment["id"] else c for c in read(file)]
         write(file, comments)
         log("status", [repo, number, body])
+        if (method == "POST" and body.endswith(WAIT_MARKER)
+                and os.environ.get("LOSE_WAIT_POST_RESPONSE") == f"{repo}/{number}"):
+            log("lost-comment-response", [repo, number, comments[-1]["id"]])
+            sys.exit("mock connection lost after GitHub created the comment")
     else:
         raise AssertionError(args)
 
@@ -280,6 +285,35 @@ def test(root):
     def journal(repo, number):
         key = hashlib.sha256(b"initial").hexdigest()
         return state / "jobs" / repo / f"issue-{number}/{key}.event"
+
+    def reservation_comments(number):
+        path = root / f"comments-other-{number}"
+        return [c for c in read(path) if c["body"].endswith(WAIT_MARKER)] if path.exists() else []
+
+    def wait_after_lost_post(number, blocker, *, parent=None):
+        queued_before, starts_before = logs("queued"), starts()
+        losses_before = logs("lost-comment-response")
+        schedule(OTHER, LOSE_WAIT_POST_RESPONSE=f"other/{number}")
+        waits = reservation_comments(number)
+        assert len(waits) == 1, f"GitHub should have accepted one waiting POST for #{number}: {waits}"
+        wait = waits[0]
+        assert logs("lost-comment-response") == losses_before + [["other", number, wait["id"]]]
+        assert wait["user"] == dict(type="User", login=OWNER["login"])
+        assert "リポジトリの予約待ち" in wait["body"] and f"Issue #{blocker} の初回実装予約" in wait["body"]
+        if parent is not None:
+            assert f"親 Issue #{parent}（autopilot）" in wait["body"]
+
+        # schedule starts a fresh process; the accepted comment is still on GitHub.
+        schedule(OTHER)
+        assert reservation_comments(number) == waits, f"fresh poll changed the accepted wait for #{number}"
+        assert logs("queued") == queued_before and starts() == starts_before, "waiting must not dispatch a worker or Pi"
+        return wait
+
+    def assert_wait_cleared(number, wait):
+        comments = reservation_comments(number)
+        assert len(comments) == 1, f"expected one reservation comment for #{number}, got {comments}"
+        assert (comments[0]["id"], comments[0]["user"]) == (wait["id"], wait["user"])
+        assert "待機を終了" in comments[0]["body"] and "リポジトリの予約待ち" not in comments[0]["body"], comments
 
     run("detect-pr", REPO, status=2, stdin="not JSON\n")
 
@@ -597,13 +631,7 @@ def test(root):
     git("-C", root / "ghq/github.com" / OTHER, "worktree", "add", "-b", "issue-dev/issue-77", unmerged_tree, "main")
     (unmerged_tree / "uncommitted").write_text("preserve this work\n")
     before = starts()
-    schedule(OTHER)
-    schedule(OTHER)
-    assert starts() == before
-    waits = [entry for entry in logs("status") if entry[:2] == ["other", 80]]
-    assert len(waits) == 1, f"waiting Issue #80 should receive one notice naming blocker #77, got {waits}"
-    assert "#77" in waits[0][2]
-    wait_comment = read(root / "comments-other-80")[0]
+    wait_comment = wait_after_lost_post(80, 77)
     assert not journal(OTHER, 80).exists()
     reconcile(OTHER)
     stopped = read(comment_file)[0]
@@ -689,18 +717,18 @@ def test(root):
         assert record.read_bytes() == record_before and starts() == before
         (state / "enabled").touch()
 
+    queued_before = len(logs("queued"))
     schedule(OTHER)
     schedule(OTHER)
     assert starts() == before + [(OTHER, 80)]
-    comments = read(root / "comments-other-80")
-    cleared = [c for c in comments if c["body"].endswith("<!-- issue-dev:status:initial-reservation -->")]
-    assert len(cleared) == 1 and "待機を終了" in cleared[0]["body"]
+    assert_wait_cleared(80, wait_comment)
     dependent_journal = journal(OTHER, 79)
     assert not dependent_journal.exists(), ("abandonment cannot fulfill Blocked by", dependent_journal.read_text())
     change_pr(OTHER, 80, "MERGED", close=True)
     reconcile(OTHER)
     schedule(OTHER)
     assert starts() == before + [(OTHER, 80)]
+    assert [command[3:5] for command in logs("queued")[queued_before:]] == [[OTHER, "80"]]
     assert record.read_bytes() == record_before
 
     # A short legacy journal can prove a returned run, but a started journal
@@ -741,11 +769,54 @@ def test(root):
     schedule(OTHER)
     assert starts() == before + [(OTHER, 80), (OTHER, 88)]
 
+    change_pr(OTHER, 88, "MERGED", close=True)
+    reconcile(OTHER)
+
+    # Repeat through a real parent grant, with neither child labeled agent:ready.
+    blocker = issue(OTHER, 89, state="CLOSED")
+    blocker["stateReason"] = "NOT_PLANNED"
+    dependent = issue(OTHER, 90, 92)
+    independent = issue(OTHER, 91, 92)
+    parent = issue(OTHER, 92, labels=["agent:autopilot"])
+    parent.update(body="## Issue-dev autopilot\n```issue-dev\n- #90: repo-only\n- #91: repo-only\n```",
+                  subIssues=conn([dependent, independent]))
+    dependent["blockedBy"] = conn([blocker])
+    edit(lambda d: d["issues"].update({str(i["number"]): i for i in [blocker, dependent, independent, parent]}), OTHER)
+    change_pr(OTHER, 89, "CLOSED")
+    parent_blocker_record = journal(OTHER, 89)
+    parent_blocker_record.parent.mkdir()
+    parent_blocker_record.write_text(f"2 blocked pr-closed {89:032x} - 0\n")
+    queued_before, before = len(logs("queued")), starts()
+    child_wait = wait_after_lost_post(91, 89, parent=92)
+
+    reconcile(OTHER)
+    parent_blocker_comments = root / "comments-other-89"
+    notice, = read(parent_blocker_comments)
+    assert "/agent abandon" in notice["body"] and "#189" in notice["body"]
+    write(parent_blocker_comments, [notice, dict(id=5000, node_id="abandon-89", body="/agent abandon",
+                                               created_at=command_stamp, updated_at=command_stamp,
+                                               user=dict(type="User", login=OWNER["login"]))])
+    reconcile(OTHER)
+    terminal, _ = read(parent_blocker_comments)
+    assert "放棄済み" in terminal["body"] and "#189" in terminal["body"]
+    assert len(logs("queued")) == queued_before and starts() == before, "reconcile must not launch a worker or Pi"
+
+    schedule(OTHER)
+    schedule(OTHER)
+    assert starts() == before + [(OTHER, 91)], logs("starts")[len(before):]
+    assert "autopilot parent #92" in logs("starts")[-1][2]
+    assert_wait_cleared(91, child_wait)
+    change_pr(OTHER, 91, "MERGED", close=True)
+    reconcile(OTHER)
+    schedule(OTHER)
+    assert starts() == before + [(OTHER, 91)], "abandonment did not fulfill #90's dependency"
+    assert [command[3:5] for command in logs("queued")[queued_before:]] == [[OTHER, "91"]]
+
     edit(lambda d: d["issues"]["77"].update(state="OPEN", stateReason="REOPENED", closedAt=None,
                                             labels=conn([label("agent:ready")])), OTHER)
     run("retry-issue", OTHER, "77", status=1)
     run("run", "issue", OTHER, "77")
-    assert starts() == before + [(OTHER, 80), (OTHER, 88)] and record.read_bytes() == record_before
+    assert starts() == before + [(OTHER, 91)] and record.read_bytes() == record_before
     print("issue-dev autopilot, legacy state, and abandonment integration passed")
 
 
