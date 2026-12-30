@@ -2,7 +2,7 @@
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
-runtime_dir=${SNAPSHOT_CONFIG:-$root/packages/issue-dev/runtime}
+runtime_dir=${SNAPSHOT_CONFIG:-$root/packages/idd/runtime}
 source "$runtime_dir/ci-infra.sh"
 
 scratch=$(mktemp -d)

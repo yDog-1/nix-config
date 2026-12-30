@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-runtime_dir=${SNAPSHOT_CONFIG:-$(dirname -- "${BASH_SOURCE[0]}")/../packages/issue-dev/runtime}
-# shellcheck source=../packages/issue-dev/runtime/status.sh
+runtime_dir=${SNAPSHOT_CONFIG:-$(dirname -- "${BASH_SOURCE[0]}")/../packages/idd/runtime}
+# shellcheck source=../packages/idd/runtime/status.sh
 source "$runtime_dir/status.sh"
-# shellcheck source=../packages/issue-dev/runtime/repairs.sh
+# shellcheck source=../packages/idd/runtime/repairs.sh
 source "$runtime_dir/repairs.sh"
 
 scratch=$(mktemp -d)

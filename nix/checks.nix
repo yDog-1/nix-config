@@ -21,7 +21,7 @@
     '';
 
   issue-dev-standalone = let
-    package = self.packages.${system}.issue-dev;
+    package = self.packages.${system}.idd;
   in
     pkgs.runCommand "issue-dev-tests" {
       nativeBuildInputs = [pkgs.bash pkgs.coreutils pkgs.git pkgs.gnugrep pkgs.jq pkgs.python3 pkgs.util-linux];
@@ -42,7 +42,7 @@
   issue-dev = let
     inherit (self.homeConfigurations.ydog-1) config;
     inherit (config.xdg) configFile;
-    package = self.packages.${system}.issue-dev;
+    package = self.packages.${system}.idd;
     configNames = builtins.filter (pkgs.lib.hasPrefix "issue-dev/") (builtins.attrNames configFile);
   in
     assert configNames == ["issue-dev/prompts/implement.md" "issue-dev/prompts/review.md" "issue-dev/repos"];
