@@ -339,11 +339,9 @@ def test(root):
         wrong_owner = issue(REPO, 206, labels=["agent:investigate"], author=dict(__typename="User", login="other"))
         pending = issue(REPO, 207, labels=["agent:investigate"])
         pending["blockedBy"] = conn([issue(REPO, 80)])
-        dropped = issue(REPO, 208, labels=["agent:investigate"])
-        later = issue(REPO, 209, labels=["agent:investigate"])
         parent = issue(REPO, 250, labels=["agent:autopilot"])
         parent.update(body="## Issue-dev autopilot\n```issue-dev\n- #201: repo-only\n```", subIssues=conn([child]))
-        data["issues"].update({str(i["number"]): i for i in [child, conflict, wrong_owner, pending, dropped, later, parent]})
+        data["issues"].update({str(i["number"]): i for i in [child, conflict, wrong_owner, pending, parent]})
     edit(investigation_issues)
 
     def investigation_comments(number):
@@ -371,9 +369,10 @@ def test(root):
     run("schedule-investigations", REPO)
     unblocked, = investigation_comments(207)
     assert unblocked["id"] == pending["id"] and "sandbox-unavailable" in unblocked["body"]
+    edit(lambda data: data["issues"].update({str(n): issue(REPO, n, labels=["agent:investigate"]) for n in [208, 209]}))
     run("schedule-investigations", REPO, status=1, DROP_INVESTIGATION_POST="1")
     assert not investigation_comments(209), "a failed POST still consumes this poll's write budget"
-    run("schedule-investigations", REPO, status=1)
+    run("schedule-investigations", REPO)
     assert logs("dropped-investigation-post") == [208] and not investigation_comments(208)
     assert len(investigation_comments(209)) == 1, "an unresolved delivery must not hide later candidates"
     run("schedule-investigations", REPO, status=1)
@@ -392,6 +391,37 @@ def test(root):
     status_updates = logs("status")
     run("schedule-investigations", REPO)
     assert logs("status") == status_updates
+
+    # Disable exactly after creation of the local receipt and before POST.
+    # The fixture injects this only into its controller's shell environment.
+    edit(lambda data: data["issues"].update({"210": issue(REPO, 210, labels=["agent:investigate"])}))
+    run("schedule-investigations", REPO, **{
+        "BASH_FUNC_touch%%": '() { command touch "$@" && command rm "$XDG_STATE_HOME/issue-dev/enabled"; }'
+    })
+    cancelled_receipt = receipt.parent.with_name("investigation-210") / receipt.name
+    assert not (state / "enabled").exists(), "the cancellation hook must run"
+    assert not cancelled_receipt.exists() and not investigation_comments(210)
+    assert logs("status") == status_updates
+    (state / "enabled").touch()
+    run("schedule-investigations", REPO)
+    assert len(investigation_comments(210)) == 1 and cancelled_receipt.is_file()
+
+    # A prefix of unchanged requests cannot monopolize the scan, even in a
+    # fresh controller process. A different repo uses its own scan position.
+    edit(lambda data: data.update(issues={str(n): issue(REPO, n, labels=["agent:investigate"])
+                                         for n in range(400, 411)}))
+    for n in range(400, 410):
+        write(root / f"comments-widget-{n}", [dict(blocked, id=3000 + n)])
+    run("schedule-investigations", REPO)
+    assert not investigation_comments(410)
+    assert (state / "jobs" / REPO / "investigations/cursor").read_text().strip() == "407"
+    other_original = model(OTHER)
+    edit(lambda data: data["issues"].update({"410": issue(OTHER, 410, labels=["agent:investigate"])}), repo=OTHER)
+    run("schedule-investigations", OTHER)
+    assert len(read(root / "comments-other-410")) == 1
+    write(model_file(OTHER), other_original)
+    run("schedule-investigations", REPO)
+    assert len(investigation_comments(410)) == 1
     assert not starts() and not logs("queued") and not (state / "worktrees").exists()
     assert not list((state / "jobs").rglob("*.event")) and model(REPO)["prs"] == original["prs"]
     write(model_file(REPO), original)

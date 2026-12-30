@@ -37,25 +37,49 @@ investigation_notice() (
   fresh=$(issue_snapshot "$number") || return 2
   [[ $fresh == "$snap" && -f $state/enabled ]] || return 0
   if [[ $existing == null ]]; then
-    (set -o noclobber; : > "$receipt") || return 2
+    # Under the Issue lock the receipt was confirmed absent. Only clear it
+    # when this process knows it never invoked the GitHub write.
+    touch -- "$receipt" || return 2
+    if [[ ! -f $state/enabled ]]; then
+      rm -- "$receipt" || return 2
+      return 0
+    fi
+    if post_issue_comment "$number" "$body"; then return 3; fi
+  elif status_write "$existing" "$body"; then
+    return 3
   fi
-  if ! status_write "$existing" "$body"; then
-    log "$repo Issue #$number: investigation status delivery unconfirmed"
-    return 4
-  fi
-  return 3
+  log "$repo Issue #$number: investigation status delivery unconfirmed"
+  return 4
 )
 
 schedule_investigations() (
-  # Bound individual controller reads/writes. Do not expose API diagnostics.
-  gh() { timeout --kill-after=1s 5s gh "$@" 2>/dev/null; }
-  local queue number rc failed=0
+  # A candidate makes at most six requests. Reserve their full allowance
+  # before starting it, so a scan deadline never leaves a creation receipt
+  # for a POST we intentionally skipped. Four configured repos get a turn
+  # within ~96 seconds of investigation preflight, not four minutes each.
+  gh() { timeout --kill-after=1s 2s gh "$@" 2>/dev/null; }
+  local queue number rc failed=0 cursor=0 ordered tmp scanned=0 deadline=$((SECONDS + 24))
+  local dir=$state/jobs/$repo/investigations
+  mkdir -p "$dir" || return 1
+  exec 7>"$dir/lock" || return 1
+  flock -n 7 || return 0
+  if [[ -f $dir/cursor ]]; then
+    read -r cursor < "$dir/cursor" && valid_number "$cursor" || return 1
+  fi
   queue=$(_issue_dev_snapshot investigation-queue '') || { log "$repo: investigation queue unavailable or incomplete"; return 1; }
-  local -a candidates
-  mapfile -t candidates < <(jq -r '.[]' <<< "$queue")
-  for number in "${candidates[@]}"; do
-    [[ -f $state/enabled ]] || break
+  ordered=$(jq -r --argjson cursor "$cursor" '(.[] | select(. > $cursor)), (.[] | select(. <= $cursor))' <<< "$queue") || return 1
+  [[ -n $ordered ]] || return 0
+  while IFS= read -r number; do
+    [[ -f $state/enabled ]] && ((scanned < 8 && SECONDS + 18 <= deadline)) || break
     valid_number "$number" || return 1
+    scanned=$((scanned + 1))
+    # Save the position before visiting, so interruption cannot monopolize
+    # the next poll. The creation receipt, not the cursor, governs retries.
+    tmp=$(mktemp "$dir/.cursor.XXXXXX") || return 1
+    if ! printf '%s\n' "$number" > "$tmp" || ! mv -T -- "$tmp" "$dir/cursor"; then
+      rm -f -- "$tmp"
+      return 1
+    fi
     rc=0
     investigation_notice || rc=$?
     case $rc in
@@ -65,6 +89,6 @@ schedule_investigations() (
       4) failed=1; break ;;
       *) log "$repo Issue #$number: investigation status deferred"; failed=1 ;;
     esac
-  done
+  done <<< "$ordered"
   return "$failed"
 )
