@@ -2,12 +2,14 @@
 import importlib.util
 import json
 import os
+import select
 import signal
 import subprocess
-from pathlib import Path
 import sys
 import tempfile
 import time
+from contextlib import suppress
+from pathlib import Path
 
 
 spec = importlib.util.spec_from_file_location("golden", Path(__file__).with_name("idd-golden.py"))
@@ -116,6 +118,36 @@ def pending_review(case, bash, go):
     assert not case.logs("merge-requests")
 
 
+def wait_for_mock_pi(output):
+    """Read the mock Pi's process IDs with a deadline, even with partial output."""
+    deadline = time.monotonic() + 25
+    pending = b""
+    while select.select([output], [], [], max(0, deadline - time.monotonic()))[0]:
+        chunk = os.read(output.fileno(), 4096)
+        if not chunk:
+            break
+        *lines, pending = (pending + chunk).split(b"\n")
+        for line in lines:
+            if line.startswith(b"MOCK PI STARTED "):
+                return tuple(map(int, line.split()[-2:]))
+        if time.monotonic() >= deadline:
+            break
+    raise AssertionError("worker did not emit the mock Pi handshake")
+
+
+def assert_repair_locks_released(case, job_lock, reconcile_lock):
+    assert job_lock.is_file() and reconcile_lock.is_file()
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            with case.hold(job_lock), case.hold(reconcile_lock):
+                return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise AssertionError("interrupted Bash repair still holds a lock") from None
+            time.sleep(0.05)
+
+
 def unfinished_repair(case, bash, go):
     repo = golden.REPO
     case.issues(golden.issue(repo, 1))
@@ -125,23 +157,38 @@ def unfinished_repair(case, bash, go):
     case.step("Bash queues repair", "detect-pr", repo, stdin=json.dumps(pr), QUEUE_ONLY="1")
     assert case.transcript[-1]["exit"] == 0
     queued, = case.logs("queued")
-    # Kill the whole worker group while the real Bash worker is inside Pi.
-    process = subprocess.Popen([bash, *queued[1:]], cwd=case.root,
-                               env=os.environ | {"HOLD_PI": "1"},
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                               start_new_session=True)
-    try:
-        deadline = time.monotonic() + 25
-        while not case.logs("pi-revisions") and process.poll() is None and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert case.logs("pi-revisions") == [case.head]
-    finally:
+    with subprocess.Popen([bash, *queued[1:]], cwd=case.root,
+                          env=os.environ | {"HOLD_PI": "1", "ISSUE_DEV_TIMEOUT": "35s"},
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          start_new_session=True) as worker:
+        pi_group, pidfds = None, []
         try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        process.wait(timeout=10)
-    job = case.state / "jobs" / repo / "issue-1"
+            pi_group, pi_pid = wait_for_mock_pi(worker.stdout)
+            assert pi_group != worker.pid
+            for pid in (pi_pid, pi_group):
+                pidfds.append(os.pidfd_open(pid))
+            assert case.logs("pi-revisions") == [case.head]
+        finally:
+            # Kill the Bash worker before Pi exits so Bash cannot record a result.
+            with suppress(ProcessLookupError):
+                os.killpg(worker.pid, signal.SIGKILL)
+            try:
+                worker.wait(timeout=5)
+            finally:
+                # GNU timeout and mock Pi are in a separate process group.
+                if pi_group is not None:
+                    with suppress(ProcessLookupError):
+                        os.killpg(pi_group, signal.SIGKILL)
+                try:
+                    for fd in pidfds:
+                        assert select.select([fd], [], [], 5)[0], "mock Pi or timeout did not exit"
+                finally:
+                    for fd in pidfds:
+                        os.close(fd)
+    assert worker.returncode == -signal.SIGKILL
+    jobs = case.state / "jobs" / repo
+    job = jobs / "issue-1"
+    assert_repair_locks_released(case, job / "lock", jobs / "pr-87/reconcile.lock")
     events = {p: p.read_bytes() for p in job.glob("repair-*.event")}
     assert len(events) == 1 and b"started" in next(iter(events.values()))
     logs = {p: p.read_bytes() for p in job.glob("*.log")}
