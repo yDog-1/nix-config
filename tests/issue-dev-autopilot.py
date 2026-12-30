@@ -15,6 +15,7 @@ from pathlib import Path
 OWNER = dict(__typename="User", login="yDog-1")
 REPO, OTHER = "yDog-1/widget", "yDog-1/other"
 WAIT_MARKER = "<!-- issue-dev:status:initial-reservation -->"
+INVESTIGATION_MARKER = "<!-- issue-dev:status:investigation -->"
 
 
 def read(path):
@@ -108,6 +109,13 @@ def gh(args):
             for key, name in [("ready", "agent:ready"), ("parents", "agent:autopilot")]:
                 node[key] = conn([dict(number=i["number"]) for i in issues.values()
                                   if i["state"] == "OPEN" and label(name) in i["labels"]["nodes"]])
+        elif query == "investigation-queue.graphql":
+            node["issues"] = conn([dict(number=i["number"]) for i in issues.values()
+                                   if label("agent:investigate") in i["labels"]["nodes"]])
+            if os.environ.get("WRONG_INVESTIGATION_REPO"):
+                node["nameWithOwner"] = OTHER
+            if os.environ.get("INCOMPLETE_INVESTIGATION_QUEUE"):
+                node["issues"]["pageInfo"]["hasNextPage"] = True
         elif query == "initial-prs.graphql":
             node["pullRequests"] = conn([pr for pr in data["prs"] if pr["state"] == "OPEN"])
             if data.get("incomplete_prs"):
@@ -143,6 +151,9 @@ def gh(args):
         stamp = "2026-01-02T00:00:00Z"
         if method == "POST":
             number = int(parts[4])
+            if body.endswith(INVESTIGATION_MARKER) and os.environ.get("DROP_INVESTIGATION_POST"):
+                log("dropped-investigation-post", number)
+                sys.exit("mock connection dropped before comment creation")
             file = Path(os.environ["MOCK_ROOT"], f"comments-{repo}-{number}")
             comments = read(file) if file.exists() else []
             existing = [c["id"] for path in file.parent.glob("comments-*") for c in read(path)]
@@ -157,6 +168,8 @@ def gh(args):
             comments = [dict(c, body=body[5:]) if c["id"] == comment["id"] else c for c in read(file)]
         write(file, comments)
         log("status", [repo, number, body])
+        if method == "POST" and body.endswith(INVESTIGATION_MARKER) and os.environ.get("LOSE_INVESTIGATION_RESPONSE"):
+            sys.exit("mock connection lost after GitHub created investigation status")
         if (method == "POST" and body.endswith(WAIT_MARKER)
                 and os.environ.get("LOSE_WAIT_POST_RESPONSE") == f"{repo}/{number}"):
             log("lost-comment-response", [repo, number, comments[-1]["id"]])
@@ -316,6 +329,104 @@ def test(root):
         assert "待機を終了" in comments[0]["body"] and "リポジトリの予約待ち" not in comments[0]["body"], comments
 
     run("detect-pr", REPO, status=2, stdin="not JSON\n")
+
+    # A separate, fail-closed investigation preflight must not dispatch or
+    # reserve an implementation slot, even for an approved autopilot child.
+    original = model(REPO)
+    def investigation_issues(data):
+        child = issue(REPO, 201, 250, labels=["agent:investigate"])
+        conflict = issue(REPO, 205, labels=["agent:investigate", "agent:ready"])
+        wrong_owner = issue(REPO, 206, labels=["agent:investigate"], author=dict(__typename="User", login="other"))
+        pending = issue(REPO, 207, labels=["agent:investigate"])
+        pending["blockedBy"] = conn([issue(REPO, 80)])
+        parent = issue(REPO, 250, labels=["agent:autopilot"])
+        parent.update(body="## Issue-dev autopilot\n```issue-dev\n- #201: repo-only\n```", subIssues=conn([child]))
+        data["issues"].update({str(i["number"]): i for i in [child, conflict, wrong_owner, pending, parent]})
+    edit(investigation_issues)
+
+    def investigation_comments(number):
+        path = root / f"comments-widget-{number}"
+        return [c for c in read(path) if c["body"].endswith(INVESTIGATION_MARKER)] if path.exists() else []
+
+    run("schedule-investigations", "yDog-1/not-allowlisted", status=2)
+    run("schedule-investigations", REPO, status=1, WRONG_INVESTIGATION_REPO="1")
+    run("schedule-investigations", REPO, status=1, INCOMPLETE_INVESTIGATION_QUEUE="1")
+    run("verify-autopilot", REPO, "250", "201", status=1)
+    run("detect", "issue", REPO, "205")
+    run("run", "issue", REPO, "205")
+    assert not logs("status")
+    run("schedule-investigations", REPO, status=1, LOSE_INVESTIGATION_RESPONSE="1")
+    blocked, = investigation_comments(201)
+    assert "sandbox-unavailable" in blocked["body"] and "完了" not in blocked["body"]
+    run("schedule-investigations", REPO)
+    assert investigation_comments(201) == [blocked]
+    conflict, = investigation_comments(205)
+    assert "label-conflict" in conflict["body"] and not investigation_comments(206)
+    run("schedule-investigations", REPO)
+    pending, = investigation_comments(207)
+    assert "前提Issueの確認待ち" in pending["body"]
+    edit(lambda data: data["issues"]["207"].update(blockedBy=conn([])))
+    run("schedule-investigations", REPO)
+    unblocked, = investigation_comments(207)
+    assert unblocked["id"] == pending["id"] and "sandbox-unavailable" in unblocked["body"]
+    edit(lambda data: data["issues"].update({str(n): issue(REPO, n, labels=["agent:investigate"]) for n in [208, 209]}))
+    run("schedule-investigations", REPO, status=1, DROP_INVESTIGATION_POST="1")
+    assert not investigation_comments(209), "a failed POST still consumes this poll's write budget"
+    run("schedule-investigations", REPO)
+    assert logs("dropped-investigation-post") == [208] and not investigation_comments(208)
+    assert len(investigation_comments(209)) == 1, "an unresolved delivery must not hide later candidates"
+    run("schedule-investigations", REPO, status=1)
+    assert not investigation_comments(208)
+
+    # With independent proof that the original POST never created a comment,
+    # the operator can supply the status marker on the same Issue. Adopt its
+    # ID and update it without removing the receipt or making another POST.
+    receipt = state / "jobs" / REPO / "investigation-208" / "create-attempted"
+    assert receipt.is_file()
+    placeholder = dict(blocked, id=2008, body=f"Investigation status recovery\n\n{INVESTIGATION_MARKER}")
+    write(root / "comments-widget-208", [placeholder])
+    run("schedule-investigations", REPO)
+    recovered, = investigation_comments(208)
+    assert recovered["id"] == 2008 and recovered["body"] == blocked["body"] and receipt.is_file()
+    status_updates = logs("status")
+    run("schedule-investigations", REPO)
+    assert logs("status") == status_updates
+
+    # Disable exactly after creation of the local receipt and before POST.
+    # The fixture injects this only into its controller's shell environment.
+    edit(lambda data: data["issues"].update({"210": issue(REPO, 210, labels=["agent:investigate"])}))
+    run("schedule-investigations", REPO, **{
+        "BASH_FUNC_touch%%": '() { command touch "$@" && command rm "$XDG_STATE_HOME/issue-dev/enabled"; }'
+    })
+    cancelled_receipt = receipt.parent.with_name("investigation-210") / receipt.name
+    assert not (state / "enabled").exists(), "the cancellation hook must run"
+    assert not cancelled_receipt.exists() and not investigation_comments(210)
+    assert logs("status") == status_updates
+    (state / "enabled").touch()
+    run("schedule-investigations", REPO)
+    assert len(investigation_comments(210)) == 1 and cancelled_receipt.is_file()
+
+    # A prefix of unchanged requests cannot monopolize the scan, even in a
+    # fresh controller process. A different repo uses its own scan position.
+    edit(lambda data: data.update(issues={str(n): issue(REPO, n, labels=["agent:investigate"])
+                                         for n in range(400, 411)}))
+    for n in range(400, 410):
+        write(root / f"comments-widget-{n}", [dict(blocked, id=3000 + n)])
+    run("schedule-investigations", REPO)
+    assert not investigation_comments(410)
+    assert (state / "jobs" / REPO / "investigations/cursor").read_text().strip() == "407"
+    other_original = model(OTHER)
+    edit(lambda data: data["issues"].update({"410": issue(OTHER, 410, labels=["agent:investigate"])}), repo=OTHER)
+    run("schedule-investigations", OTHER)
+    assert len(read(root / "comments-other-410")) == 1
+    write(model_file(OTHER), other_original)
+    run("schedule-investigations", REPO)
+    assert len(investigation_comments(410)) == 1
+    assert not starts() and not logs("queued") and not (state / "worktrees").exists()
+    assert not list((state / "jobs").rglob("*.event")) and model(REPO)["prs"] == original["prs"]
+    write(model_file(REPO), original)
+    # The existing implementation scenarios below continue with the same
+    # state directories, including the investigation status receipts.
 
     # Exercise the literal copyable Markdown example, including formatting
     # inserted by the documentation formatter, through the normal scheduler.

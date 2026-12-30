@@ -58,6 +58,9 @@
     for repo in ${lib.escapeShellArgs repos}; do
       ${lib.getExe runner} reap "$repo" || rc=1
     done
+    for repo in ${lib.escapeShellArgs repos}; do
+      ${lib.getExe runner} schedule-investigations "$repo" || rc=1
+    done
     exit "$rc"
   '';
   openPRs = "${issueDevPackage}/share/issue-dev/open-prs.graphql";
