@@ -124,8 +124,12 @@ class Case:
         return state
 
     def step(self, name, *args, stdin="", diagnostics=False, **env):
-        result = subprocess.run([self.package, *args], env=os.environ | env, input=stdin, timeout=35,
+        result = subprocess.run([self.package, *args], cwd=self.root, env=os.environ | env, input=stdin, timeout=35,
                                 capture_output=True, text=True)
+        for boundary in ("unexpected-gh", "unexpected-git"):
+            unexpected = self.logs(boundary)
+            if unexpected:
+                raise AssertionError((name, boundary, unexpected))
         row = {"step": name, "exit": result.returncode}
         if result.stdout and args[0] not in {"run", "schedule-initial", "detect-pr"}:
             row["stdout"] = self.normalize(result.stdout)
@@ -154,17 +158,15 @@ class Case:
             index = argv.index("--name") + 1
             argv[index] = re.sub(r"^id-[0-9a-f]{24}$", "$WORKER", argv[index])
             row.setdefault("core", []).append([self.normalize(arg) for arg in argv])
-        for argv, session in zip(self.delta("pi-argv"), self.delta("sessions"), strict=True):
-            row.setdefault("starts", []).append({"argv": [self.normalize(arg) for arg in argv],
-                                                 "cwd": self.normalize(session[2])})
+        for start in self.delta("pi-invocations"):
+            row.setdefault("starts", []).append(dict(argv=[self.normalize(arg) for arg in start["argv"]],
+                                                      cwd=self.normalize(start["cwd"]), head=self.normalize(start["head"])))
         state = self.durable_state()
         changed = {k: state.get(k) for k in sorted(state.keys() | self.previous.keys())
                    if state.get(k) != self.previous.get(k)}
         self.previous = state
         if changed:
             row["state changes"] = changed
-        assert not self.logs("unexpected-gh") and not self.logs("unexpected-git"), row
-        assert not self.logs("writes") or all(log[0] in {"POST", "PATCH"} for log in self.logs("writes")), row
         self.transcript.append(row)
 
     def pr(self, *, number=87, draft=False, ci="SUCCESS", author=OWNER):

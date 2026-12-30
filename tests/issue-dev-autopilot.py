@@ -3,6 +3,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import select
 import shutil
 import signal
@@ -89,10 +90,38 @@ def merge_receipts(repo, number):
     return [read(path) for path in sorted(job.glob("*.event.merge"))]
 
 
+def check_graphql_args(args, query, fields):
+    # Validate flags and fields as well as the recognized query name. In
+    # particular, never interpret a request with an added method as a read.
+    if query == "pr.graphql" and args[-1] == "--include":
+        args = args[:-1]
+    expected = {"query": "-F"}
+    assert fields["query"].startswith("@/"), fields
+    if query == "issue-abandon-command.graphql":
+        expected.update(id="-F")
+        assert fields["id"], fields
+    else:
+        expected.update(owner="-f", name="-f")
+        assert f'{fields["owner"]}/{fields["name"]}' in {REPO, OTHER}, fields
+        if query not in {"initial-queue.graphql", "initial-prs.graphql", "investigation-queue.graphql"}:
+            expected.update(number="-F")
+            assert re.fullmatch(r"[1-9][0-9]{0,9}", fields["number"]), fields
+        if query in {"issue.graphql", "issue-abandon.graphql"}:
+            expected.update(head="-f")
+            assert fields["head"] == f'issue-dev/issue-{fields["number"]}', fields
+    assert fields.keys() == expected.keys(), args
+    assert len(args) == 2 * len(expected) and all(
+        expected[value.split("=", 1)[0]] == flag for flag, value in zip(args[::2], args[1::2], strict=True)
+    ), args
+
+
 def gh(args):
+    golden = os.environ.get("GOLDEN_FIXTURE")
     if args[:2] == ["api", "graphql"]:
         fields = dict(arg.split("=", 1) for arg in args[2:] if "=" in arg)
         query = Path(fields["query"]).name
+        if golden:
+            check_graphql_args(args[2:], query, fields)
         if query == "issue-abandon-command.graphql":
             node = None
             for path in Path(os.environ["MOCK_ROOT"]).glob("comments-*"):
@@ -156,13 +185,13 @@ def gh(args):
                 print(json.dumps({"errors": [{"message": "mock unavailable"}]}))
                 return
         else:
-            if os.environ.get("GOLDEN_FIXTURE"):
-                log("unexpected-gh", args)
             raise AssertionError(args)
         print(json.dumps(dict(data=dict(repository=node))))
     elif args == ["api", "user", "--jq", ".login"]:
         print("yDog-1")
     elif args[:3] == ["api", "--paginate", "--slurp"]:
+        if golden:
+            assert len(args) == 4 and re.fullmatch(r"repos/yDog-1/(widget|other)/issues/[1-9][0-9]*/comments", args[-1]), args
         parts = args[-1].split("/")
         file = Path(os.environ["MOCK_ROOT"], f"comments-{parts[2]}-{parts[4]}")
         print(json.dumps([read(file) if file.exists() else []]))
@@ -171,10 +200,10 @@ def gh(args):
         outcome = os.environ.get("MERGE_RESPONSE")
         endpoint = os.environ.get("MERGE_ENDPOINT", "")
         sha = os.environ.get("MERGE_SHA", "")
-        if (outcome not in {"confirmed", "ambiguous"}
-                or args[3:] != [endpoint, "-f", f"sha={sha}", "-f", "merge_method=squash"]):
-            log("unexpected-gh", args)
-            sys.exit(2)
+        assert outcome in {"confirmed", "ambiguous"}, args
+        assert re.fullmatch(r"repos/yDog-1/(widget|other)/pulls/[1-9][0-9]*/merge", endpoint), args
+        assert re.fullmatch(r"[0-9a-f]{40}", sha), args
+        assert args[3:] == [endpoint, "-f", f"sha={sha}", "-f", "merge_method=squash"], args
         _, owner, repo, _, number, _ = endpoint.split("/")
         receipts = [[receipt["status"], receipt["head"]] for receipt in merge_receipts(f"{owner}/{repo}", number)]
         log("merge-requests", dict(args=args[2:], receipts=receipts))
@@ -182,13 +211,15 @@ def gh(args):
             sys.exit("mock connection lost after merge request")
         print('{"merged":true}')
     elif args[:2] == ["api", "--method"]:
-        method, endpoint, _, body = args[2:]
+        method, endpoint, flag, body = args[2:]
+        if golden:
+            assert flag == "-f" and body.startswith("body="), args
+            tail = {"POST": r"[1-9][0-9]*/comments", "PATCH": r"comments/[1-9][0-9]*"}[method]
+            assert re.fullmatch(r"repos/yDog-1/(widget|other)/issues/" + tail, endpoint), args
+            log("writes", [method, endpoint, body.removeprefix("body=")])
         parts = endpoint.split("/")
         repo = parts[2]
         stamp = "2026-01-02T00:00:00Z"
-        if os.environ.get("GOLDEN_FIXTURE"):
-            log("writes", [method, endpoint, body.removeprefix("body=")])
-            assert method in {"POST", "PATCH"} and parts[:2] == ["repos", "yDog-1"] and parts[3] == "issues"
         if method == "POST":
             number = int(parts[4])
             if body.endswith(INVESTIGATION_MARKER) and os.environ.get("DROP_INVESTIGATION_POST"):
@@ -215,14 +246,20 @@ def gh(args):
             log("lost-comment-response", [repo, number, comments[-1]["id"]])
             sys.exit("mock connection lost after GitHub created the comment")
     else:
-        if os.environ.get("GOLDEN_FIXTURE"):
-            log("unexpected-gh", args)
         raise AssertionError(args)
 
 
 def mock(name, args):
     if name == "gh":
-        gh(args)
+        try:
+            gh(args)
+        except Exception:
+            # Record parser errors and unknown operations even if the caller
+            # suppresses stderr and ignores the return code. Scripted API
+            # failures use SystemExit and do not go through this path.
+            if os.environ.get("GOLDEN_FIXTURE"):
+                log("unexpected-gh", args)
+            raise
     elif name == "ghq":
         assert args == ["root"]
         print(Path(os.environ["MOCK_ROOT"], "ghq"))
@@ -256,7 +293,8 @@ def mock(name, args):
             _, _, repo, _, number, *_ = prompt.split()
         number = int(number.removeprefix("#"))
         if os.environ.get("GOLDEN_FIXTURE"):
-            log("pi-argv", args)
+            head = sp.check_output(["git", "rev-parse", "--verify", "HEAD"], text=True).strip()
+            log("pi-invocations", dict(argv=args, cwd=os.getcwd(), head=head))
         log("starts", [repo, number, prompt])
         log("sessions", [args[args.index("--session-dir") + 1], args[args.index("--session-id") + 1], os.getcwd()])
         if os.environ.get("HOLD_PI"):
