@@ -62,15 +62,22 @@ home-manager switch --flake ".#${USER}"
 
 ## dotfiles
 
-既存の設定ファイルがある場合は、先にバックアップしてからlayatを適用します。
+既存の設定ファイルがある場合は、先にバックアップします。リンク元として使い続けるチェックアウトを選び、ドライランで確認してから明示的に適用します。
 
 ```bash
-nix develop --command layat apply ydog-1
+# リポジトリのルートから
+bash layat/apply.sh --dry-run
+bash layat/apply.sh --apply
+
+# 別のディレクトリから、リンク元を明示する例
+bash /path/to/nix-config/layat/apply.sh --apply --checkout "/path/to/another clone"
 ```
+
+`--checkout`にはGit作業ツリーのルートを指定します（シンボリックリンクやlinked worktreeも可）。省略時はカレントディレクトリではなく、スクリプトの実体がある作業ツリーを使います。選んだ作業ツリーからmanifestを評価・ビルドし、通常ファイルへのライブリンクを`$HOME`に配置します。リンク元のファイルを編集すると再ビルドなしで反映されます。NixOS、Home Manager、`nh`の設定は変更しません。
 
 `layat/ydog-1/files/`以下の通常ファイルを、ホームディレクトリと同じ相対パスへ自動配置します（`default.nix`とシンボリックリンクは対象外）。新しいファイルは`git add`で追跡対象に加え、上記のコマンドを再実行してください。配布定義への個別追加は不要です。
 
-旧構成から更新する場合も、マージ後に`$HOME/nix-config`からこのコマンドを再実行し、リンク先を`layat/ydog-1/files/`へ更新します。worktreeでのレビュー中は適用せず、ビルドによる確認に留めます。
+旧構成から更新する場合も、残しておくチェックアウトを選んで同じ手順で適用します。従来の`layat apply ydog-1`が参照するpure manifestはビルド検証専用で、適用はpreflightで失敗します。レビュー用の一時worktreeはホームのリンク元にせず、ビルドによる確認に留めます。
 
 GTKブックマーク（`~/.config/gtk-3.0/bookmarks`）は`method = "copy"`で初回のみ配置し、以後の編集は保持します。既存ファイルは上書きせずスキップするため、読み取り専用の場合は`chmod u+w ~/.config/gtk-3.0/bookmarks`で書き込みを許可してください。`--recopy`は編集内容を上書きし、`layat reset`はコピー先も削除するため注意してください。
 
@@ -109,4 +116,6 @@ sheldon-sync --update
 ```bash
 nix flake check --print-build-logs
 nix build --no-link .#layat.x86_64-linux.ydog-1
+# コミット済みのHEADを一時クローン・一時HOMEで適用テスト
+bash tests/layat-checkout.sh
 ```

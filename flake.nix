@@ -101,9 +101,7 @@
       };
     };
     cfg = configurations.ydog-1;
-    layatProfiles = {
-      ydog-1.homeDirectory = cfg.homeDirectory;
-    };
+    mkLayatManifest = import ./layat {inherit inputs pkgs;};
     flakePath = "${cfg.homeDirectory}/nix-config";
     inherit (cfg) system;
     pkgs = import nixpkgs {
@@ -134,16 +132,11 @@
       layat = inputs.layat.packages.${system}.layat;
     };
 
-    layat.${system} =
-      builtins.mapAttrs (_: entries:
-        inputs.layat.lib.mkManifest {
-          inherit pkgs entries;
-          root = inputs.layat.lib.homeRoot;
-        })
-      (import ./layat {
-        inherit flakePath inputs pkgs;
-        profiles = layatProfiles;
-      });
+    lib = {inherit mkLayatManifest;};
+
+    # Keep the pure build exercising live-link manifest generation, but make
+    # layat's source preflight reject it before any files can be placed.
+    layat.${system}.ydog-1 = mkLayatManifest "/dev/null/layat-validation-only";
 
     devShells.${system}.default = import ./nix/devshell.nix {
       inherit inputs pkgs self system;

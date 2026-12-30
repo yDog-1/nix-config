@@ -1,8 +1,7 @@
 {
-  flakePath,
+  checkoutRoot,
   inputs,
   pkgs,
-  ...
 }: let
   inherit (pkgs) lib;
 
@@ -16,8 +15,8 @@
       name = lib.removePrefix "${toString ./files}/" (toString file);
     in {
       inherit name;
-      # Keep dotfiles outside the Nix store so they survive garbage collection.
-      value.src = inputs.layat.lib.mkOutOfStoreSymlink "${flakePath}/layat/ydog-1/files/${name}";
+      # The evaluated fileset supplies the names; the editable worktree supplies the live content.
+      value.src = inputs.layat.lib.mkOutOfStoreSymlink "${checkoutRoot}/layat/ydog-1/files/${name}";
     })
     files);
 in
