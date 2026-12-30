@@ -1,9 +1,13 @@
 """Exercise Bash/Go handoffs on disposable state with the golden API fixtures."""
 import importlib.util
+import json
 import os
+import signal
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
+import time
 
 
 spec = importlib.util.spec_from_file_location("golden", Path(__file__).with_name("idd-golden.py"))
@@ -67,11 +71,125 @@ def lost_delivery(case, bash, go):
     assert not case.logs("pi-invocations")
 
 
+def pending_review(case, bash, go):
+    repo = golden.REPO
+    case.issues(golden.issue(repo, 1))
+    case.seed_pr_branch()
+    pr = case.pr()
+    case.edit(lambda d: d.update(prs=[pr]))
+    case.step("Bash queues review", "detect-pr", repo, stdin=json.dumps(pr), QUEUE_ONLY="1")
+    assert case.transcript[-1]["exit"] == 0
+    queued, = case.logs("queued")
+
+    # Fail only the result comment, after Bash has persisted its result.
+    gh = case.root / "bin/gh"
+    original = gh.read_text()
+    gh.write_text(original.replace("exec ",
+        "if [[ $* == *issue-dev:review-result:* ]]; then exit 1; fi\nexec ", 1))
+    case.step("Bash stages an undelivered review", *queued[1:],
+              PI_RESULT=f"REVIEW-RESULT {case.head} NO-FINDINGS")
+    gh.write_text(original)
+    assert case.transcript[-1]["exit"] == 0
+    pending = case.state / "jobs" / repo / "pr-87" / "review-result.pending"
+    saved = json.loads(pending.read_text())
+    assert saved["head"] == case.head and saved["baseOid"] == case.base
+    assert saved["base"] == "main" and saved["headRef"] == "issue-dev/issue-1"
+    assert saved["attempts"] == 1 and "issue-dev:review-result:" in saved["body"]
+    event = pending.parent / (saved["event"] + ".event")
+    history = event.read_bytes()
+    assert history.split() == [b"1", b"done", b"result", case.head.encode()]
+    logs = {p: p.read_bytes() for p in pending.parent.glob("*.log")}
+    assert logs and len(case.logs("pi-invocations")) == 1
+    assert not any("issue-dev:review-result:" in row[2] for row in case.logs("status"))
+
+    switch(case, go)
+    case.step("Go delivers Bash review", "detect-pr", repo, stdin=json.dumps(pr))
+    assert case.transcript[-1]["exit"] == 0 and not pending.exists()
+    assert event.read_bytes() == history
+    assert all(p.read_bytes() == content for p, content in logs.items())
+    results = [row for row in case.logs("status") if "issue-dev:review-result:" in row[2]]
+    assert len(results) == 1 and case.head in results[0][2]
+    case.step("Go does not replay review", "detect-pr", repo, stdin=json.dumps(pr))
+    assert case.transcript[-1]["exit"] == 0
+    assert len(case.logs("pi-invocations")) == 1
+    assert [row for row in case.logs("status") if "issue-dev:review-result:" in row[2]] == results
+    assert not case.logs("merge-requests")
+
+
+def unfinished_repair(case, bash, go):
+    repo = golden.REPO
+    case.issues(golden.issue(repo, 1))
+    case.seed_pr_branch()
+    pr = case.pr(ci="FAILURE")
+    case.edit(lambda d: d.update(prs=[pr]))
+    case.step("Bash queues repair", "detect-pr", repo, stdin=json.dumps(pr), QUEUE_ONLY="1")
+    assert case.transcript[-1]["exit"] == 0
+    queued, = case.logs("queued")
+    # Kill the whole worker group while the real Bash worker is inside Pi.
+    process = subprocess.Popen([bash, *queued[1:]], cwd=case.root,
+                               env=os.environ | {"HOLD_PI": "1"},
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               start_new_session=True)
+    try:
+        deadline = time.monotonic() + 25
+        while not case.logs("pi-revisions") and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert case.logs("pi-revisions") == [case.head]
+    finally:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait(timeout=10)
+    job = case.state / "jobs" / repo / "issue-1"
+    events = {p: p.read_bytes() for p in job.glob("repair-*.event")}
+    assert len(events) == 1 and b"started" in next(iter(events.values()))
+    logs = {p: p.read_bytes() for p in job.glob("*.log")}
+    assert logs
+    switch(case, go)
+    case.step("Go reconciles unfinished Bash repair", "detect-pr", repo, stdin=json.dumps(pr))
+    case.step("Go does not restart repair", "detect-pr", repo, stdin=json.dumps(pr))
+    assert all(row["exit"] == 0 for row in case.transcript[-2:])
+    assert len(case.logs("pi-invocations")) == 1 and len(case.logs("queued")) == 1
+    assert all(p.read_bytes() == content for p, content in events.items())
+    assert all(p.read_bytes() == content for p, content in logs.items())
+
+
+def uncertain_merge(case, bash, go):
+    repo = golden.REPO
+    case.issues(golden.issue(repo, 1))
+    case.seed_pr_branch()
+    (case.state / "merge-enabled").touch()
+    pr = dict(case.pr(number=90), reviewDecision="APPROVED")
+    case.edit(lambda d: d.update(prs=[pr]))
+    env = dict(PI_RESULT=f"MERGE {case.head}", MERGE_RESPONSE="ambiguous",
+               MERGE_ENDPOINT=f"repos/{repo}/pulls/90/merge", MERGE_SHA=case.head)
+    case.step("Bash loses merge response", "detect-pr", repo, stdin=json.dumps(pr), **env)
+    assert case.transcript[-1]["exit"] == 0
+    requests = case.logs("merge-requests")
+    assert len(requests) == 1 and ["sent", case.head] in requests[0]["receipts"]
+    receipts = {p: p.read_bytes() for p in (case.state / "jobs" / repo / "pr-90").glob("*.merge")}
+    assert len(receipts) == 1
+    events = {p: p.read_bytes() for p in (case.state / "jobs" / repo / "pr-90").glob("*.event")}
+    assert events
+    logs = {p: p.read_bytes() for p in (case.state / "jobs" / repo / "pr-90").glob("*.log")}
+    assert logs
+    starts = case.logs("pi-invocations")
+    assert len(starts) == 1
+    switch(case, go)
+    for name in ("Go reconciles uncertain merge", "Go does not retry merge"):
+        case.step(name, "detect-pr", repo, stdin=json.dumps(pr), **env)
+        assert case.transcript[-1]["exit"] == 0
+    assert case.logs("merge-requests") == requests and case.logs("pi-invocations") == starts
+    assert all(p.read_bytes() == content for p, content in (receipts | events).items())
+    assert all(p.read_bytes().startswith(content) for p, content in logs.items())
+
+
 def main():
     bash, go = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
     path = os.environ["PATH"]
     with tempfile.TemporaryDirectory() as scratch:
-        for check in (initial, handoff, lost_delivery):
+        for check in (initial, handoff, lost_delivery, pending_review, unfinished_repair, uncertain_merge):
             root = Path(scratch) / check.__name__
             root.mkdir()
             check(golden.Case(root, bash, path), bash, go)
