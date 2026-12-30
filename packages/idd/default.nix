@@ -1,28 +1,43 @@
 {
   lib,
-  runCommand,
+  buildGoModule,
   bash,
   coreutils,
   gnugrep,
   jq,
   python3,
   util-linux,
+  git,
 }:
-runCommand "idd" {
+buildGoModule {
+  pname = "idd";
+  version = "0.1.0";
+  src = ./go;
+  vendorHash = null;
+  subPackages = ["cmd/issue-dev"];
+  nativeCheckInputs = [bash git util-linux];
+  checkPhase = ''
+    runHook preCheck
+    go test ./...
+    runHook postCheck
+  '';
+  postInstall = ''
+    data="$out/share/issue-dev"
+    mkdir -p "$data"
+    cp --no-preserve=mode ${./runtime}/*.graphql \
+      ${./runtime}/{github.jq,github.sh,ci-infra.sh,go-adapter.sh,initial-abandon.sh,status.sh,repairs.sh,repair-policy.py,start-pi.py} "$data/"
+    for query in pr open-prs; do
+      cat ${./runtime}/"$query.graphql" ${./runtime}/pr-fields.graphql > "$data/$query.graphql"
+    done
+    mv "$out/bin/issue-dev" "$out/bin/.issue-dev-go"
+    cat > "$out/bin/issue-dev" <<EOF
+    #!${lib.getExe bash}
+    export PATH=${lib.makeBinPath [bash coreutils gnugrep jq python3 util-linux]}:"\$PATH"
+    unset GH_TOKEN GITHUB_TOKEN GH_REPO GH_DEBUG
+    export ISSUE_DEV_LAUNCHER="\''${ISSUE_DEV_LAUNCHER:-\$0}"
+    exec "$out/bin/.issue-dev-go" "\$@"
+    EOF
+    chmod +x "$out/bin/issue-dev"
+  '';
   meta.mainProgram = "issue-dev";
-} ''
-  data="$out/share/issue-dev"
-  mkdir -p "$out/bin" "$data"
-  cp --no-preserve=mode ${./runtime}/* "$data/"
-  for query in pr open-prs; do
-    cat ${./runtime}/"$query.graphql" ${./runtime}/pr-fields.graphql > "$data/$query.graphql"
-  done
-  cat > "$out/bin/issue-dev" <<EOF
-  #!${lib.getExe bash}
-  export PATH=${lib.makeBinPath [coreutils gnugrep jq python3 util-linux]}:"\$PATH"
-  unset GH_TOKEN GITHUB_TOKEN GH_REPO GH_DEBUG
-  export ISSUE_DEV_LAUNCHER="\''${ISSUE_DEV_LAUNCHER:-\$0}"
-  exec ${lib.getExe bash} "$data/issue-dev.sh" "\$@"
-  EOF
-  chmod +x "$out/bin/issue-dev"
-''
+}
