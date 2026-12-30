@@ -43,7 +43,7 @@ def issue($base):
   | (.author | owner) as $owned
   | ($labels | index("agent:autopilot") != null) as $autopilot
   | {eligible: (.state == "OPEN" and $owned and ($autopilot | not) and ($labels | index("agent:ready") != null)),
-     owned: $owned, open: (.state == "OPEN"), issueId: .id,
+     owned: $owned, open: (.state == "OPEN"), stateReason: .stateReason, issueId: .id,
      leaf: (.subIssues.totalCount == 0 and ($autopilot | not)),
      parent: (if (.parent.repository.nameWithOwner | same_repo) then (.parent | {id,number}) else null end),
      base: $base, hasPR: (($linked | any(active_pr)) or ($branch | any(active_pr))),

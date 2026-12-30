@@ -1,0 +1,20 @@
+query ($id: ID!) {
+  node(id: $id) {
+    __typename
+    ... on IssueComment {
+      id
+      body
+      createdAt
+      lastEditedAt
+      includesCreatedEdit
+      isMinimized
+      author {
+        __typename
+        login
+      }
+      issue {
+        id
+      }
+    }
+  }
+}

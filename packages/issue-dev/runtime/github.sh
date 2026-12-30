@@ -163,11 +163,99 @@ issue_candidate_number() {
   ' 2>/dev/null
 }
 
+_issue_dev_dependency_report() {
+  python3 - "$repo" "${state:-}" "${config_dir:-}" 3<<< "$1" <<'PY'
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+
+@contextmanager
+def directory(path, parent=None, *, listing=False, missing_ok=False):
+    flags = os.O_DIRECTORY | (os.O_RDONLY if listing else os.O_PATH)
+    if parent is not None:
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags, dir_fd=parent)
+    except FileNotFoundError:
+        if not missing_ok:
+            raise
+        yield None
+    else:
+        try:
+            yield fd
+        finally:
+            os.close(fd)
+
+
+def matching_names(fd, wanted):
+    return [name for name in os.listdir(fd) if name.isascii() and name.lower() == wanted]
+
+
+def marker_absent(state, repository, number):
+    # The allowlist can change casing without moving older job records. List
+    # only the owner/repo namespaces, and check the exact issue in each match.
+    owner, name = repository.split("/")
+    try:
+        with directory(state, missing_ok=True) as root:
+            if root is None:
+                return True
+            with directory("jobs", root, listing=True, missing_ok=True) as jobs:
+                if jobs is None:
+                    return True
+                for owner_name in matching_names(jobs, owner):
+                    with directory(owner_name, jobs, listing=True) as owner_dir:
+                        for repo_name in matching_names(owner_dir, name):
+                            with directory(repo_name, owner_dir) as repo_dir:
+                                with directory(f"issue-{number}", repo_dir, missing_ok=True) as issue:
+                                    if issue is None:
+                                        continue
+                                    try:
+                                        os.lstat("initial-abandoned", dir_fd=issue)
+                                    except FileNotFoundError:
+                                        continue
+                                    return False
+    except OSError:
+        return False
+    return True
+
+
+repo, state, config = sys.argv[1:]
+with os.fdopen(3) as snapshot:
+    report = json.load(snapshot)
+candidates = report.pop("candidates")
+if state:
+    managed = re.compile(r"ydog-1/[a-z0-9_][a-z0-9_.-]*", re.ASCII | re.IGNORECASE)
+    candidates = [(ref.lower(), number, url) for ref, number, url in candidates if managed.fullmatch(ref)]
+    repos = {repo} if not config else set()
+    allowlist_read = True
+    if config and candidates:
+        try:
+            allowlist = Path(config) / "repos"
+            if not allowlist.is_file():
+                raise OSError("repository allowlist is not a regular file")
+            repos.update(allowlist.read_bytes().decode("ascii").split("\n"))
+        except (OSError, UnicodeError):
+            allowlist_read = False
+    for ref, number, url in candidates:
+        configured = any(managed.fullmatch(name) and name.lower() == ref for name in repos)
+        if (not allowlist_read or (ref == repo.lower() and not configured)
+                or (configured and not marker_absent(state, ref, number))):
+            report["links"].append(url)
+report["links"] = sorted(set(report["links"]))
+report["ready"] = report["complete"] and not report["links"]
+print(json.dumps(report, separators=(",", ":")))
+PY
+}
+
 issue_dependencies() {
-  local response
+  local response normalized
   response=$(gh api graphql -F "query=@$runtime_dir/issue-dependencies.graphql" \
     -f "owner=${repo%%/*}" -f "name=${repo#*/}" -F "number=$1") || return
-  jq -ces --arg repo "$repo" --arg number "$1" '
+  normalized=$(jq -ces --arg repo "$repo" --arg number "$1" '
     def text: type == "string" and length > 0;
     def reference:
       (.repository.nameWithOwner | type == "string" and test("\\A[A-Za-z0-9-]+/[A-Za-z0-9_.-]+\\z"))
@@ -193,9 +281,11 @@ issue_dependencies() {
           and (unique_by(.id) | length) == length
           and (unique_by([.repository.id, .number]) | length) == length
           and (unique_by(.url | ascii_downcase) | length) == length)) as $complete
-    | {ready: ($complete and all($refs[]; completed)), complete: $complete,
-       links: [$refs[] | select(($complete and completed) | not) | .url] | unique}
-  ' <<< "$response"
+    | {complete: $complete,
+       links: [$refs[] | select(($complete and completed) | not) | .url],
+       candidates: [select($complete) | $refs[] | select(completed) | [.repository.nameWithOwner, (.number | floor), .url]]}
+  ' <<< "$response") || return
+  _issue_dev_dependency_report "$normalized"
 } 2>/dev/null
 
 issue_comments() {

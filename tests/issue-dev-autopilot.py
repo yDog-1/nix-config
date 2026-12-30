@@ -9,10 +9,12 @@ import signal
 import subprocess as sp
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 OWNER = dict(__typename="User", login="yDog-1")
 REPO, OTHER = "yDog-1/widget", "yDog-1/other"
+WAIT_MARKER = "<!-- issue-dev:status:initial-reservation -->"
 
 
 def read(path):
@@ -36,6 +38,7 @@ def label(name):
 def issue(repo, number, parent=None, *, labels=(), state="OPEN", author=OWNER):
     return dict(id=f"{repo}-{number}", number=number, state=state,
                 stateReason="COMPLETED" if state == "CLOSED" else None,
+                closedAt="2026-01-01T00:00:00Z" if state == "CLOSED" else None,
                 author=author, repository=dict(nameWithOwner=repo, id=repo),
                 url=f"https://github.com/{repo}/issues/{number}",
                 parent=dict(id=f"{repo}-{parent}", number=parent, repository=dict(nameWithOwner=repo)) if parent else None,
@@ -63,13 +66,13 @@ def change_pr(repo, number, state, *, close=False, linked=True, closed_at="2026-
     data = model(repo)
     pr = dict(number=number + 100, state=state, author=OWNER, baseRefName="main",
               headRefName=f"issue-dev/issue-{number}", headRepository=dict(nameWithOwner=repo), isDraft=True,
-              closedAt=closed_at if state == "CLOSED" else None)
+              closedAt=closed_at if state == "CLOSED" else None, headRefOid=f"{number:040x}")
     data["prs"] = [p for p in data["prs"] if p["number"] != pr["number"]] + [pr]
     target = data["issues"][str(number)]
     target["closedByPullRequestsReferences"] = conn([
         dict(number=pr["number"], state=state, repository=dict(nameWithOwner=repo))] if linked else [])
     if close:
-        target.update(state="CLOSED", stateReason="COMPLETED")
+        target.update(state="CLOSED", stateReason="COMPLETED", closedAt=closed_at)
     if number == 1 and close:
         data["issues"]["2"]["blockedBy"] = conn([target])
     write(model_file(repo), data)
@@ -84,6 +87,18 @@ def gh(args):
     if args[:2] == ["api", "graphql"]:
         fields = dict(arg.split("=", 1) for arg in args[2:] if "=" in arg)
         query = Path(fields["query"]).name
+        if query == "issue-abandon-command.graphql":
+            node = None
+            for path in Path(os.environ["MOCK_ROOT"]).glob("comments-*"):
+                _, widget, number = path.name.split("-")
+                for comment in read(path):
+                    if comment.get("node_id") == fields["id"]:
+                        node = dict(__typename="IssueComment", id=comment["node_id"], body=comment["body"],
+                                    createdAt=comment["created_at"], lastEditedAt=None, includesCreatedEdit=False,
+                                    isMinimized=comment.get("minimized", False), author=OWNER,
+                                    issue=dict(id=f"yDog-1/{widget}-{number}"))
+            print(json.dumps(dict(data=dict(node=node))))
+            return
         repo = f'{fields["owner"]}/{fields["name"]}'
         data = model(repo)
         issues = data["issues"]
@@ -97,7 +112,7 @@ def gh(args):
             node["pullRequests"] = conn([pr for pr in data["prs"] if pr["state"] == "OPEN"])
             if data.get("incomplete_prs"):
                 node["pullRequests"]["pageInfo"]["hasNextPage"] = True
-        elif query in {"autopilot-parent.graphql", "issue.graphql", "issue-dependencies.graphql"}:
+        elif query in {"autopilot-parent.graphql", "issue.graphql", "issue-dependencies.graphql", "issue-abandon.graphql"}:
             mutation = os.environ.get("CHECKOUT_RACE")
             tree = Path(os.environ["XDG_STATE_HOME"], "issue-dev", "worktrees", repo, "issue-1", ".git")
             if mutation and tree.exists():
@@ -107,8 +122,11 @@ def gh(args):
                     issues["1"]["blockedBy"] = conn([issue(repo, 80)])
                 write(model_file(repo), data)
             node["issue"] = issues.get(number)
-            if query == "issue.graphql":
+            if query in {"issue.graphql", "issue-abandon.graphql"}:
                 node["branchPRs"] = conn([pr for pr in data["prs"] if pr["headRefName"] == fields["head"]])
+            if query == "issue-abandon.graphql" and data.get("abandon_api_failure"):
+                print(json.dumps({"errors": [{"message": "mock unavailable"}]}))
+                return
         else:
             raise AssertionError(args)
         print(json.dumps(dict(data=dict(repository=node))))
@@ -126,17 +144,23 @@ def gh(args):
         if method == "POST":
             number = int(parts[4])
             file = Path(os.environ["MOCK_ROOT"], f"comments-{repo}-{number}")
-            assert not file.exists()
-            comments = [dict(id=1000 + number, body=body[5:], created_at=stamp, updated_at=stamp,
-                             user=dict(type="User", login="yDog-1"))]
+            comments = read(file) if file.exists() else []
+            existing = [c["id"] for path in file.parent.glob("comments-*") for c in read(path)]
+            comments.append(dict(id=max(existing, default=1000) + 1, body=body[5:],
+                                 created_at=stamp, updated_at=stamp, user=dict(type="User", login="yDog-1")))
         else:
             assert method == "PATCH"
-            number = int(parts[-1]) - 1000
-            file = Path(os.environ["MOCK_ROOT"], f"comments-{repo}-{number}")
-            comments = read(file)
-            comments[0]["body"] = body[5:]
+            comment_id = int(parts[-1])
+            (file, comment), = [(path, c) for path in Path(os.environ["MOCK_ROOT"]).glob(f"comments-{repo}-*")
+                                 for c in read(path) if c["id"] == comment_id]
+            number = int(file.name.rsplit("-", 1)[-1])
+            comments = [dict(c, body=body[5:]) if c["id"] == comment["id"] else c for c in read(file)]
         write(file, comments)
         log("status", [repo, number, body])
+        if (method == "POST" and body.endswith(WAIT_MARKER)
+                and os.environ.get("LOSE_WAIT_POST_RESPONSE") == f"{repo}/{number}"):
+            log("lost-comment-response", [repo, number, comments[-1]["id"]])
+            sys.exit("mock connection lost after GitHub created the comment")
     else:
         raise AssertionError(args)
 
@@ -148,6 +172,10 @@ def mock(name, args):
         assert args == ["root"]
         print(Path(os.environ["MOCK_ROOT"], "ghq"))
     elif name == "hc":
+        if args[0] == "ls":
+            assert "--json" in args and any(arg.startswith("herdr.tab=") for arg in args)
+            print(os.environ.get("MOCK_ACTIVE_TERMINALS", '{"terminals":[]}'))
+            return
         command = args[args.index("--") + 1:]
         log("queued", command)
         if not os.environ.get("QUEUE_ONLY"):
@@ -257,6 +285,35 @@ def test(root):
     def journal(repo, number):
         key = hashlib.sha256(b"initial").hexdigest()
         return state / "jobs" / repo / f"issue-{number}/{key}.event"
+
+    def reservation_comments(number):
+        path = root / f"comments-other-{number}"
+        return [c for c in read(path) if c["body"].endswith(WAIT_MARKER)] if path.exists() else []
+
+    def wait_after_lost_post(number, blocker, *, parent=None):
+        queued_before, starts_before = logs("queued"), starts()
+        losses_before = logs("lost-comment-response")
+        schedule(OTHER, LOSE_WAIT_POST_RESPONSE=f"other/{number}")
+        waits = reservation_comments(number)
+        assert len(waits) == 1, f"GitHub should have accepted one waiting POST for #{number}: {waits}"
+        wait = waits[0]
+        assert logs("lost-comment-response") == losses_before + [["other", number, wait["id"]]]
+        assert wait["user"] == dict(type="User", login=OWNER["login"])
+        assert "リポジトリの予約待ち" in wait["body"] and f"Issue #{blocker} の初回実装予約" in wait["body"]
+        if parent is not None:
+            assert f"親 Issue #{parent}（autopilot）" in wait["body"]
+
+        # schedule starts a fresh process; the accepted comment is still on GitHub.
+        schedule(OTHER)
+        assert reservation_comments(number) == waits, f"fresh poll changed the accepted wait for #{number}"
+        assert logs("queued") == queued_before and starts() == starts_before, "waiting must not dispatch a worker or Pi"
+        return wait
+
+    def assert_wait_cleared(number, wait):
+        comments = reservation_comments(number)
+        assert len(comments) == 1, f"expected one reservation comment for #{number}, got {comments}"
+        assert (comments[0]["id"], comments[0]["user"]) == (wait["id"], wait["user"])
+        assert "待機を終了" in comments[0]["body"] and "リポジトリの予約待ち" not in comments[0]["body"], comments
 
     run("detect-pr", REPO, status=2, stdin="not JSON\n")
 
@@ -544,7 +601,223 @@ def test(root):
     assert logs("sessions")[-1] == [str(session_dir), session_id, str(tree)]
     assert history.read_bytes() == history_before and dirty.read_text() == "more local work\n"
     assert sp.check_output(["git", "-C", tree, "status", "--porcelain"]) == git_state
-    print("issue-dev autopilot and legacy state integration passed")
+    change_pr(OTHER, 64, "MERGED", close=True)
+    reconcile(OTHER)
+    edit(lambda d: d["issues"].update({"77": issue(OTHER, 77),
+                                      "79": issue(OTHER, 79, labels=["agent:ready"]),
+                                      "80": issue(OTHER, 80, labels=["agent:ready"])}), OTHER)
+    change_pr(OTHER, 77, "CLOSED", close=True)
+
+    def abandon_fixture(d):
+        for parent in ("50", "51"):
+            d["issues"][parent]["labels"] = conn([])
+        d["issues"]["77"].update(stateReason="NOT_PLANNED")
+        d["issues"]["79"]["blockedBy"] = conn([d["issues"]["77"]])
+
+    edit(abandon_fixture, OTHER)
+    record = journal(OTHER, 77)
+    record.parent.mkdir()
+    nonce = f"{77:032x}"
+    stop_stamp, command_stamp = "2026-01-02T00:00:00Z", "2026-01-03T00:00:00Z"
+    comment_file = root / "comments-other-77"
+    stopped = dict(id=2000, body=f"Stopped\n\n<!-- issue-dev:blocked:{nonce} -->\n<!-- issue-dev:status:initial -->",
+                   created_at=stop_stamp, updated_at=stop_stamp, user=dict(type="User", login="yDog-1"))
+    write(comment_file, [stopped])
+    record.write_text(f"2 blocked pr-closed {nonce} 2000 0\n")
+    record_before = record.read_bytes()
+    attempt_log = record.with_name(record.stem + "-attempt-2.log")
+    attempt_log.write_bytes(b"recorded attempt output\n")
+    unmerged_tree = state / "worktrees" / OTHER / "issue-77"
+    git("-C", root / "ghq/github.com" / OTHER, "worktree", "add", "-b", "issue-dev/issue-77", unmerged_tree, "main")
+    (unmerged_tree / "uncommitted").write_text("preserve this work\n")
+    before = starts()
+    wait_comment = wait_after_lost_post(80, 77)
+    assert not journal(OTHER, 80).exists()
+    reconcile(OTHER)
+    stopped = read(comment_file)[0]
+    assert "/agent abandon" in stopped["body"] and "#177" in stopped["body"]
+    assert record.read_bytes() == record_before
+
+    def abandonment_command(*, login="yDog-1", minimized=False):
+        write(comment_file, [stopped, dict(id=3000, node_id="abandon-77", body="/agent abandon",
+                                          created_at=command_stamp, updated_at=command_stamp,
+                                          minimized=minimized, user=dict(type="User", login=login))])
+
+    abandonment_command(login="outsider")
+    reconcile(OTHER)
+    schedule(OTHER)
+    assert starts() == before
+    abandonment_command(minimized=True)
+    reconcile(OTHER)
+    schedule(OTHER)
+    assert starts() == before
+    abandonment_command()
+    edit(lambda d: d["issues"]["77"].update(stateReason="COMPLETED"), OTHER)
+    reconcile(OTHER)
+    schedule(OTHER)
+    assert starts() == before, "the actual legacy closure reason requires an explicit Not planned close"
+    edit(abandon_fixture, OTHER)
+    with (record.parent / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        reconcile(OTHER)
+        schedule(OTHER)
+        assert starts() == before
+    edit(lambda d: d.update(abandon_api_failure=True), OTHER)
+    reconcile(OTHER, status=1)
+    schedule(OTHER)
+    assert starts() == before
+    edit(lambda d: d.pop("abandon_api_failure"), OTHER)
+    change_pr(OTHER, 77, "OPEN")
+    reconcile(OTHER)
+    schedule(OTHER)
+    assert starts() == before and record.read_bytes() == record_before
+    opened = read(root / "comments-other-80")
+    assert len(opened) == 1 and opened[0]["id"] == wait_comment["id"]
+    assert "Open" in opened[0]["body"] and "/agent abandon" not in opened[0]["body"]
+    change_pr(OTHER, 77, "CLOSED")
+    pr_dir = state / "jobs" / OTHER / "pr-177"
+    pr_dir.mkdir(exist_ok=True)
+    with (pr_dir / "reconcile.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        reconcile(OTHER)
+        schedule(OTHER)
+        assert starts() == before
+    reconcile(OTHER, MOCK_ACTIVE_TERMINALS='{"terminals":[{"name":"queued-worker"}]}')
+    schedule(OTHER)
+    assert starts() == before
+    queue = pr_dir / "repair-queued"
+    queue.write_text(f"{'0' * 64} {int(time.time())}\n")
+    reconcile(OTHER)
+    schedule(OTHER)
+    assert starts() == before
+    queue.unlink()
+
+    with sp.Popen([package, "reconcile-issues", OTHER], stdout=sp.PIPE, stderr=sp.PIPE) as concurrent:
+        reconcile(OTHER)
+        out, err = concurrent.communicate(timeout=25)
+        assert concurrent.returncode == 0, (out, err)
+    reconcile(OTHER)
+    assert starts() == before, "abandonment must not launch any worker"
+    terminal = read(comment_file)[0]
+    assert "放棄済み" in terminal["body"] and "#177" in terminal["body"]
+    write(comment_file, [terminal])
+    terminal_writes = len(logs("status"))
+    reconcile(OTHER)
+    assert len(logs("status")) == terminal_writes, "restart must not repost the terminal notice"
+    assert record.read_bytes() == record_before
+    assert attempt_log.read_bytes() == b"recorded attempt output\n"
+    assert (unmerged_tree / "uncommitted").read_text() == "preserve this work\n"
+    run("retry-issue", OTHER, "77", status=1)
+
+    old_bin = os.environ.get("OLD_ISSUE_DEV_BIN")
+    if old_bin:
+        (state / "enabled").unlink()
+        proc = sp.run([old_bin, "schedule-initial", OTHER], timeout=25, capture_output=True, text=True)
+        assert proc.returncode == 0, (proc.stdout, proc.stderr)
+        assert record.read_bytes() == record_before and starts() == before
+        (state / "enabled").touch()
+
+    queued_before = len(logs("queued"))
+    schedule(OTHER)
+    schedule(OTHER)
+    assert starts() == before + [(OTHER, 80)]
+    assert_wait_cleared(80, wait_comment)
+    dependent_journal = journal(OTHER, 79)
+    assert not dependent_journal.exists(), ("abandonment cannot fulfill Blocked by", dependent_journal.read_text())
+    change_pr(OTHER, 80, "MERGED", close=True)
+    reconcile(OTHER)
+    schedule(OTHER)
+    assert starts() == before + [(OTHER, 80)]
+    assert [command[3:5] for command in logs("queued")[queued_before:]] == [[OTHER, "80"]]
+    assert record.read_bytes() == record_before
+
+    # A short legacy journal can prove a returned run, but a started journal
+    # or a mismatched start receipt is not a completed result.
+    edit(lambda d: d["issues"].update({"85": issue(OTHER, 85),
+                                      "88": issue(OTHER, 88, labels=["agent:ready"])}), OTHER)
+    change_pr(OTHER, 85, "CLOSED", close=True)
+    legacy_done = journal(OTHER, 85)
+    legacy_done.parent.mkdir()
+    receipt = legacy_done.with_name("initial-start")
+    receipt.write_text(f"{legacy_done.stem} 1 -\n")
+    legacy_done.write_text("1 done\n")
+    reconcile(OTHER)
+    assert legacy_done.read_text() == "1 done\n" and receipt.read_text() == f"{legacy_done.stem} 1 -\n"
+    edit(lambda d: d["issues"]["85"].update(stateReason="NOT_PLANNED"), OTHER)
+    receipt.write_text(f"{legacy_done.stem} 2 -\n")
+    legacy_done.write_text("1 started\n")
+    legacy_notice = root / "comments-other-85"
+    reconcile(OTHER)
+    assert not legacy_notice.exists() and legacy_done.read_text() == "1 started\n"
+    legacy_done.write_text("1 done\n")
+    reconcile(OTHER)
+    assert not legacy_notice.exists() and receipt.read_text() == f"{legacy_done.stem} 2 -\n"
+    receipt.write_text(f"{legacy_done.stem} 1 -\n")
+    reconcile(OTHER)
+    old_notice = read(legacy_notice)[0]
+    assert "#185" in old_notice["body"] and "/agent abandon" in old_notice["body"]
+    write(legacy_notice, [old_notice, dict(id=4000, node_id="abandon-85", body="/agent abandon",
+                                          created_at=command_stamp, updated_at=command_stamp,
+                                          user=dict(type="User", login="yDog-1"))])
+    reconcile(OTHER)
+    assert legacy_done.read_text() == "1 done\n" and receipt.read_text() == f"{legacy_done.stem} 1 -\n"
+    assert starts() == before + [(OTHER, 80)]
+    change_pr(OTHER, 85, "OPEN")
+    schedule(OTHER)
+    assert starts() == before + [(OTHER, 80)]
+    change_pr(OTHER, 85, "CLOSED", closed_at="2026-01-04T00:00:00Z")
+    schedule(OTHER)
+    assert starts() == before + [(OTHER, 80), (OTHER, 88)]
+
+    change_pr(OTHER, 88, "MERGED", close=True)
+    reconcile(OTHER)
+
+    # Repeat through a real parent grant, with neither child labeled agent:ready.
+    blocker = issue(OTHER, 89, state="CLOSED")
+    blocker["stateReason"] = "NOT_PLANNED"
+    dependent = issue(OTHER, 90, 92)
+    independent = issue(OTHER, 91, 92)
+    parent = issue(OTHER, 92, labels=["agent:autopilot"])
+    parent.update(body="## Issue-dev autopilot\n```issue-dev\n- #90: repo-only\n- #91: repo-only\n```",
+                  subIssues=conn([dependent, independent]))
+    dependent["blockedBy"] = conn([blocker])
+    edit(lambda d: d["issues"].update({str(i["number"]): i for i in [blocker, dependent, independent, parent]}), OTHER)
+    change_pr(OTHER, 89, "CLOSED")
+    parent_blocker_record = journal(OTHER, 89)
+    parent_blocker_record.parent.mkdir()
+    parent_blocker_record.write_text(f"2 blocked pr-closed {89:032x} - 0\n")
+    queued_before, before = len(logs("queued")), starts()
+    child_wait = wait_after_lost_post(91, 89, parent=92)
+
+    reconcile(OTHER)
+    parent_blocker_comments = root / "comments-other-89"
+    notice, = read(parent_blocker_comments)
+    assert "/agent abandon" in notice["body"] and "#189" in notice["body"]
+    write(parent_blocker_comments, [notice, dict(id=5000, node_id="abandon-89", body="/agent abandon",
+                                               created_at=command_stamp, updated_at=command_stamp,
+                                               user=dict(type="User", login=OWNER["login"]))])
+    reconcile(OTHER)
+    terminal, _ = read(parent_blocker_comments)
+    assert "放棄済み" in terminal["body"] and "#189" in terminal["body"]
+    assert len(logs("queued")) == queued_before and starts() == before, "reconcile must not launch a worker or Pi"
+
+    schedule(OTHER)
+    schedule(OTHER)
+    assert starts() == before + [(OTHER, 91)], logs("starts")[len(before):]
+    assert "autopilot parent #92" in logs("starts")[-1][2]
+    assert_wait_cleared(91, child_wait)
+    change_pr(OTHER, 91, "MERGED", close=True)
+    reconcile(OTHER)
+    schedule(OTHER)
+    assert starts() == before + [(OTHER, 91)], "abandonment did not fulfill #90's dependency"
+    assert [command[3:5] for command in logs("queued")[queued_before:]] == [[OTHER, "91"]]
+
+    edit(lambda d: d["issues"]["77"].update(state="OPEN", stateReason="REOPENED", closedAt=None,
+                                            labels=conn([label("agent:ready")])), OTHER)
+    run("retry-issue", OTHER, "77", status=1)
+    run("run", "issue", OTHER, "77")
+    assert starts() == before + [(OTHER, 91)] and record.read_bytes() == record_before
+    print("issue-dev autopilot, legacy state, and abandonment integration passed")
 
 
 if __name__ == "__main__":

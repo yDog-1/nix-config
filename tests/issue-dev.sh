@@ -22,7 +22,7 @@ export TEST_HEAD_REF="issue-dev/issue-$TEST_ISSUE"
 mkdir -p "$HOME" "$scratch/bin" "$scratch/config" "$scratch/runtime"
 support=$(dirname -- "$CONTROLLER")
 cp -- "$CONTROLLER" "$scratch/runtime/issue-dev.sh"
-cp -- "$support"/{pr-stops.sh,status.sh,initial.sh,start-pi.py,initial-prs.graphql,issue-dependencies.graphql,repair-policy.py,repairs.sh,ci-infra.sh} "$scratch/runtime/"
+cp -- "$support"/{pr-stops.sh,status.sh,initial.sh,initial-abandon.sh,start-pi.py,initial-prs.graphql,issue-dependencies.graphql,repair-policy.py,repairs.sh,ci-infra.sh} "$scratch/runtime/"
 cp -- "$support/github.sh" "$scratch/runtime/github-base.sh"
 export PATH="$scratch/bin:$PATH"
 
@@ -546,6 +546,58 @@ test_issue_gates() {
   run_ok detect issue
   count hc 1
   count launcher 1
+  count pi 0
+}
+
+test_abandoned_dependency_repository_identity() {
+  fixture abandoned-dependency-repository-identity
+  local data deps="$ISSUE_DEV_CONFIG/dependencies.json"
+  local other=yDog-1/other local_marker="$ISSUE_DEV_STATE/jobs/$TEST_REPO/issue-9/initial-abandoned"
+  local other_marker="$ISSUE_DEV_STATE/jobs/$other/issue-9/initial-abandoned"
+  printf '%s\n' "$TEST_REPO" "$other" > "$ISSUE_DEV_CONFIG/repos"
+  data=$(jq -n --arg repo "$TEST_REPO" --argjson number "$TEST_ISSUE" '
+    def completed($name; $id):
+      {number:9,id:$id,repository:{nameWithOwner:$name,id:$id},
+       url:"https://github.com/\($name)/issues/9",state:"CLOSED",stateReason:"COMPLETED"};
+    {data:{repository:{issue:{number:$number,repository:{nameWithOwner:$repo},
+      blockedBy:{nodes:[completed($repo; "local"),completed("ydog-1/Other"; "cross")],
+        totalCount:2,pageInfo:{hasNextPage:false,endCursor:"end"}}}}}}')
+  printf '%s\n' "$data" > "$deps"
+  read_dependencies() (
+    local repo=$TEST_REPO state=$ISSUE_DEV_STATE config_dir=$ISSUE_DEV_CONFIG runtime_dir=${CONTROLLER%/*}
+    source "$runtime_dir/github-base.sh"
+    issue_dependencies "$TEST_ISSUE"
+  )
+  assert_dependencies() {
+    local expected=$1 result
+    result=$(read_dependencies) || fail 'could not normalize dependency result'
+    jq -e --argjson links "$expected" '.complete == true and .links == $links and .ready == ($links == [])' \
+      <<< "$result" >/dev/null || fail "expected blocked dependency links $expected, got $result"
+  }
+
+  assert_dependencies '[]'
+  mkdir -p "${local_marker%/*}" "${other_marker%/*}"
+  printf '%s\n' 'unverifiable abandonment record' > "$local_marker"
+  assert_dependencies '["https://github.com/yDog-1/widget/issues/9"]'
+  rm -- "$local_marker"
+  ln -s -- missing-receipt "$other_marker"
+  assert_dependencies '["https://github.com/ydog-1/Other/issues/9"]'
+  printf '%s\n' "$TEST_REPO" 'yDog-1/Other' > "$ISSUE_DEV_CONFIG/repos"
+  assert_dependencies '["https://github.com/ydog-1/Other/issues/9"]'
+  printf '%s\n' "$TEST_REPO" "$other" > "$ISSUE_DEV_CONFIG/repos"
+  printf '%s\n' 'unverifiable abandonment record' > "$local_marker"
+  assert_dependencies '["https://github.com/yDog-1/widget/issues/9","https://github.com/ydog-1/Other/issues/9"]'
+  jq '.data.repository.issue.blockedBy.nodes |= map(.number = 19 | .url |= sub("/9$"; "/19"))' <<< "$data" > "$deps"
+  assert_dependencies '[]'
+  : > "$ISSUE_DEV_STATE/jobs/$other/issue-19"
+  assert_dependencies '["https://github.com/ydog-1/Other/issues/19"]'
+  rm -- "$local_marker" "$other_marker"
+  printf '%s\n' "$TEST_REPO" "$other" 'yDog-1/Widget' > "$ISSUE_DEV_CONFIG/repos"
+  mkdir -p "$ISSUE_DEV_STATE/jobs/yDog-1/Widget/issue-9"
+  printf '%s\n' 'unverifiable abandonment record' > "$ISSUE_DEV_STATE/jobs/yDog-1/Widget/issue-9/initial-abandoned"
+  printf '%s\n' "$data" > "$deps"
+  assert_dependencies '["https://github.com/yDog-1/widget/issues/9"]'
+  count launcher 0
   count pi 0
 }
 
@@ -2068,6 +2120,28 @@ test_live_review_unmanaged() {
   [[ ! -e $receipt ]] || fail 'receipt remained without an owned comment'
 }
 
+test_closed_initial_pr_preserves_unsettled_receipts() {
+  fixture closed-initial-pr-preserves-unsettled-receipts
+  local job record pr_job task
+  job=$(issue_job)
+  record=$job/$(event_digest initial).event
+  pr_job=$ISSUE_DEV_STATE/jobs/$TEST_REPO/pr-$TEST_PR
+  mkdir -p "$job" "$pr_job"
+  printf '%s\n' '1 done' > "$record"
+  printf '%s\n' '{"owned":true,"open":false,"stateReason":"COMPLETED","implementation":"closed"}' > "$ISSUE_DEV_CONFIG/issue.json"
+  pr_snapshot_file "$head1" false false false CLOSED
+  printf '%064d 1 %064d\n' 1 2 > "$TEST_LOG/unsettled-receipt"
+  for task in review repair; do cp -- "$TEST_LOG/unsettled-receipt" "$pr_job/$task-start"; done
+  reconcile_ok
+  reconcile_ok
+  assert_eq '1 done' "$(<"$record")" 'closed implementation kept its original journal'
+  for task in review repair; do
+    cmp -s "$TEST_LOG/unsettled-receipt" "$pr_job/$task-start" || fail "unsettled $task receipt was not preserved"
+  done
+  count pi 0
+  count review-writes 0
+}
+
 test_status_without_exec() {
   pr_candidate_fixture status-without-exec
   export TEST_LIVE_STATUS=1
@@ -2101,8 +2175,8 @@ set +e
 failed=0
 for test in test_live_issue_status test_live_review_status test_live_start_retries_notification_only \
   test_live_status_overflows_pr_comments test_live_review_stop test_live_repair_revision_change \
-  test_live_review_unmanaged test_status_without_exec \
-  test_issue_gates test_issue_dependencies test_issue_repeat_and_lock test_issue_no_pr_requires_retry \
+  test_live_review_unmanaged test_closed_initial_pr_preserves_unsettled_receipts test_status_without_exec \
+  test_issue_gates test_abandoned_dependency_repository_identity test_issue_dependencies test_issue_repeat_and_lock test_issue_no_pr_requires_retry \
   test_issue_pr_confirmed_while_open test_issue_unverified_pr_requires_retry \
   test_issue_retry_comment_api_failures test_issue_comment_retry_through_pr_review test_pr_ci_and_review \
   test_pr_discovery_and_stale_worker test_repair_with_stale_pr_base test_repair_ref_moved_before_fetch \
