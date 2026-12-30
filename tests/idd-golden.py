@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
 
@@ -27,7 +28,7 @@ class Case:
         os.environ.update(
             PATH=path, HOME=str(root), LC_ALL="C", TZ="UTC", TMPDIR=str(root),
             ISSUE_DEV_BIN=str(package), GOLDEN_FIXTURE="1", GIT_CONFIG_COUNT="0",
-            GIT_AUTHOR_DATE="2026-01-01T00:00:00Z", GIT_COMMITTER_DATE="2026-01-01T00:00:00Z",
+            GIT_CEILING_DIRECTORIES=str(root.parent), GIT_AUTHOR_DATE="2026-01-01T00:00:00Z", GIT_COMMITTER_DATE="2026-01-01T00:00:00Z",
         )
         self.root = root
         self.state, self.package, self.git = fixture.setup(root)
@@ -126,10 +127,10 @@ class Case:
     def step(self, name, *args, stdin="", diagnostics=False, **env):
         result = subprocess.run([self.package, *args], cwd=self.root, env=os.environ | env, input=stdin, timeout=35,
                                 capture_output=True, text=True)
-        for boundary in ("unexpected-gh", "unexpected-git"):
+        for boundary in ("unexpected-gh", "unexpected-git", "unexpected-pi"):
             unexpected = self.logs(boundary)
             if unexpected:
-                raise AssertionError((name, boundary, unexpected))
+                raise AssertionError((name, boundary, unexpected, result.returncode))
         row = {"step": name, "exit": result.returncode}
         if result.stdout and args[0] not in {"run", "schedule-initial", "detect-pr"}:
             row["stdout"] = self.normalize(result.stdout)
@@ -158,9 +159,9 @@ class Case:
             index = argv.index("--name") + 1
             argv[index] = re.sub(r"^id-[0-9a-f]{24}$", "$WORKER", argv[index])
             row.setdefault("core", []).append([self.normalize(arg) for arg in argv])
-        for start in self.delta("pi-invocations"):
+        for start, head in zip(self.delta("pi-invocations"), self.delta("pi-revisions"), strict=True):
             row.setdefault("starts", []).append(dict(argv=[self.normalize(arg) for arg in start["argv"]],
-                                                      cwd=self.normalize(start["cwd"]), head=self.normalize(start["head"])))
+                                                      cwd=self.normalize(start["cwd"]), head=self.normalize(head)))
         state = self.durable_state()
         changed = {k: state.get(k) for k in sorted(state.keys() | self.previous.keys())
                    if state.get(k) != self.previous.get(k)}
@@ -313,6 +314,30 @@ def merge_boundary(c):
 CASES = (intake, ordering, legacy, investigation, review, merge_boundary)
 
 
+def check_unexpected_pi(root, package, path):
+    # Fault-inject a Pi start from the CLI's non-repository cwd and ignore the
+    # mock's exit status before running the real, status-only command.
+    root.mkdir()
+    wrapper = root / "inject-pi"
+    argv = ["--session-dir", str(root), "--session-id", "unexpected", "Work on yDog-1/widget Issue #1"]
+    wrapper.write_text(f"#!{sys.executable}\n"
+                       "import os, subprocess, sys\n"
+                       f"subprocess.run({['pi', *argv]!r}, check=False, stderr=subprocess.DEVNULL)\n"
+                       f"os.execv({str(package)!r}, [{str(package)!r}, *sys.argv[1:]])\n")
+    wrapper.chmod(0o700)
+    case = Case(root, wrapper, path)
+    case.issues()
+    name = "unexpected Pi start in investigation"
+    try:
+        case.step(name, "schedule-investigations", REPO)
+    except AssertionError as error:
+        assert error.args == ((name, "unexpected-pi", ["CalledProcessError"], 0),), error
+        assert case.logs("pi-invocations") == [dict(argv=argv, cwd=str(root))]
+        assert not case.logs("pi-revisions")
+    else:
+        raise AssertionError("negative control did not reject the unexpected Pi start")
+
+
 def render(rows):
     return "".join(json.dumps(row, sort_keys=True, ensure_ascii=False) + "\n" for row in rows)
 
@@ -342,7 +367,8 @@ def main():
                 diff = "".join(difflib.unified_diff(expected.splitlines(keepends=True), observed.splitlines(keepends=True),
                                                     fromfile=str(golden), tofile="observed"))
                 raise SystemExit(diff)
-    print("idd packaged CLI golden contract passed")
+        check_unexpected_pi(Path(scratch) / "negative-pi", package, path)
+    print("idd packaged CLI golden contract and unexpected Pi negative control passed")
 
 
 if __name__ == "__main__":

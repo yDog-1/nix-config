@@ -286,17 +286,27 @@ def mock(name, args):
         os.execv(git, [git, *args])
     else:
         assert name == "pi"
-        prompt = args[-1]
-        if os.environ.get("GOLDEN_FIXTURE") and prompt.startswith("Review "):
-            _, repo, _, number, *_ = prompt.split()
-        else:
-            _, _, repo, _, number, *_ = prompt.split()
-        number = int(number.removeprefix("#"))
-        if os.environ.get("GOLDEN_FIXTURE"):
-            head = sp.check_output(["git", "rev-parse", "--verify", "HEAD"], text=True).strip()
-            log("pi-invocations", dict(argv=args, cwd=os.getcwd(), head=head))
-        log("starts", [repo, number, prompt])
-        log("sessions", [args[args.index("--session-dir") + 1], args[args.index("--session-id") + 1], os.getcwd()])
+        golden = os.environ.get("GOLDEN_FIXTURE")
+        cwd = os.getcwd()
+        if golden:
+            log("pi-invocations", dict(argv=args, cwd=cwd))
+        try:
+            prompt = args[-1]
+            if golden and prompt.startswith("Review "):
+                _, repo, _, number, *_ = prompt.split()
+            else:
+                _, _, repo, _, number, *_ = prompt.split()
+            number = int(number.removeprefix("#"))
+            if golden:
+                head = sp.check_output(["git", "rev-parse", "--verify", "HEAD"], text=True).strip()
+                assert re.fullmatch(r"[0-9a-f]{40}", head), head
+                log("pi-revisions", head)
+            log("starts", [repo, number, prompt])
+            log("sessions", [args[args.index("--session-dir") + 1], args[args.index("--session-id") + 1], cwd])
+        except Exception as error:
+            if golden:
+                log("unexpected-pi", type(error).__name__)
+            raise
         if os.environ.get("HOLD_PI"):
             print(f"MOCK PI STARTED {os.getpgrp()} {os.getpid()}", flush=True)
             signal.pause()
