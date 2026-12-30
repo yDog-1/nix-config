@@ -42,9 +42,15 @@ def issue($base):
        | "\(.number)@\(.closedAt)"] | sort) as $closed
   | (.author | owner) as $owned
   | ($labels | index("agent:autopilot") != null) as $autopilot
-  | {eligible: (.state == "OPEN" and $owned and ($autopilot | not) and ($labels | index("agent:ready") != null)),
+  | ($labels | index("agent:investigate") != null) as $investigate
+  | ($labels | index("agent:ready") != null) as $ready
+  | (($autopilot or $investigate) | not) as $implementation_allowed
+  | {eligible: (.state == "OPEN" and $owned and $implementation_allowed and $ready),
+     investigation: (if $investigate and $owned and .state == "OPEN" then
+                       if $ready or $autopilot then "conflict" else "requested" end
+                     else null end),
      owned: $owned, open: (.state == "OPEN"), stateReason: .stateReason, issueId: .id,
-     leaf: (.subIssues.totalCount == 0 and ($autopilot | not)),
+     leaf: (.subIssues.totalCount == 0 and $implementation_allowed),
      parent: (if (.parent.repository.nameWithOwner | same_repo) then (.parent | {id,number}) else null end),
      base: $base, hasPR: (($linked | any(active_pr)) or ($branch | any(active_pr))),
      closedImplementationPRs: $closed,
@@ -97,7 +103,8 @@ def autopilot_parent:
     and has("author") and (.author | actor))
   | if .state != "OPEN" or (.author | owner | not) then {id: .id, children: []} else
       label_names as $labels
-      | if ($labels | index("agent:autopilot")) == null or (owner_body | not) then {id: .id, children: []} else
+      | if ($labels | index("agent:autopilot")) == null or ($labels | index("agent:investigate")) != null
+          or (owner_body | not) then {id: .id, children: []} else
           (.body | require(type == "string") | grants) as $grants
           | (.subIssues | full_nodes | map(require((.id | text) and (.number | pr_number) and (.state | issue_state)
               and has("author") and (.author | actor) and (.repository.nameWithOwner | repo_name)))
@@ -270,6 +277,7 @@ require(length == 1) | .[0]
       else
         require(.nameWithOwner | same_repo)
         | if $kind == "initial-queue" then {ready: (.ready | queue_numbers), parents: (.parents | queue_numbers)}
+          elif $kind == "investigation-queue" then .issues | queue_numbers
           elif $kind == "initial-prs" then initial_prs
           elif $kind == "autopilot-parent" then autopilot_parent
           else

@@ -954,6 +954,13 @@ case ${1:-} in
     allowed "$repo" || { log 'repository is not allowed'; exit 2; }
     schedule_initial
     ;;
+  schedule-investigations)
+    repo=${2:-}
+    allowed "$repo" || { log 'repository is not allowed'; exit 2; }
+    # shellcheck source=investigation.sh
+    source "$runtime_dir/investigation.sh"
+    schedule_investigations
+    ;;
   verify-autopilot)
     repo=${2:-} parent=${3:-} number=${4:-}
     allowed "$repo" && valid_number "$parent" && valid_number "$number" || exit 2
@@ -1024,5 +1031,5 @@ case ${1:-} in
       launch_worker
     fi
     ;;
-  *) log 'usage: issue-dev retry-issue OWNER/REPO NUMBER; issue-dev schedule-initial OWNER/REPO; issue-dev detect-issue|detect-pr OWNER/REPO < node.json; issue-dev detect|run issue|pr OWNER/REPO NUMBER; issue-dev reap OWNER/REPO'; exit 2 ;;
+  *) log 'usage: issue-dev retry-issue OWNER/REPO NUMBER; issue-dev schedule-initial|schedule-investigations OWNER/REPO; issue-dev detect-issue|detect-pr OWNER/REPO < node.json; issue-dev detect|run issue|pr OWNER/REPO NUMBER; issue-dev reap OWNER/REPO'; exit 2 ;;
 esac

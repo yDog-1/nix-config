@@ -74,6 +74,8 @@
         queue = (runtime / "initial-queue.graphql").read_text()
         assert 'filterBy: { createdBy: "yDog-1", labels: ["agent:ready"] }' in queue
         assert 'filterBy: { createdBy: "yDog-1", labels: ["agent:autopilot"] }' in queue
+        investigation_queue = (runtime / "investigation-queue.graphql").read_text()
+        assert 'filterBy: { createdBy: "yDog-1", labels: ["agent:investigate"] }' in investigation_queue
         single_pr = (runtime / "pr.graphql").read_text()
         spread = "...IssueDevPullRequest"
         fragment = "fragment IssueDevPullRequest on PullRequest"
@@ -87,7 +89,7 @@
         assert "ISSUE_DEV_CONFIG=${config.xdg.configHome}/issue-dev" in exports, runner
         assert "ISSUE_DEV_PROMPTS=${config.xdg.configHome}/issue-dev/prompts" in exports, runner
         assert "ISSUE_DEV_STATE=${config.xdg.stateHome}/issue-dev" in exports, runner
-        for action in ("reconcile-issues", "schedule-initial", "reap"):
+        for action in ("reconcile-issues", "schedule-initial", "reap", "schedule-investigations"):
             assert f'{runner} {action} "$repo"' in poll, poll
         for repo, pr in zip(repos, jobs, strict=True):
             variables = dict(zip(("owner", "name"), repo.split("/"), strict=True))
