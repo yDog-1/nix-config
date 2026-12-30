@@ -30,6 +30,8 @@ source "$runtime_dir/pr-stops.sh"
 source "$runtime_dir/status.sh"
 # shellcheck source=initial.sh
 source "$runtime_dir/initial.sh"
+# shellcheck source=initial-abandon.sh
+source "$runtime_dir/initial-abandon.sh"
 parent=''
 
 select_record() {
@@ -43,6 +45,7 @@ select_record() {
 pending() {
   select_record "$@"
   attempts=0 result=started
+  if [[ $1 == issue && $3 == initial ]] && initial_abandonment_exists "$2"; then return 1; fi
   if [[ -f $record ]]; then
     local phase
     read -r attempts result phase _ < "$record" || return 1
@@ -194,6 +197,7 @@ read_initial_record() {
 
 rearm_initial() {
   [[ -f $state/enabled ]] || { log 'automation is disabled'; return 1; }
+  if initial_abandonment_exists "$number"; then return 1; fi
   # Keep other stopped records intact. Another runnable, active, or uncertain
   # reservation must settle before consuming this explicit retry command.
   initial_slot "$number" "$number" explicit-retry || return
@@ -208,6 +212,10 @@ retry_issue() {
   local fresh reason nonce delivery cursor retry_closed retry_kind
   lock_initial_repo || { log "$repo: initial implementation is busy"; return 1; }
   select_record issue "$number" initial
+  if initial_abandonment_exists "$number"; then
+    log "$repo Issue #$number has an abandonment record and cannot be retried"
+    return 1
+  fi
   [[ -f $record ]] || { log "$repo Issue #$number has no initial run to retry"; return 1; }
   exec 9>"$job/lock"
   flock -n 9 || { log "$repo Issue #$number is already running"; return 1; }
@@ -232,13 +240,18 @@ retry_authorized() {
 reconcile_issue() (
   local reason nonce delivery cursor comments marker message fresh notice notice_id command_id retry_closed retry_kind
   select_record issue "$number" initial
-  [[ -f $record ]] || return 0
+  if [[ ! -f $record ]] && ! initial_abandonment_exists "$number"; then return 0; fi
   exec 9>"$job/lock"
   flock -n 9 || return 0
+  if initial_abandonment_exists "$number"; then
+    initial_abandonment "$number" && publish_initial_abandoned
+    return "$?"
+  fi
   read_initial_record || return 1
   local implementation=unknown
   if [[ $result != complete ]]; then
     if ! fresh=$(issue_snapshot "$number"); then
+      [[ $result != blocked || $reason != pr-closed ]] || return 1
       if [[ $result != blocked ]]; then
         if ((attempts > 0)); then
           publish_task_status initial '**自動初回実装: GitHubで実行結果の確認待ち**' '' || return
@@ -247,6 +260,15 @@ reconcile_issue() (
       fi
     else
       jq -e '.owned == true' <<< "$fresh" >/dev/null || return 1
+      if jq -e '.open == false and (.implementation == "closed" or .stateReason == "NOT_PLANNED")' <<< "$fresh" >/dev/null; then
+        # A closed unmerged implementation does not resolve uncertain receipts.
+        # Preserve the journal even before the owner changes the closure reason.
+        if jq -e '.stateReason == "NOT_PLANNED"' <<< "$fresh" >/dev/null; then
+          reconcile_initial_abandonment
+          return "$?"
+        fi
+        return 0
+      fi
       implementation=$(initial_implementation "$fresh") || return
     fi
     case $implementation in
@@ -269,7 +291,8 @@ reconcile_issue() (
         elif [[ $result == started && ( $implementation == closed ||
           ( $attempts -gt 0 && ( $attempts -eq $attempt_limit || $reason != exited ) ) ) ]]; then
           local stop=worker-interrupted
-          if [[ $implementation == closed ]]; then stop=pr-closed
+          if [[ $attempts -gt 0 && $reason != exited ]]; then stop=worker-interrupted
+          elif [[ $implementation == closed ]]; then stop=pr-closed
           elif [[ $attempts -eq $attempt_limit ]]; then stop=attempt-limit; fi
           block_initial "$stop" "${cursor:-0}" || return
           read_initial_record || return 1
@@ -377,6 +400,7 @@ snapshot_event() {
     return 0
   else
     jq -e '.trusted == true' <<< "$snap" >/dev/null || return 1
+    if pr_has_abandoned_initial "$snap"; then return 1; fi
     case $(jq -r '.state' <<< "$snap") in
       MERGED) return 3 ;;
       OPEN) ;;
@@ -526,6 +550,7 @@ prepare_tree() {
 cleanup_one() (
   local type=$1 item=$2 merged_head=$3 dir path local_head
   dir=$state/jobs/$repo/$type-$item
+  if [[ $type == issue ]] && initial_abandonment_exists "$item"; then return 0; fi
   path=$(worktree_path "$type" "$item")
   [[ -f $dir/owned && -d $path ]] || return 0
   exec 9>"$dir/lock"
@@ -542,6 +567,7 @@ cleanup_one() (
 
 cleanup_merged() {
   local issue merged_head
+  if pr_has_abandoned_initial "$snap"; then return 0; fi
   issue=$(jq -r '.issue // empty' <<< "$snap")
   merged_head=$(jq -r '.head // empty' <<< "$snap")
   [[ $merged_head =~ ^[a-f0-9]{40}$ ]] || return 1
@@ -931,7 +957,8 @@ case ${1:-} in
   verify-autopilot)
     repo=${2:-} parent=${3:-} number=${4:-}
     allowed "$repo" && valid_number "$parent" && valid_number "$number" || exit 2
-    fresh=$(issue_snapshot "$number") && issue_needs_pr "$fresh" &&
+    ! initial_abandonment_exists "$number" &&
+      fresh=$(issue_snapshot "$number") && issue_needs_pr "$fresh" &&
       dependencies=$(issue_dependencies "$number") && jq -e '.ready == true' <<< "$dependencies" >/dev/null
     ;;
   retry-issue)

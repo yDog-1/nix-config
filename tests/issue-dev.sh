@@ -22,7 +22,7 @@ export TEST_HEAD_REF="issue-dev/issue-$TEST_ISSUE"
 mkdir -p "$HOME" "$scratch/bin" "$scratch/config" "$scratch/runtime"
 support=$(dirname -- "$CONTROLLER")
 cp -- "$CONTROLLER" "$scratch/runtime/issue-dev.sh"
-cp -- "$support"/{pr-stops.sh,status.sh,initial.sh,start-pi.py,initial-prs.graphql,issue-dependencies.graphql,repair-policy.py,repairs.sh,ci-infra.sh} "$scratch/runtime/"
+cp -- "$support"/{pr-stops.sh,status.sh,initial.sh,initial-abandon.sh,start-pi.py,initial-prs.graphql,issue-dependencies.graphql,repair-policy.py,repairs.sh,ci-infra.sh} "$scratch/runtime/"
 cp -- "$support/github.sh" "$scratch/runtime/github-base.sh"
 export PATH="$scratch/bin:$PATH"
 
@@ -2068,6 +2068,28 @@ test_live_review_unmanaged() {
   [[ ! -e $receipt ]] || fail 'receipt remained without an owned comment'
 }
 
+test_closed_initial_pr_preserves_unsettled_receipts() {
+  fixture closed-initial-pr-preserves-unsettled-receipts
+  local job record pr_job task
+  job=$(issue_job)
+  record=$job/$(event_digest initial).event
+  pr_job=$ISSUE_DEV_STATE/jobs/$TEST_REPO/pr-$TEST_PR
+  mkdir -p "$job" "$pr_job"
+  printf '%s\n' '1 done' > "$record"
+  printf '%s\n' '{"owned":true,"open":false,"stateReason":"COMPLETED","implementation":"closed"}' > "$ISSUE_DEV_CONFIG/issue.json"
+  pr_snapshot_file "$head1" false false false CLOSED
+  printf '%064d 1 %064d\n' 1 2 > "$TEST_LOG/unsettled-receipt"
+  for task in review repair; do cp -- "$TEST_LOG/unsettled-receipt" "$pr_job/$task-start"; done
+  reconcile_ok
+  reconcile_ok
+  assert_eq '1 done' "$(<"$record")" 'closed implementation kept its original journal'
+  for task in review repair; do
+    cmp -s "$TEST_LOG/unsettled-receipt" "$pr_job/$task-start" || fail "unsettled $task receipt was not preserved"
+  done
+  count pi 0
+  count review-writes 0
+}
+
 test_status_without_exec() {
   pr_candidate_fixture status-without-exec
   export TEST_LIVE_STATUS=1
@@ -2101,7 +2123,7 @@ set +e
 failed=0
 for test in test_live_issue_status test_live_review_status test_live_start_retries_notification_only \
   test_live_status_overflows_pr_comments test_live_review_stop test_live_repair_revision_change \
-  test_live_review_unmanaged test_status_without_exec \
+  test_live_review_unmanaged test_closed_initial_pr_preserves_unsettled_receipts test_status_without_exec \
   test_issue_gates test_issue_dependencies test_issue_repeat_and_lock test_issue_no_pr_requires_retry \
   test_issue_pr_confirmed_while_open test_issue_unverified_pr_requires_retry \
   test_issue_retry_comment_api_failures test_issue_comment_retry_through_pr_review test_pr_ci_and_review \

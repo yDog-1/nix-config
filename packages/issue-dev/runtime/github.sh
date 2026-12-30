@@ -164,10 +164,16 @@ issue_candidate_number() {
 }
 
 issue_dependencies() {
-  local response
+  local response item dir abandoned=''
+  if [[ -n ${state:-} ]]; then
+    for dir in "$state/jobs/$repo/issue-"*; do
+      item=${dir##*/issue-}
+      if valid_number "$item" && initial_abandonment_exists "$item"; then abandoned+="$item "; fi
+    done
+  fi
   response=$(gh api graphql -F "query=@$runtime_dir/issue-dependencies.graphql" \
     -f "owner=${repo%%/*}" -f "name=${repo#*/}" -F "number=$1") || return
-  jq -ces --arg repo "$repo" --arg number "$1" '
+  jq -ces --arg repo "$repo" --arg number "$1" --arg abandoned "$abandoned" '
     def text: type == "string" and length > 0;
     def reference:
       (.repository.nameWithOwner | type == "string" and test("\\A[A-Za-z0-9-]+/[A-Za-z0-9_.-]+\\z"))
@@ -177,7 +183,10 @@ issue_dependencies() {
     def known_state:
       has("stateReason") and (.stateReason | IN(null, "REOPENED", "COMPLETED", "NOT_PLANNED", "DUPLICATE"))
       and (.state | IN("OPEN", "CLOSED"));
-    def completed: .state == "CLOSED" and .stateReason == "COMPLETED";
+    def completed:
+      .state == "CLOSED" and .stateReason == "COMPLETED"
+      and ((.number | tostring) as $id | (.repository.nameWithOwner | ascii_downcase) != ($repo | ascii_downcase)
+        or ($abandoned | split(" ") | index($id)) == null);
     select(length == 1) | .[0]
     | select((has("errors") | not) or .errors == [])
     | .data.repository.issue

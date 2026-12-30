@@ -119,6 +119,12 @@ reconcile_pr_status() {
   read -r event started_count revision extra < "$file" || return
   [[ $event =~ ^[a-f0-9]{64}$ && $started_count =~ ^[1-9]$ && $started_count -le $attempt_limit &&
      $revision =~ ^[a-f0-9]{64}$ && -z $extra ]] || return 1
+  local initial_ref initial_key
+  if initial_ref=$(jq -er 'select(.state == "CLOSED") | .headRef | capture("^issue-dev/issue-(?<issue>[1-9][0-9]{0,9})$").issue' <<< "$snap"); then
+    initial_key=$(digest initial) || return 1
+    # Closing a PR does not settle an execution receipt for its initial reservation.
+    if [[ -e $state/jobs/$repo/issue-$initial_ref/$initial_key.event ]]; then return 0; fi
+  fi
   if [[ $task == repair ]]; then label=修正; else label=レビュー; fi
   if jq -e '.trusted == false' <<< "$snap" >/dev/null; then
     # The receipt ties this to a previously managed repository/PR. Do not
