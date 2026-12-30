@@ -60,7 +60,7 @@ pr=$(jq -n '
 
 fixture=$pr
 assert_pr 'managed PR ready' '.trusted and .issue == 42 and .linkedIssue == 42 and .issueState == "OPEN" and .mergeReady and .repair == null and .review != null and
-  .repairEvidence == {openThreads:[],resolvedThreads:[],failedChecks:[],passedChecks:[]}'
+  .repairEvidence == {failedChecks:[],passedChecks:[]}'
 original_review=$(pr_snapshot 87 | jq -r .review)
 fixture=$(jq '.data.repository.pullRequest.headRepository.nameWithOwner = "elsewhere/widget" |
   .data.repository.pullRequest.labels.nodes = [{name:"agent:review"}]' <<< "$pr")
@@ -79,7 +79,7 @@ feedback=$(jq '.data.repository.pullRequest.reviewThreads.nodes = [{id:"t",isRes
   lastEditedAt:null,isMinimized:false,state:"SUBMITTED",author:{__typename:"User",login:"yDog-1"},replyTo:null}]
 }}]' <<< "$pr")
 fixture=$feedback
-assert_pr 'unanswered feedback' '.repair != null and (.mergeReady | not) and .repairEvidence.openThreads == ["t"]'
+assert_pr 'unanswered feedback' '.repair != null and (.mergeReady | not)'
 [[ $(pr_snapshot 87 | jq -r .review) == "$original_review" ]]
 
 answered=$(jq '.data.repository.pullRequest |= (
@@ -88,27 +88,19 @@ answered=$(jq '.data.repository.pullRequest |= (
     .replyTo={id:"c"} | .body="<!-- issue-dev:implementation --> Fixed on the new head"])
 )' <<< "$feedback")
 fixture=$answered
-assert_pr 'answered feedback needs re-review, not a second repair or progress credit' '.repair == null and .review != null and (.mergeReady | not) and
-  .repairEvidence.openThreads == ["t"] and .repairEvidence.resolvedThreads == []'
+assert_pr 'answered feedback needs re-review, not a second repair' '.repair == null and .review != null and (.mergeReady | not)'
 
-fixture=$(jq '.data.repository.pullRequest.reviewThreads.nodes |= (.[0] as $thread |
-  [$thread | .isResolved = true | .resolvedBy = {__typename:"User",login:"YDOG-1"} |
-    ., (.id="foreign" | .resolvedBy.login="someone-else"), (.id="unknown" | .resolvedBy=null),
-    (.id="untrusted" | .comments.nodes[0].author.login="someone-else"),
-    (.id="minimized" | .comments.nodes[0].isMinimized=true),
-    (.id="pending" | .comments.nodes[0].state="PENDING"),
-    (.id="command" | .comments.nodes[0].body="/agent fix"),
-    (.id="marker" | .comments.nodes[0].body="<!-- issue-dev:review -->"),
-    (.id="duplicate"), (.id="duplicate" | .isResolved=false),
-    (.id="manual" | .comments.nodes[0].body="Handle empty input")])' <<< "$answered")
-assert_pr 'confirmed owner resolution of a finding, not a command or reply' '.repairEvidence.openThreads == [] and .repairEvidence.resolvedThreads == ["manual","t"]'
-resolution_fixture=$fixture
-legacy_pr_fields=$(pr_snapshot 87 | jq -c '{repair,review,mergeReady}')
-fixture=$(jq 'del(.data.repository.pullRequest.reviewThreads.nodes[].resolvedBy)' <<< "$resolution_fixture")
-assert_pr 'legacy resolved thread does not prove who resolved it' '.repairEvidence.resolvedThreads == []'
-[[ $(pr_snapshot 87 | jq -c '{repair,review,mergeReady}') == "$legacy_pr_fields" ]]
-fixture=$(jq '.data.repository.pullRequest.reviewThreads.nodes |= [.[0] | .isResolved=false]' <<< "$resolution_fixture")
-assert_pr 'reopened finding uses the same ID and is not still resolved' '.repairEvidence.openThreads == ["t"] and .repairEvidence.resolvedThreads == []'
+answered_review=$(pr_snapshot 87 | jq -c .review)
+fixture=$(jq '.data.repository.pullRequest.reviewThreads.nodes[0] |=
+  (.isResolved = true | .resolvedBy = {__typename:"User",login:"YDOG-1"})' <<< "$answered")
+assert_pr 'same-account closure permits merge but earns no repair progress' '.mergeReady and .repair == null and
+  .repairEvidence == {failedChecks:[],passedChecks:[]}'
+[[ $(pr_snapshot 87 | jq -c .review) == "$answered_review" ]]
+snapshot_with_resolver=$(pr_snapshot 87)
+fixture=$(jq 'del(.data.repository.pullRequest.reviewThreads.nodes[0].resolvedBy)' <<< "$fixture")
+[[ $(pr_snapshot 87) == "$snapshot_with_resolver" ]]
+fixture=$(jq '.data.repository.pullRequest.reviewThreads.nodes[0].isResolved = false' <<< "$fixture")
+assert_pr 'reopened finding blocks merge' '(.mergeReady | not)'
 
 fixture=$(jq '.data.repository.pullRequest.reviewThreads.nodes[0].comments.nodes[1].author.login = "someone-else"' <<< "$answered")
 assert_pr 'untrusted reply cannot retire trusted feedback' '.repair != null'
@@ -149,21 +141,29 @@ fixture=$(jq '.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRo
   def run($app; $name; $conclusion): {__typename:"CheckRun",name:$name,status:"COMPLETED",conclusion:$conclusion,checkSuite:{app:{id:$app}}};
   def ctx($actor; $name; $state): {__typename:"StatusContext",context:$name,state:$state,creator:{id:$actor}};
   .state="FAILURE" | .contexts.nodes = [
-    run("app-a"; "lint"; "FAILURE"), run("app-b"; "lint"; "SUCCESS"),
+    run("app-a"; "lint"; "FAILURE"), run("app-b"; "lint"; "SUCCESS"), run("app-a"; "old-name"; "FAILURE"),
     run("app-a"; "duplicate"; "FAILURE"), run("app-a"; "duplicate"; "FAILURE"),
     run("app-a"; "overlap"; "SUCCESS"), (run("app-a"; "overlap"; null) | .status="QUEUED"),
     run("app-a"; "neutral"; "NEUTRAL"), run("app-a"; "cancelled"; "CANCELLED"),
     run("app-a"; "unknown-provider"; "SUCCESS"), run(null; "unknown-provider"; "FAILURE"),
     ctx("actor"; "legacy"; "FAILURE"), ctx("actor"; "errored"; "ERROR"), ctx(null; "no-creator"; "SUCCESS")])' <<< "$pr")
-assert_pr 'only identified, unambiguous check failures and successes' '.repairEvidence == {
-  openThreads:[],resolvedThreads:[],
-  failedChecks: ([["CheckRun","app-a","lint"],["StatusContext","actor","legacy"]] | map(tojson)),
+assert_pr 'only identified, unambiguous App check failures and successes' '.repairEvidence == {
+  failedChecks: ([["CheckRun","app-a","lint"],["CheckRun","app-a","old-name"]] | map(tojson)),
   passedChecks: ([["CheckRun","app-b","lint"]] | map(tojson))}'
-fixture=$(jq '.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup.contexts.nodes |= (
-  [.[] | select(.checkSuite.app.id == "app-a" and .name == "lint") | .id="different-run" | .conclusion="SUCCESS"] +
-  [.[] | select(.context == "legacy") | .id="different-status" | .state="SUCCESS" | .context="renamed"])' <<< "$fixture")
+fixture=$(jq '.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup |= (
+  .state="SUCCESS" | .contexts.nodes |= map(select(.checkSuite.app.id == "app-a" and (.name == "lint" or .name == "old-name")) |
+    .id=("rerun-" + .name) | .conclusion="SUCCESS" | if .name == "old-name" then .name="renamed" else . end))' <<< "$fixture")
 assert_pr 'a rerun can pass under the same identity, a renamed check cannot' '.repairEvidence.failedChecks == [] and
-  .repairEvidence.passedChecks == ([["CheckRun","app-a","lint"],["StatusContext","actor","renamed"]] | map(tojson)) and .repair == null'
+  .repairEvidence.passedChecks == ([["CheckRun","app-a","lint"],["CheckRun","app-a","renamed"]] | map(tojson)) and .repair == null'
+
+fixture=$(jq '.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup |= (
+  .state="FAILURE" | .contexts.nodes=[{__typename:"StatusContext",context:"legacy",state:"FAILURE",creator:{id:"owner"}}])' <<< "$pr")
+assert_pr 'commit status failure requests repair but earns no evidence' '.repair != null and .review == null and (.mergeReady | not) and
+  .repairEvidence == {failedChecks:[],passedChecks:[]}'
+fixture=$(jq '.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup |=
+  (.state="SUCCESS" | .contexts.nodes[0].state="SUCCESS")' <<< "$fixture")
+assert_pr 'commit status success permits merge but earns no evidence' '.repair == null and .review != null and .mergeReady and
+  .repairEvidence == {failedChecks:[],passedChecks:[]}'
 
 fixture=$(jq '.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup |=
   (.state="FAILURE" | .contexts.nodes=[])' <<< "$pr")

@@ -368,7 +368,7 @@ review_result_matches() {
 }
 
 snapshot_event() {
-  role='' id='' event='' delivery_only=0 repair_generation=''
+  role='' id='' event='' delivery_only=0 repair_generation='' repair_owner=''
   if [[ $kind == issue ]]; then
     issue_needs_pr "$snap" || return "$?"
     pending issue "$number" initial || return 1
@@ -387,11 +387,12 @@ snapshot_event() {
     issue=$(jq -r '.issue // empty' <<< "$snap")
     repair=$(jq -r '.repair // empty' <<< "$snap")
     review=$(jq -r '.review // empty' <<< "$snap")
-    if valid_number "$issue" && [[ -n $repair ]]; then
+    if valid_number "$issue"; then
       plan=$(repair_plan "$repair" "$issue") || return 2
-      if jq -e '.reason == "admit"' <<< "$plan" >/dev/null &&
+      if [[ -n $repair ]] && jq -e '.reason == "admit"' <<< "$plan" >/dev/null &&
         pending issue "$issue" "pr:$number:repair:$repair" "repair-$number-"; then
         repair_generation=$(jq -er '.reservation.index' <<< "$plan") || return 2
+        repair_owner=$(jq -cr '.ownerAuthorization // empty' <<< "$plan") || return 2
         return 0
       fi
     fi
@@ -578,7 +579,7 @@ select_event() {
         # on the base tip. Don't reset their journal or replay completed repairs.
         local revision
         revision=$(jq -c '[.head, .headRef, .base, .baseOid]' <<< "$snap") || return 2
-        dispatch=$(digest "$event:$revision${repair_generation:+:$repair_generation}")
+        dispatch=$(digest "$event:$revision${repair_generation:+:$repair_generation}${repair_owner:+:$repair_owner}")
       fi
       return 0 ;;
     1) return 1 ;;
@@ -791,7 +792,9 @@ run_event() {
     rm -f -- "$result_file"
   fi
   local cursor=0
-  if [[ -n $repair_signal ]]; then reserve_repair "$repair_signal" || return "$(( $? != 2 ))"; fi
+  if [[ -n $repair_signal ]]; then
+    reserve_repair "$repair_signal" "$((fetch_status != 0 || prepare_status != 0))" || return "$(( $? != 2 ))"
+  fi
   attempts=$((attempts + 1))
   if [[ $kind == issue ]]; then
     if [[ -f $record ]]; then read -r _ _ _ _ _ cursor _ < "$record"; fi
@@ -823,6 +826,9 @@ run_event() {
     prompt="Work on $repo Issue #$id on branch issue-dev/issue-$id; default base is $base at $base_head."
     if [[ $kind == pr ]]; then
       prompt+=" Resume work for PR #$number (observed HEAD $head); inspect current trusted feedback, CI failures and mergeability, then address what is actionable now."
+      if jq -e '.ciInfraConfirmed == true' <<< "$snap" >/dev/null; then
+        prompt+=" A verified GitHub-hosted runner acquisition cancellation is not a source failure. Do not edit source to address that cancellation or request a rerun."
+      fi
     else
       if [[ -n $parent ]]; then prompt+=" Initial authorization: autopilot parent #$parent."; fi
       prompt+=" Implement the issue and open its linked PR."
@@ -835,8 +841,10 @@ run_event() {
   local pi_rc=0 duration=${ISSUE_DEV_TIMEOUT:-60m}
   if [[ -n $repair_signal ]]; then
     if ! duration=$(remaining_repair_time) || [[ ! -f $state/enabled ]]; then
-      record_result started prepare-failed "$head"
-      return
+      # The recovery grant is now durable. Leave it unresolved so the next
+      # poll cannot take it as permission to launch without the owner's command.
+      if [[ -z $repair_owner ]]; then record_result started prepare-failed "$head" || return; fi
+      return 0
     fi
   fi
   (

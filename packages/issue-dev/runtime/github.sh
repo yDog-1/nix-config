@@ -246,6 +246,11 @@ pr_candidate_snapshot() {
 
 _issue_dev_fingerprint() {
   local snapshot=$1 key signals digest
+  if jq -e '.ciInfraCandidate != null' <<< "$snapshot" >/dev/null; then
+    # shellcheck source=ci-infra.sh
+    source "$runtime_dir/ci-infra.sh"
+    snapshot=$(suppress_confirmed_ci_infra "$snapshot") || return
+  fi
   for key in repair review; do
     signals=$(jq -c --arg key "$key" '.[$key]' <<<"$snapshot") || return
     if [[ $signals != null ]]; then

@@ -22,7 +22,7 @@ export TEST_HEAD_REF="issue-dev/issue-$TEST_ISSUE"
 mkdir -p "$HOME" "$scratch/bin" "$scratch/config" "$scratch/runtime"
 support=$(dirname -- "$CONTROLLER")
 cp -- "$CONTROLLER" "$scratch/runtime/issue-dev.sh"
-cp -- "$support"/{pr-stops.sh,status.sh,initial.sh,start-pi.py,initial-prs.graphql,issue-dependencies.graphql,repair-policy.py,repairs.sh} "$scratch/runtime/"
+cp -- "$support"/{pr-stops.sh,status.sh,initial.sh,start-pi.py,initial-prs.graphql,issue-dependencies.graphql,repair-policy.py,repairs.sh,ci-infra.sh} "$scratch/runtime/"
 cp -- "$support/github.sh" "$scratch/runtime/github-base.sh"
 export PATH="$scratch/bin:$PATH"
 
@@ -262,6 +262,10 @@ if [[ ${1:-} == graphql ]]; then
   fi
   exit
 fi
+case " $* " in
+  *" repos/$TEST_REPO/actions/jobs/2468 "*) cat "$TEST_LOG/ci-job.json"; exit ;;
+  *" repos/$TEST_REPO/check-runs/2468/annotations?per_page=100 "*) cat "$TEST_LOG/ci-annotations.json"; exit ;;
+esac
 pr_comments="$TEST_LOG/pr-comments.jsonl"
 pr_node="$ISSUE_DEV_CONFIG/pr-node.json"
 if [[ $# == 3 && $1 == --paginate && $2 == --slurp && $3 == "repos/$TEST_REPO/issues/$TEST_PR/comments" ]]; then
@@ -405,7 +409,7 @@ pr_snapshot_file() {
     'def signal: if . == "" then null else . end;
     {number:$number,trusted:true,issue:$issue,head:$head,base:"main",baseOid:$baseOid,headRef:$headRef,state:$state,
      draft:false,repair:($repair | signal),review:($review | signal),mergeReady:$mergeReady,
-     issueState:"OPEN",repairEvidence:{openThreads:[],resolvedThreads:[],failedChecks:[],passedChecks:[]}}' > "$ISSUE_DEV_CONFIG/pr.json"
+     issueState:"OPEN",repairEvidence:{failedChecks:[],passedChecks:[]}}' > "$ISSUE_DEV_CONFIG/pr.json"
 }
 
 pr_candidate_fixture() {
@@ -1398,11 +1402,11 @@ assert_repair_stop_notice() {
   ' "$TEST_LOG/review-writes.jsonl")" "posted $reason notices"
 }
 
-test_repair_no_progress() {
-  pr_candidate_fixture repair-no-progress
+test_repair_same_account_closure_no_progress() {
+  pr_candidate_fixture repair-same-account-closure-no-progress
   set_ci FAILURE
   local n writes previous=$head1
-  append_reviewer_thread later-resolved-by-outsider
+  add_review_thread false
   for n in {1..3}; do
     advance_repair_head "$previous" "No progress $n"
     previous=$(jq -r '.headRefOid' "$ISSUE_DEV_CONFIG/pr-node.json")
@@ -1412,9 +1416,9 @@ test_repair_no_progress() {
     count pi "$n"
   done
 
-  resolve_reviewer_thread later-resolved-by-outsider outsider
-  append_reviewer_thread never-observed-open
-  resolve_reviewer_thread never-observed-open yDog-1
+  # Even an older payload naming the shared account as resolver cannot prove reviewer progress.
+  update_pr_node '.reviewThreads.nodes[0] |=
+    (.isResolved = true | .resolvedBy = {__typename:"User",login:"yDog-1"})'
   for n in {4..5}; do
     advance_repair_head "$previous" "Still no progress $n"
     previous=$(jq -r '.headRefOid' "$ISSUE_DEV_CONFIG/pr-node.json")
@@ -1430,26 +1434,19 @@ test_repair_no_progress() {
   done
 }
 
-append_reviewer_thread() {
-  update_pr_node --arg id "$1" '.reviewThreads.nodes += [{id:$id,isResolved:false,resolvedBy:null,comments:{
-    pageInfo:{hasNextPage:false},nodes:[{id:("comment-" + $id),body:"<!-- issue-dev:review --> Handle case \($id)",
-      createdAt:"2026-01-02T00:00:00Z",lastEditedAt:null,isMinimized:false,state:"SUBMITTED",
-      author:{__typename:"User",login:"yDog-1"},replyTo:null}]}}]'
-}
-
-resolve_reviewer_thread() {
-  update_pr_node --arg id "$1" --arg resolver "$2" '(.reviewThreads.nodes[] | select(.id == $id)) |=
-    (.isResolved = true | .resolvedBy = {__typename:"User",login:$resolver})'
-}
-
-test_repair_verified_progress() {
-  pr_candidate_fixture repair-verified-progress
-  set_ci FAILURE
-  local n
+test_repair_verified_ci_progress() {
+  pr_candidate_fixture repair-verified-ci-progress
+  update_pr_node '.commits.nodes[0].commit.statusCheckRollup |=
+    (.state = "FAILURE" | .contexts.nodes = [range(1; 11) |
+      {__typename:"CheckRun",name:"check-\(.)",checkSuite:{app:{id:"ci-app"}},status:"COMPLETED",conclusion:"FAILURE"}])'
+  local n previous=$head1
   for n in {1..10}; do
-    if ((n > 1)); then resolve_reviewer_thread "thread-$((n - 1))" yDog-1; fi
-    append_reviewer_thread "thread-$n"
-    add_pr_command "fix-$n" yDog-1 2026-01-02T00:00:00Z '/agent fix'
+    if ((n > 1)); then
+      update_pr_node --arg name "check-$((n - 1))" '
+        (.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[] | select(.name == $name)).conclusion = "SUCCESS"'
+      advance_repair_head "$previous" "Fix check $((n - 1))"
+      previous=$(jq -r '.headRefOid' "$ISSUE_DEV_CONFIG/pr-node.json")
+    fi
     detect_pr
     count launcher "$n"
     count pi "$n"
@@ -1458,6 +1455,78 @@ test_repair_verified_progress() {
   count launcher 10
   count pi 10
   count review-writes 0
+}
+
+test_repair_blocked_head_rerun_is_not_progress() {
+  pr_candidate_fixture repair-blocked-head-rerun
+  update_pr_node '.commits.nodes[0].commit.statusCheckRollup |=
+    (.state = "FAILURE" | .contexts.nodes = ["check-X", "check-Y" |
+      {__typename:"CheckRun",name:.,checkSuite:{app:{id:"ci-app"}},status:"COMPLETED",conclusion:"FAILURE"}])'
+  local n blocked
+  for n in {1..3}; do
+    add_pr_command "fix-$n" yDog-1 2026-01-02T00:00:00Z '/agent fix'
+    detect_pr
+    count pi "$n"
+  done
+  advance_repair_head "$head1" "HEAD B first seen with two red checks"
+  blocked=$(jq -r '.headRefOid' "$ISSUE_DEV_CONFIG/pr-node.json")
+  detect_pr
+  assert_repair_stop_notice no-progress
+  count pi 3
+
+  update_pr_node '(.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[0]).conclusion = "SUCCESS"'
+  detect_pr
+  run_ok run pr
+  count launcher 3
+  count pi 3
+
+  advance_repair_head "$blocked" "HEAD C keeps the result from the HEAD B rerun"
+  detect_pr
+  run_ok run pr
+  count launcher 3
+  count pi 3
+  assert_repair_stop_notice no-progress
+}
+
+test_repair_hosted_runner_cancellation() {
+  local result
+  for result in unassigned assigned wrong-check multiple-failures; do
+    pr_candidate_fixture "repair-hosted-runner-$result"
+    update_pr_node --arg repo "$TEST_REPO" '
+      .commits.nodes[0].commit.statusCheckRollup |= (.state = "FAILURE" | .contexts.nodes = [{
+        __typename:"CheckRun",name:"Build",checkSuite:{app:{id:"app",databaseId:15368,slug:"github-actions"}},
+        detailsUrl:"https://github.com/\($repo)/actions/runs/1357/job/2468",
+        resourcePath:"/\($repo)/runs/2468",status:"COMPLETED",conclusion:"CANCELLED"}])'
+    jq -n --arg repo "$TEST_REPO" --arg head "$head1" --arg result "$result" '
+      {id:2468,run_id:1357,head_sha:$head,name:"Build",status:"completed",conclusion:"cancelled",
+       check_run_url:"https://api.github.com/repos/\($repo)/check-runs/2468",labels:["ubuntu-latest"],
+       runner_id:(if $result == "assigned" then 1 else 0 end),runner_name:"",steps:[]}' > "$TEST_LOG/ci-job.json"
+    printf '%s\n' '[{"path":".github","start_line":1,"end_line":1,"annotation_level":"failure","title":"","raw_details":"","message":"The job was not acquired by Runner of type hosted even after multiple attempts"}]' > "$TEST_LOG/ci-annotations.json"
+    if [[ $result == wrong-check ]]; then
+      update_pr_node '(.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[0]).resourcePath += "9"'
+    elif [[ $result == multiple-failures ]]; then
+      update_pr_node '.commits.nodes[0].commit.statusCheckRollup.contexts.nodes +=
+        [{__typename:"CheckRun",name:"Unit test",status:"COMPLETED",conclusion:"FAILURE"}]'
+    fi
+    detect_pr
+    if [[ $result == unassigned ]]; then
+      run_ok run pr
+      detect_pr
+      count launcher 0
+      count pi 0
+      count merged 0
+      local -a journal
+      shopt -s nullglob
+      journal=("$(issue_job)"/repair-*.event)
+      ((${#journal[@]} == 0)) || fail 'infra-only cancellation consumed a repair'
+      add_pr_command fix-owner yDog-1 2026-01-02T00:00:00Z '/agent fix'
+      detect_pr
+      [[ $(pi_value 0 prompt) == *'verified GitHub-hosted runner acquisition cancellation'* ]] ||
+        fail 'separate owner fix did not distinguish infrastructure evidence'
+    fi
+    count launcher 1
+    count pi 1
+  done
 }
 
 test_repair_queued_worker_replay() {
@@ -1487,7 +1556,7 @@ append_pr_retry_comment() {
   local id
   id=$(jq -s '(map(.id) | max // 0) + 1' "$TEST_LOG/pr-comments.jsonl")
   jq -cn --argjson id "$id" --arg login "$1" --arg time "$2" --arg body "$3" '
-    {id:$id,body:$body,user:{login:$login,type:"User"},created_at:$time,updated_at:$time}' >> "$TEST_LOG/pr-comments.jsonl"
+    {id:$id,node_id:"result-\($id)",body:$body,user:{login:$login,type:"User"},created_at:$time,updated_at:$time}' >> "$TEST_LOG/pr-comments.jsonl"
   add_pr_command "result-$id" "$1" "$2" "$3"
 }
 
@@ -2043,7 +2112,7 @@ for test in test_live_issue_status test_live_review_status test_live_start_retri
   test_review_result_skips_failed_or_unknown test_review_result_revalidates_target \
   test_merge_disabled test_revision_race test_dirty_completion test_merge_final_nonempty_line \
   test_merge_reconciles_without_pi test_pause_during_merge test_outstanding_repair_blocks_merge \
-  test_reap_unseen_merge test_repair_no_progress test_repair_verified_progress test_repair_queued_worker_replay \
+  test_reap_unseen_merge test_repair_same_account_closure_no_progress test_repair_verified_ci_progress test_repair_queued_worker_replay test_repair_blocked_head_rerun_is_not_progress test_repair_hosted_runner_cancellation \
   test_repair_legacy_recovery test_repair_legacy_notice_patch_retry test_repair_legacy_issue_closes_during_checkout \
   test_abnormal_exit test_retry_limit \
   test_pr_stop_review_reconciliation test_pr_stop_prepare test_pr_stop_result_staging test_pr_stop_manual_and_stale; do

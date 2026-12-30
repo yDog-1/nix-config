@@ -1,5 +1,7 @@
 """Read repair journals and decide admission; stdout is the controller protocol."""
 
+import fcntl
+import hashlib
 import json
 import os
 import re
@@ -14,40 +16,56 @@ START_LIMIT = 24
 WINDOW = 48 * 60 * 60
 PASS_LIMIT = 60 * 60
 LEGACY_LIMIT = 8
+OBSERVED_HEAD_LIMIT = 64
+OBSERVED_CHECK_LIMIT = 256
+OBSERVED_BYTES = (OBSERVED_HEAD_LIMIT + 1) * (OBSERVED_CHECK_LIMIT * 67 + 64) + 128
 HASH = re.compile(r"[0-9a-f]{64}")
 OID = re.compile(r"[0-9a-f]{40}")
+RETRYABLE_PHASES = {"prepare-failed", "exited"}
+EVENT_STATES = {("started", phase) for phase in {"prepare", "pi", "result"} | RETRYABLE_PHASES} | {
+    ("done", "result"), ("blocked", "pi"),
+}
+
+
+def check_ids(ids):
+    if not isinstance(ids, list) or any(not isinstance(i, str) or not i for i in ids):
+        raise ValueError("invalid repair evidence IDs")
+    distinct = set(ids)
+    if len(distinct) != len(ids):
+        raise ValueError("ambiguous repair evidence IDs")
+    return distinct
 
 
 def evidence(value):
-    keys = ("openThreads", "resolvedThreads", "failedChecks", "passedChecks")
-    if not isinstance(value, dict) or set(value) != set(keys):
+    if not isinstance(value, dict) or set(value) != {"failedChecks", "passedChecks"}:
         raise ValueError("invalid repair evidence")
-    for key in keys:
-        ids = value[key]
-        if not isinstance(ids, list) or any(not isinstance(i, str) or not i for i in ids):
-            raise ValueError("invalid repair evidence IDs")
-        if len(set(ids)) != len(ids):
-            raise ValueError("ambiguous repair evidence IDs")
-    if set(value["openThreads"]) & set(value["resolvedThreads"]) or set(value["failedChecks"]) & set(value["passedChecks"]):
+    if check_ids(value["failedChecks"]) & check_ids(value["passedChecks"]):
         raise ValueError("contradictory repair evidence")
     return value
 
 
 def progress(previous, current):
-    return {f"thread:{i}" for i in set(previous["openThreads"]) & set(current["resolvedThreads"])} | {
-        f"check:{i}" for i in set(previous["failedChecks"]) & set(current["passedChecks"])
-    }
+    if previous["head"] == current["head"]:
+        return set()
+    return {f"check:{i}" for i in set(previous["evidence"]["failedChecks"]) & set(current["evidence"]["passedChecks"])}
 
 
 def journals(job, pr):
     events = {}
     for path in sorted(job.glob(f"repair-{pr}-*.event")):
         fingerprint = path.stem.removeprefix(f"repair-{pr}-")
-        count, result, phase, head = path.read_text().split()
-        if (not HASH.fullmatch(fingerprint) or count not in ("1", "2", "3") or not OID.fullmatch(head)
-                or (result, phase) not in {("started", "prepare"), ("started", "pi"), ("started", "result"),
-                                           ("started", "prepare-failed"), ("started", "exited"),
-                                           ("done", "result"), ("blocked", "pi")}):
+        record = path.read_text().splitlines()
+        fields = record[0].split() if len(record) == 1 else []
+        if (not HASH.fullmatch(fingerprint) or len(fields) not in (2, 4)
+                or fields[0] not in ("1", "2", "3")):
+            raise ValueError("invalid repair event")
+        count, result = fields[:2]
+        # Before #84 the repair worker wrote only count and started/done.
+        if len(fields) == 2 and result in {"started", "done"}:
+            phase, head = "unknown", None
+        elif len(fields) == 4 and (result, fields[2]) in EVENT_STATES and OID.fullmatch(fields[3]):
+            phase, head = fields[2:]
+        else:
             raise ValueError("invalid repair event")
         events[fingerprint] = (int(count), result, phase, head)
     passes = []
@@ -67,6 +85,7 @@ def journals(job, pr):
 def decide(job, pr, event, snap, owner, now, configured_timeout):
     events, passes = journals(job, pr)
     total = sum(entry[0] for entry in events.values())
+    legacy = total - len(passes) >= LEGACY_LIMIT
     head = snap["head"]
 
     def stop(reason, phase="dispatch", count=total):
@@ -79,28 +98,33 @@ def decide(job, pr, event, snap, owner, now, configured_timeout):
     recovered = False
     previous = None
     for p in passes:
-        count, _, _, recorded_head = events.get(p["event"], (0, None, None, None))
+        count, _, recorded_phase, recorded_head = events.get(p["event"], (0, None, None, None))
         admitted[p["event"]] += 1
         expected = count - counts[p["event"]] + admitted[p["event"]]
         if p["attempt"] != expected or p["head"] != recorded_head or expected < 1:
             return stop("unknown-start", count=max(total, len(passes)))
-        earned = progress(previous, p["evidence"]) - credited if previous is not None else set()
+        earned = progress(previous, p) - credited if previous is not None else set()
         if p["credited"] != sorted(earned):
             raise ValueError("invalid repair progress record")
         if p["ownerRetry"] is not None:
-            if recovered or p["index"] != 1 or type(p["ownerRetry"]) is not int or p["ownerRetry"] < 1:
+            if (recovered or not legacy or type(p["ownerRetry"]) is not int or p["ownerRetry"] < 1
+                    or (expected == count and recorded_phase == "prepare-failed")):
                 raise ValueError("invalid legacy recovery record")
             recovered = True
         credited.update(earned)
         streak = 1 if earned else streak + 1
-        previous = p["evidence"]
+        previous = p
 
     count, result, phase, recorded_head = events.get(event, (0, "started", "dispatch", head))
-    if head != recorded_head:
+    # A headless completion only dedupes its exact fingerprint, which already
+    # includes the HEAD. Reservations above still require an explicit match.
+    if recorded_head is not None and head != recorded_head:
         raise ValueError("repair event doesn't match head")
     if any(entry[1] == "blocked" for entry in events.values()):
         return stop("manual-required", "pi", count or total)
-    if any(entry[1] == "started" and entry[2] not in {"prepare-failed", "exited"} for entry in events.values()):
+    # Retryable phases were introduced with reservations, never by V1 repair.
+    if any(state == "started" and (stage not in RETRYABLE_PHASES or fingerprint not in counts)
+           for fingerprint, (_, state, stage, _) in events.items()):
         return stop("unknown-start", "unknown")
     if result == "started" and count >= ATTEMPTS_PER_EVENT:
         return stop("attempt-limit", phase, count)
@@ -111,13 +135,12 @@ def decide(job, pr, event, snap, owner, now, configured_timeout):
     remaining = passes[0]["at"] + WINDOW - now if passes else WINDOW
     if remaining <= 0:
         return stop("repair-time-budget")
-    legacy = total - len(passes) >= LEGACY_LIMIT
     if legacy and not recovered and not owner:
         return stop("repair-limit")
     if not event or result == "done":
         return {"reason": "idle"}
     current = evidence(snap["repairEvidence"])
-    earned = progress(previous, current) - credited if previous is not None else set()
+    earned = progress(previous, {"head": head, "evidence": current}) - credited if previous is not None else set()
     if streak >= NO_PROGRESS_LIMIT and not earned:
         return stop("no-progress")
     duration = re.fullmatch(r"([1-9][0-9]{0,8})([smhd]?)", configured_timeout)
@@ -132,34 +155,157 @@ def decide(job, pr, event, snap, owner, now, configured_timeout):
     }
 
 
-def reserve(job, pr):
-    record = json.load(sys.stdin)
-    filename = job / f"repair-pass-{pr}-{record['index']:02}.json"
-    # Reserve durably before the event write or execution. A torn or unmatched
-    # reservation blocks admission; it is never replayed as a free attempt.
-    with filename.open("x") as stream:
-        json.dump(record, stream, separators=(",", ":"))
+def observation_path(job, pr):
+    return job / f"repair-observed-{pr}.json"
+
+
+def unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("ambiguous repair observation fields")
+    return result
+
+
+def read_observations(path):
+    if path.with_suffix(".tmp").exists():
+        raise ValueError("interrupted repair observation write")
+    with path.open("rb") as stream:
+        payload = stream.read(OBSERVED_BYTES + 1)
+    if len(payload) > OBSERVED_BYTES:
+        raise ValueError("oversize repair observation state")
+    state = json.loads(payload, object_pairs_hook=unique_fields)
+    if (not isinstance(state, dict) or set(state) != {"version", "heads", "reruns"}
+            or type(state["version"]) is not int or state["version"] != 1):
+        raise ValueError("unknown repair observation format")
+    heads, reruns = state["heads"], state["reruns"]
+
+    def valid_ids(ids):
+        return (isinstance(ids, list) and len(ids) <= OBSERVED_CHECK_LIMIT
+                and all(isinstance(item, str) and HASH.fullmatch(item) for item in ids)
+                and len(set(ids)) == len(ids))
+
+    if heads is None and reruns == []:
+        return state
+    if (not isinstance(heads, dict) or len(heads) > OBSERVED_HEAD_LIMIT or not valid_ids(reruns)
+            or any(not OID.fullmatch(head) or not ids or not valid_ids(ids) for head, ids in heads.items())):
+        raise ValueError("invalid repair observation state")
+    return state
+
+
+def check_hash(check):
+    return hashlib.sha256(check.encode("utf-8")).hexdigest()
+
+
+def observe(state, head, nonpassing, passing):
+    heads = state["heads"]
+    if heads is None:
+        return state
+    old_failed = set(heads.get(head, ()))
+    failed = old_failed | {check_hash(check) for check in nonpassing}
+    reruns = set(state["reruns"]) | (old_failed & {check_hash(check) for check in passing})
+    if (len(failed) > OBSERVED_CHECK_LIMIT or len(reruns) > OBSERVED_CHECK_LIMIT
+            or (failed and head not in heads and len(heads) >= OBSERVED_HEAD_LIMIT)):
+        # Never evict evidence to make room. Overflow permanently disables credit.
+        return {"version": 1, "heads": None, "reruns": []}
+    if failed:
+        heads = {**heads, head: sorted(failed)}
+    return {"version": 1, "heads": heads, "reruns": sorted(reruns)}
+
+
+def eligible_evidence(state, head, current):
+    heads = state["heads"]
+    passed = []
+    if heads is not None:
+        excluded = set(state["reruns"]) | set(heads.get(head, ()))
+        passed = [check for check in current["passedChecks"] if check_hash(check) not in excluded]
+    return {**current, "passedChecks": passed}
+
+
+def write_json(path, value):
+    with path.open("x") as stream:
+        json.dump(value, stream, separators=(",", ":"))
         stream.write("\n")
         stream.flush()
         os.fsync(stream.fileno())
-    fd = os.open(job, os.O_RDONLY | os.O_DIRECTORY)
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(fd)
     finally:
         os.close(fd)
 
 
+def observe_and_decide(job, pr, event, snap, owner, timeout):
+    head = snap["head"]
+    if not OID.fullmatch(head):
+        raise ValueError("invalid observed HEAD")
+    current = evidence(snap["repairEvidence"])
+    # Cancelled checks can mask a rerun but cannot prove a previous failure.
+    nonpassing = set(current["failedChecks"]) | check_ids(snap.get("repairNonPassingChecks", []))
+    passing = current["passedChecks"]
+    if nonpassing.intersection(passing):
+        raise ValueError("contradictory repair observation")
+    job.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = observation_path(job, pr)
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            previous = read_observations(path)
+        except FileNotFoundError:
+            previous = None
+        # Without a ledger, a preexisting reservation means past observations
+        # are unknown. Keep counting attempts, but do not revive progress credit.
+        if previous is None:
+            heads = None if any(job.glob(f"repair-pass-{pr}-*.json")) else {}
+            initial = {"version": 1, "heads": heads, "reruns": []}
+        else:
+            initial = previous
+        state = observe(initial, head, nonpassing, passing)
+        if state != previous:
+            staged = path.with_suffix(".tmp")
+            write_json(staged, state)
+            staged.replace(path)
+            sync_directory(job)
+        snap = {**snap, "repairEvidence": eligible_evidence(state, head, current)}
+        return decide(job, pr, event, snap, owner, int(time.time()), timeout)
+
+
+def reserve(job, pr):
+    record = json.load(sys.stdin)
+    head, index = record["head"], record["index"]
+    current = evidence(record["evidence"])
+    if not OID.fullmatch(head) or type(index) is not int or not 1 <= index <= START_LIMIT:
+        raise ValueError("invalid repair reservation")
+    path = observation_path(job, pr)
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        state = read_observations(path)
+        if eligible_evidence(state, head, current) != current:
+            raise ValueError("repair observation changed since admission")
+        # Reserve durably before the event write or execution. A torn or unmatched
+        # reservation blocks admission; it is never replayed as a free attempt.
+        write_json(job / f"repair-pass-{pr}-{index:02}.json", record)
+        sync_directory(job)
+
+
 def main():
     if sys.argv[1] == "reserve":
-        reserve(Path(sys.argv[2]), sys.argv[3])
-        return
+        try:
+            reserve(Path(sys.argv[2]), sys.argv[3])
+        except (KeyError, TypeError, ValueError, OSError, RecursionError) as error:
+            print(f"repair reservation refused: {error}", file=sys.stderr)
+            return 2
+        return 0
     job, pr, event, owner, timeout = sys.argv[1:]
     try:
-        result = decide(Path(job), pr, event, json.load(sys.stdin), int(owner), int(time.time()), timeout)
-    except (KeyError, TypeError, ValueError, OSError):
+        result = observe_and_decide(Path(job), pr, event, json.load(sys.stdin), int(owner), timeout)
+    except (KeyError, TypeError, ValueError, OSError, RecursionError):
         result = {"reason": "repair-state-unknown", "phase": "unknown", "count": 0}
     print(json.dumps(result, separators=(",", ":")))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

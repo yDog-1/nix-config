@@ -64,21 +64,19 @@ fragment IssueDevPullRequest on PullRequest {
               __typename
               ... on CheckRun {
                 name
+                detailsUrl
+                resourcePath
                 checkSuite {
                   app {
                     id
+                    databaseId
+                    slug
                   }
                 }
                 status
                 conclusion
               }
               ... on StatusContext {
-                context
-                creator {
-                  ... on Node {
-                    id
-                  }
-                }
                 state
               }
             }
@@ -111,10 +109,6 @@ fragment IssueDevPullRequest on PullRequest {
     nodes {
       id
       isResolved
-      resolvedBy {
-        __typename
-        login
-      }
       comments(first: 100) {
         pageInfo {
           hasNextPage

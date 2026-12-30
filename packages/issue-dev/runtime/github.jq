@@ -134,38 +134,58 @@ def ci($contexts):
        failure: (any($checks[]; . == "failure") and all($checks[]; . != "pending"))}
   end;
 
+def ci_infra_candidate:
+  # A cancelled run is only a candidate. REST must confirm the runner and
+  # annotation belong to this exact job before changing any repair signal.
+  map(select(check == "failure"))
+  | if length == 1 then
+      .[0] | select(.__typename == "CheckRun" and .conclusion == "CANCELLED"
+          and (.name | text) and .checkSuite.app.databaseId == 15368
+          and .checkSuite.app.slug == "github-actions")
+      | .name as $name
+      | (.resourcePath | strings | split("/")) as $check_path
+      | (.detailsUrl | strings | split("/"))
+      | select(length == 10 and .[:3] == ["https:", "", "github.com"]
+          and (.[3:5] | join("/") | same_repo)
+          and .[5:7] == ["actions", "runs"] and .[8] == "job"
+          and ([.[7], .[9]] | all(.[]; test("\\A[1-9][0-9]{0,14}\\z")))
+          and ($check_path | length) == 5 and $check_path[0] == ""
+          and ($check_path[1:3] | join("/") | same_repo)
+          and $check_path[3] == "runs" and $check_path[4] == .[9])
+      | {run: .[7], job: .[9], name: $name}
+    else empty end;
+
 def check_evidence:
-  map(if .__typename == "CheckRun" then
-        {kind: .__typename, name, provider: (try .checkSuite.app.id catch null),
-         outcome: (if .status == "COMPLETED" then .conclusion else null end)}
-      else
-        {kind: .__typename, name: .context, provider: (try .creator.id catch null), outcome: .state}
-      end | select(.name | text))
-  | group_by([.kind, .name])
+  # The shared account can set commit statuses and resolve review threads. Neither proves progress.
+  map(select(.__typename == "CheckRun" and (.name | text))
+      | {name, provider: (try .checkSuite.app.id catch null),
+         outcome: (if .status == "COMPLETED" then .conclusion else null end)})
+  | group_by(.name)
   # A row with no provider could be another instance of any same-name check.
   | map(select(all(.[]; .provider | text)) | group_by(.provider)[] | select(length == 1) | .[0]
-        | {id: ([.kind, .provider, .name] | tojson), outcome})
+        | {id: (["CheckRun", .provider, .name] | tojson), outcome})
   | {failedChecks: ([.[] | select(.outcome == "FAILURE") | .id] | sort),
-     passedChecks: ([.[] | select(.outcome == "SUCCESS") | .id] | sort)};
+     passedChecks: ([.[] | select(.outcome == "SUCCESS") | .id] | sort),
+     cancelledChecks: ([.[] | select(.outcome == "CANCELLED") | .id] | sort)};
 
-def comment:
+def comment_fields:
   require((.id | text) and (.createdAt | text) and (.body | type == "string")
-    and (.isMinimized | bool) and has("lastEditedAt"))
-  | select((.author | owner) and (.isMinimized | not));
+    and (.isMinimized | bool) and has("lastEditedAt"));
+def visible_owner_comment: select((.author | owner) and (.isMinimized | not));
+def comment: comment_fields | visible_owner_comment;
+def repair_owner_comments:
+  map(select(.author | owner)
+      | (.body | split("\n") | first | sub("\r$"; "")
+          | capture("\\A/agent retry-repair (?<head>[a-f0-9]{40})\\z").head) as $head
+      | require((.createdAt | timestamp) and (.lastEditedAt | . == null or timestamp))
+      | {id, head: $head, createdAt, eligible: ((.isMinimized | not) and .lastEditedAt == null)})
+  | unique_key(.id) | sort_by(.id);
 def stamp: [.id, (.lastEditedAt // .createdAt)];
 def command($verb): .body | test("^/agent " + $verb + "[ \\t]*(\\r?\\n|$)");
 def implementation: .body | contains("<!-- issue-dev:implementation -->");
 def implementation_reply: .replyTo != null and implementation;
 def actionable_feedback:
   (implementation or command("fix") or command("re-review") or (.body | test("^\\s*$"))) | not;
-def thread_evidence:
-  group_by(.id)
-  | map(select(length == 1) | .[0]
-        | select(any(.comments[]; actionable_feedback and
-            (.body | gsub("<!-- issue-dev:review -->"; "") | test("\\S")))))
-  | {openThreads: [.[] | select(.isResolved | not) | .id],
-     resolvedThreads: [.[] | select(.isResolved and
-       (.resolvedBy | type == "object" and (.login | text) and owner)) | .id]};
 def unanswered:
   reduce (sort_by(.lastEditedAt // .createdAt)[]) as $comment ([];
     if $comment | implementation_reply then [] else . + [$comment] end);
@@ -185,7 +205,8 @@ def signals($result):
   | ($commit.statusCheckRollup | if . == null then [] else .contexts | nodes end) as $contexts
   | ($commit.statusCheckRollup | ci($contexts)) as $ci
   | (.mergeable == "CONFLICTING" or (.mergeStateStatus | oneof(["DIRTY", "BEHIND"]))) as $needs_base
-  | (.comments | nodes | map(comment)) as $top
+  | (.comments | nodes | map(comment_fields)) as $conversation
+  | ($conversation | map(visible_owner_comment)) as $top
   | (.reviewThreads | nodes | map(require((.id | text) and (.isResolved | bool))
       | .comments |= (nodes | map(require(has("replyTo") and (.state | oneof(["PENDING", "SUBMITTED"])))
         | select(.state == "SUBMITTED") | comment)))) as $threads
@@ -199,8 +220,12 @@ def signals($result):
   | [$threads[].comments[] | select(implementation_reply) | stamp] as $replies
   # Own tagged thread resolution changes the merge gate, not the review event.
   | [$threads[] | select(.isResolved and (.comments[0].body // "" | contains("<!-- issue-dev:review -->") | not)) | .id] as $resolved
+  | ($contexts | check_evidence) as $evidence
   | $result + {
-      repairEvidence: (($threads | thread_evidence) + ($contexts | check_evidence)),
+      repairEvidence: ($evidence | del(.cancelledChecks)),
+      repairNonPassingChecks: $evidence.cancelledChecks,
+      repairOwnerComments: ($conversation | repair_owner_comments),
+      ciInfraCandidate: (if (.isDraft | not) and $ci.failure then ($contexts | ci_infra_candidate) // null else null end),
       repair: (if .isDraft then
                  if ($fix | length) > 0 then [$result.head, ($fix | unique)] else null end
                elif ($feedback + $fix | length) > 0 or $ci.failure or $needs_base then
