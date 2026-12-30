@@ -39,6 +39,18 @@
       touch "$out"
     '';
 
+  idd-golden =
+    pkgs.runCommand "idd-golden-contract" {
+      nativeBuildInputs = [pkgs.bash pkgs.git pkgs.python3];
+      src = pkgs.lib.fileset.toSource {
+        root = ../tests;
+        fileset = pkgs.lib.fileset.unions [../tests/idd-golden.py ../tests/idd-golden ../tests/issue-dev-autopilot.py];
+      };
+    } ''
+      python3 -B "$src/idd-golden.py" ${pkgs.lib.getExe self.packages.${system}.idd}
+      touch "$out"
+    '';
+
   issue-dev = let
     inherit (self.homeConfigurations.ydog-1) config;
     inherit (config.xdg) configFile;

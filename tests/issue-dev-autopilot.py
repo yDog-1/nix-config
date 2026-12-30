@@ -3,6 +3,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import select
 import shutil
 import signal
@@ -84,10 +85,43 @@ def log(name, value):
         f.write(json.dumps(value) + "\n")
 
 
+def merge_receipts(repo, number):
+    job = Path(os.environ["XDG_STATE_HOME"], "issue-dev", "jobs", repo, f"pr-{number}")
+    return [read(path) for path in sorted(job.glob("*.event.merge"))]
+
+
+def check_graphql_args(args, query, fields):
+    # Validate flags and fields as well as the recognized query name. In
+    # particular, never interpret a request with an added method as a read.
+    if query == "pr.graphql" and args[-1] == "--include":
+        args = args[:-1]
+    expected = {"query": "-F"}
+    assert fields["query"].startswith("@/"), fields
+    if query == "issue-abandon-command.graphql":
+        expected.update(id="-F")
+        assert fields["id"], fields
+    else:
+        expected.update(owner="-f", name="-f")
+        assert f'{fields["owner"]}/{fields["name"]}' in {REPO, OTHER}, fields
+        if query not in {"initial-queue.graphql", "initial-prs.graphql", "investigation-queue.graphql"}:
+            expected.update(number="-F")
+            assert re.fullmatch(r"[1-9][0-9]{0,9}", fields["number"]), fields
+        if query in {"issue.graphql", "issue-abandon.graphql"}:
+            expected.update(head="-f")
+            assert fields["head"] == f'issue-dev/issue-{fields["number"]}', fields
+    assert fields.keys() == expected.keys(), args
+    assert len(args) == 2 * len(expected) and all(
+        expected[value.split("=", 1)[0]] == flag for flag, value in zip(args[::2], args[1::2], strict=True)
+    ), args
+
+
 def gh(args):
+    golden = os.environ.get("GOLDEN_FIXTURE")
     if args[:2] == ["api", "graphql"]:
         fields = dict(arg.split("=", 1) for arg in args[2:] if "=" in arg)
         query = Path(fields["query"]).name
+        if golden:
+            check_graphql_args(args[2:], query, fields)
         if query == "issue-abandon-command.graphql":
             node = None
             for path in Path(os.environ["MOCK_ROOT"]).glob("comments-*"):
@@ -116,6 +150,21 @@ def gh(args):
                 node["nameWithOwner"] = OTHER
             if os.environ.get("INCOMPLETE_INVESTIGATION_QUEUE"):
                 node["issues"]["pageInfo"]["hasNextPage"] = True
+        elif query == "pr.graphql" and os.environ.get("GOLDEN_FIXTURE"):
+            log("pr-reads", [repo, int(number)])
+            remaining = int(os.environ.get("PR_BUSY_READS", "0"))
+            if remaining and len((Path(os.environ["MOCK_ROOT"]) / "pr-reads").read_text().splitlines()) <= remaining:
+                print('HTTP/2.0 503 Service Unavailable\nRetry-After: 0\n\n{}')
+                sys.exit(1)
+            pr = next((p for p in data["prs"] if p["number"] == int(number)), None)
+            if (pr and (new_head := os.environ.get("MERGE_CHANGED_HEAD"))
+                    and any(receipt["status"] == "proposed" for receipt in merge_receipts(repo, number))):
+                # Only the post-proposal read sees the changed revision. Pi
+                # and the start observer have already completed by this point.
+                pr["headRefOid"] = new_head
+                pr["commits"]["nodes"][0]["commit"]["oid"] = new_head
+                log("changed-pr-reads", [repo, int(number), new_head])
+            node["pullRequest"] = pr
         elif query == "initial-prs.graphql":
             node["pullRequests"] = conn([pr for pr in data["prs"] if pr["state"] == "OPEN"])
             if data.get("incomplete_prs"):
@@ -141,11 +190,33 @@ def gh(args):
     elif args == ["api", "user", "--jq", ".login"]:
         print("yDog-1")
     elif args[:3] == ["api", "--paginate", "--slurp"]:
+        if golden:
+            assert len(args) == 4 and re.fullmatch(r"repos/yDog-1/(widget|other)/issues/[1-9][0-9]*/comments", args[-1]), args
         parts = args[-1].split("/")
         file = Path(os.environ["MOCK_ROOT"], f"comments-{parts[2]}-{parts[4]}")
         print(json.dumps([read(file) if file.exists() else []]))
+    elif args[:3] == ["api", "--method", "PUT"] and os.environ.get("GOLDEN_FIXTURE"):
+        # No Git or GitHub mutation: even a confirmed response is synthetic.
+        outcome = os.environ.get("MERGE_RESPONSE")
+        endpoint = os.environ.get("MERGE_ENDPOINT", "")
+        sha = os.environ.get("MERGE_SHA", "")
+        assert outcome in {"confirmed", "ambiguous"}, args
+        assert re.fullmatch(r"repos/yDog-1/(widget|other)/pulls/[1-9][0-9]*/merge", endpoint), args
+        assert re.fullmatch(r"[0-9a-f]{40}", sha), args
+        assert args[3:] == [endpoint, "-f", f"sha={sha}", "-f", "merge_method=squash"], args
+        _, owner, repo, _, number, _ = endpoint.split("/")
+        receipts = [[receipt["status"], receipt["head"]] for receipt in merge_receipts(f"{owner}/{repo}", number)]
+        log("merge-requests", dict(args=args[2:], receipts=receipts))
+        if outcome == "ambiguous":
+            sys.exit("mock connection lost after merge request")
+        print('{"merged":true}')
     elif args[:2] == ["api", "--method"]:
-        method, endpoint, _, body = args[2:]
+        method, endpoint, flag, body = args[2:]
+        if golden:
+            assert flag == "-f" and body.startswith("body="), args
+            tail = {"POST": r"[1-9][0-9]*/comments", "PATCH": r"comments/[1-9][0-9]*"}[method]
+            assert re.fullmatch(r"repos/yDog-1/(widget|other)/issues/" + tail, endpoint), args
+            log("writes", [method, endpoint, body.removeprefix("body=")])
         parts = endpoint.split("/")
         repo = parts[2]
         stamp = "2026-01-02T00:00:00Z"
@@ -180,7 +251,15 @@ def gh(args):
 
 def mock(name, args):
     if name == "gh":
-        gh(args)
+        try:
+            gh(args)
+        except Exception:
+            # Record parser errors and unknown operations even if the caller
+            # suppresses stderr and ignores the return code. Scripted API
+            # failures use SystemExit and do not go through this path.
+            if os.environ.get("GOLDEN_FIXTURE"):
+                log("unexpected-gh", args)
+            raise
     elif name == "ghq":
         assert args == ["root"]
         print(Path(os.environ["MOCK_ROOT"], "ghq"))
@@ -189,28 +268,55 @@ def mock(name, args):
             assert "--json" in args and any(arg.startswith("herdr.tab=") for arg in args)
             print(os.environ.get("MOCK_ACTIVE_TERMINALS", '{"terminals":[]}'))
             return
-        command = args[args.index("--") + 1:]
+        separator = args.index("--")
+        command = args[separator + 1:]
+        if os.environ.get("GOLDEN_FIXTURE"):
+            log("core", args[:separator])
+            assert command[0] == os.environ["ISSUE_DEV_BIN"], command
         log("queued", command)
         if not os.environ.get("QUEUE_ONLY"):
             os.execvp(command[0], command)
     elif name == "git":
+        if os.environ.get("GOLDEN_FIXTURE") and "push" in args:
+            log("unexpected-git", args)
+            sys.exit(2)
         if os.environ.get("FAIL_FETCH") and "fetch" in args:
             sys.exit(1)
         git = os.environ["REAL_GIT"]
         os.execv(git, [git, *args])
     else:
         assert name == "pi"
-        prompt = args[-1]
-        _, _, repo, _, number, *_ = prompt.split()
-        number = int(number.removeprefix("#"))
-        log("starts", [repo, number, prompt])
-        log("sessions", [args[args.index("--session-dir") + 1], args[args.index("--session-id") + 1], os.getcwd()])
+        golden = os.environ.get("GOLDEN_FIXTURE")
+        cwd = os.getcwd()
+        if golden:
+            log("pi-invocations", dict(argv=args, cwd=cwd))
+        try:
+            prompt = args[-1]
+            if golden and prompt.startswith("Review "):
+                _, repo, _, number, *_ = prompt.split()
+            else:
+                _, _, repo, _, number, *_ = prompt.split()
+            number = int(number.removeprefix("#"))
+            if golden:
+                head = sp.check_output(["git", "rev-parse", "--verify", "HEAD"], text=True).strip()
+                assert re.fullmatch(r"[0-9a-f]{40}", head), head
+                log("pi-revisions", head)
+            log("starts", [repo, number, prompt])
+            log("sessions", [args[args.index("--session-dir") + 1], args[args.index("--session-id") + 1], cwd])
+        except Exception as error:
+            if golden:
+                log("unexpected-pi", type(error).__name__)
+            raise
         if os.environ.get("HOLD_PI"):
             print(f"MOCK PI STARTED {os.getpgrp()} {os.getpid()}", flush=True)
             signal.pause()
         elif os.environ.get("RECLOSE_PR_AT"):
             change_pr(repo, number, "CLOSED", closed_at=os.environ["RECLOSE_PR_AT"])
             sys.exit(1)
+        elif os.environ.get("GOLDEN_FIXTURE"):
+            if result := os.environ.get("PI_RESULT"):
+                print(result)
+            sys.exit(int(os.environ.get("PI_EXIT", "0")))
         elif not os.environ.get("NO_PR"):
             change_pr(repo, number, "OPEN")
 
@@ -233,7 +339,7 @@ def init(repo):
     write(model_file(repo), dict(issues={str(i["number"]): i for i in issues}, prs=[bot, unrelated]))
 
 
-def test(root):
+def setup(root):
     state_home = root / "state-home"
     state = state_home / "issue-dev"
     config_home = root / "config-home"
@@ -272,6 +378,12 @@ def test(root):
         (root / "ghq/github.com/yDog-1").mkdir(parents=True, exist_ok=True)
         git("clone", url, root / "ghq/github.com" / repo)
         init(repo)
+
+    return state, package, git
+
+
+def test(root):
+    state, package, git = setup(root)
 
     def run(*args, status=0, stdin="", **env):
         proc = sp.run([package, *args], env=os.environ | env, input=stdin, timeout=25, capture_output=True, text=True)
