@@ -146,14 +146,48 @@ func atomicFile(path string, data []byte) error {
 	defer dir.Close()
 	return dir.Sync()
 }
+
+const maxMergeReceiptBytes = 8 << 20
+
+func readMergeReceipt(path string) (object, error) {
+	data, err := readStateFile(path, maxMergeReceiptBytes)
+	if err != nil {
+		return nil, err
+	}
+	v, err := parseObject(data)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateMergeReceipt(v); err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
+func validateMergeReceipt(v object) error {
+	status := fieldString(v, "status")
+	if (status != "proposed" && status != "sent") || !headRE.MatchString(fieldString(v, "head")) {
+		return fmt.Errorf("invalid merge receipt status or head")
+	}
+	return nil
+}
+
 func writeVerdict(path string, v object, status string) error {
 	s, _ := json.Marshal(status)
 	v["status"] = s
-	b, e := json.Marshal(v)
-	if e != nil {
-		return e
+	if err := validateMergeReceipt(v); err != nil {
+		return err
 	}
-	return atomicFile(path, append(b, '\n'))
+	var data bytes.Buffer
+	enc := json.NewEncoder(&data)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return err
+	}
+	if data.Len() > maxMergeReceiptBytes {
+		return fmt.Errorf("merge receipt exceeds %d bytes", maxMergeReceiptBytes)
+	}
+	return atomicFile(path, data.Bytes())
 }
 
 // TryMerge performs at most one PUT, persisting sent before issuing it.
@@ -161,13 +195,12 @@ func (t ReviewTransaction) TryMerge(ctx context.Context) error {
 	if !t.IO.MergeEnabled() {
 		return nil
 	}
-	raw, e := readInitialFile(t.Record + ".merge")
+	approved, e := readMergeReceipt(t.Record + ".merge")
 	if e != nil {
 		return e
 	}
-	approved, e := parseObject(raw)
-	if e != nil {
-		return e
+	if !is(approved, "status", `"proposed"`) {
+		return nil
 	}
 	freshRaw, e := t.IO.Snapshot(ctx, t.Number)
 	if e != nil {
@@ -175,14 +208,11 @@ func (t ReviewTransaction) TryMerge(ctx context.Context) error {
 		return nil
 	}
 	fresh, e := parseObject(freshRaw)
-	if e != nil || !is(fresh, "trusted", "true") || !is(fresh, "state", `"OPEN"`) || !is(fresh, "draft", "false") || !is(fresh, "mergeReady", "true") || !is(fresh, "repair", "null") || !isNumber(fresh["issue"]) || !is(approved, "status", `"proposed"`) || !sameFields(fresh, approved, "head", "base", "baseOid", "headRef", "issue", "review") {
+	if e != nil || !is(fresh, "trusted", "true") || !is(fresh, "state", `"OPEN"`) || !is(fresh, "draft", "false") || !is(fresh, "mergeReady", "true") || !is(fresh, "repair", "null") || !isNumber(fresh["issue"]) || !sameFields(fresh, approved, "head", "base", "baseOid", "headRef", "issue", "review") {
 		t.IO.Log("merge deferred: GitHub gates or revision changed for %s PR #%d", t.Repo, t.Number)
 		return nil
 	}
 	head := fieldString(approved, "head")
-	if !headRE.MatchString(head) {
-		return fmt.Errorf("invalid approved head")
-	}
 	if !t.IO.MergeEnabled() {
 		return nil
 	}

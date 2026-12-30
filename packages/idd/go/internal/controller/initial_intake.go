@@ -108,6 +108,10 @@ func (e Engine) PlanInitial(ctx context.Context, number, parent github.Number) (
 }
 
 func readInitialFile(path string) ([]byte, error) {
+	return readStateFile(path, 64<<10)
+}
+
+func readStateFile(path string, limit int64) ([]byte, error) {
 	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
@@ -118,15 +122,18 @@ func readInitialFile(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() || info.Size() > 65536 {
-		return nil, errors.New("invalid initial journal")
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("state file is not regular")
 	}
-	data, err := io.ReadAll(io.LimitReader(file, 65537))
+	if info.Size() > limit {
+		return nil, fmt.Errorf("state file exceeds %d bytes", limit)
+	}
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > 65536 {
-		return nil, errors.New("oversized initial journal")
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("state file exceeds %d bytes", limit)
 	}
 	return data, nil
 }

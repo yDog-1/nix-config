@@ -171,14 +171,11 @@ func (e Engine) planPR(ctx context.Context, number github.Number, snapshot strin
 			mergeRecord = true
 		}
 		if mergeRecord && e.mergeEnabled() && s.MergeReady && s.Repair == nil {
-			var merge struct {
-				Status string `json:"status"`
-			}
-			data, err := readInitialFile(path)
-			if err != nil || json.Unmarshal(data, &merge) != nil {
+			merge, err := readMergeReceipt(path)
+			if err != nil {
 				return p, 2
 			}
-			if merge.Status == "proposed" {
+			if fieldString(merge, "status") == "proposed" {
 				return finish()
 			}
 		}

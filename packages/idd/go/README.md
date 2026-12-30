@@ -10,6 +10,13 @@ nonblocking `flock` files protect both implementations. An unrecognized journal
 is not permission to start again. An unconfirmed merge request keeps its `sent`
 receipt, so a later process cannot send the same request again.
 
+Merge receipts (`.event.merge`) from either controller must be regular files
+and at most 8 MiB, including the trailing newline if present. Go checks the same
+limit before replacing a receipt. An invalid or oversized existing receipt is
+left untouched and does not authorize a merge. If you encounter one, keep it
+in place and verify the PR's state on GitHub before deciding how to proceed;
+do not delete it to retry an uncertain merge.
+
 Run these checks without activating Home Manager:
 
 ```sh
