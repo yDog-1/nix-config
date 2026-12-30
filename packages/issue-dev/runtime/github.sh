@@ -1,12 +1,91 @@
 # Sourced by the controller; GH credentials and repository are inherited.
+_issue_dev_pr_retry_delay() {
+  local status=$1 line name delay='' remaining='' value
+  while IFS= read -r line; do
+    line=${line%$'\r'}
+    [[ $line =~ ^[a-zA-Z0-9_-]+: ]] || return 1
+    value=${line#*:}
+    name=${line%%:*}
+    case ${name,,} in
+      retry-after)
+        [[ -z $delay && $value =~ ^[[:blank:]]*([0-2])[[:blank:]]*$ ]] || return 1
+        delay=${BASH_REMATCH[1]}
+        ;;
+      x-ratelimit-remaining)
+        [[ -z $remaining && $value =~ ^[[:blank:]]*[1-9][0-9]*[[:blank:]]*$ ]] || return 1
+        remaining=$value
+        ;;
+    esac
+  done
+  case $status in
+    502|503|504) printf '%s\n' "${delay:-1}" ;;
+    429) [[ -n $delay ]] && printf '%s\n' "$delay" ;;
+    *) return 1 ;;
+  esac
+}
+
+# Only the fixed, read-only single-PR query uses HTTP metadata for retries.
+# The observer's gh shell wrapper already has its own timeout; preserve its
+# single-shot behavior (and the in-process gh fixtures' calling convention).
+_issue_dev_read_pr() {
+  if [[ $(type -t gh) == function ]]; then
+    gh api graphql "$@"
+    return
+  fi
+  local response line status headers delay rc attempt
+  for attempt in 1 2; do
+    rc=0
+    response=$(
+      rc=0
+      timeout --kill-after=1s 5s gh api graphql "$@" --include || rc=$?
+      printf '\n.' # Preserve the header terminator even if gh prints no body.
+      exit "$rc"
+    ) || rc=$?
+    response=${response%$'\n.'}
+    if [[ $response != HTTP/* ]]; then
+      ((rc == 0)) || return "$rc"
+      printf '%s\n' "$response"
+      return
+    fi
+    # gh emits a LF status line and CRLF headers. Read through the first
+    # blank line without treating anything in the JSON body as metadata.
+    line=${response%%$'\n'*}
+    [[ ${line%$'\r'} =~ ^HTTP/[0-9.]+\ ([0-9]{3})(\ [^[:cntrl:]]*)?$ ]] || return 1
+    status=${BASH_REMATCH[1]} headers=''
+    response=${response#*$'\n'}
+    while [[ $response == *$'\n'* ]]; do
+      line=${response%%$'\n'*}
+      response=${response#*$'\n'}
+      [[ -n ${line%$'\r'} ]] || break
+      headers+="$line"$'\n'
+    done
+    [[ -z ${line%$'\r'} ]] || return 1
+    if ((rc == 0)); then
+      [[ $status == 2[0-9][0-9] ]] || return 1
+      printf '%s\n' "$response"
+      return
+    fi
+    # gh uses 1 for API failures. A watchdog timeout/kill must not retry,
+    # even if the process already printed a retryable status line.
+    ((rc == 1 && attempt == 1)) || return "$rc"
+    delay=$(printf '%s' "$headers" | _issue_dev_pr_retry_delay "$status") || return "$rc"
+    if [[ $delay != 0 ]]; then sleep "$delay" || return 1; fi
+  done
+}
+
 _issue_dev_snapshot() {
   local kind=$1 requested=$2 query=$1 response
   shift 2
   if [[ $kind == merged ]]; then query=issue; fi
   local number_arg=()
   if [[ -n $requested ]]; then number_arg=(-F "number=$requested"); fi
-  response=$(gh api graphql -F "query=@$runtime_dir/$query.graphql" \
-    -f "owner=${repo%%/*}" -f "name=${repo#*/}" "${number_arg[@]}" "$@") || return
+  local args=(-F "query=@$runtime_dir/$query.graphql" -f "owner=${repo%%/*}"
+    -f "name=${repo#*/}" "${number_arg[@]}" "$@")
+  if [[ $kind == pr ]]; then
+    response=$(_issue_dev_read_pr "${args[@]}") || return
+  else
+    response=$(gh api graphql "${args[@]}") || return
+  fi
   _issue_dev_normalize "$kind" "$requested" <<<"$response"
 } 2>/dev/null
 
@@ -28,7 +107,11 @@ _issue_dev_complete_pr_comments() {
     printf '%s\n' "$original"
     return
   fi
-  pages=$(gh api graphql --paginate --slurp -F "query=@$runtime_dir/pr-comments.graphql" \
+  # Bound the entire paginated read. Do not retry a batch without unambiguous
+  # status and rate-limit metadata for the particular page that failed.
+  local gh_command=(gh)
+  if [[ $(type -t gh) != function ]]; then gh_command=(timeout --kill-after=1s 10s gh); fi
+  pages=$("${gh_command[@]}" api graphql --paginate --slurp -F "query=@$runtime_dir/pr-comments.graphql" \
     -f "owner=${repo%%/*}" -f "name=${repo#*/}" -F "number=$page_number") || return
   printf '%s\n%s\n' "$original" "$pages" | jq -ces --arg kind "$kind" --arg repo "$repo" '
     def require($ok): if $ok then . else error("incomplete PR comment pagination") end;

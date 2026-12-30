@@ -124,15 +124,29 @@ def check:
       end
   end;
 
-def ci:
+def ci($contexts):
   if . == null then {success: false, failure: false}
   else
     require(.state | oneof(["EXPECTED", "ERROR", "FAILURE", "PENDING", "SUCCESS"]))
-    | (.contexts | nodes | map(check)) as $checks
+    | ($contexts | map(check)) as $checks
     | {success: (.state == "SUCCESS" and any($checks[]; . == "success")
         and all($checks[]; . == "success" or . == "neutral")),
        failure: (any($checks[]; . == "failure") and all($checks[]; . != "pending"))}
   end;
+
+def check_evidence:
+  map(if .__typename == "CheckRun" then
+        {kind: .__typename, name, provider: (try .checkSuite.app.id catch null),
+         outcome: (if .status == "COMPLETED" then .conclusion else null end)}
+      else
+        {kind: .__typename, name: .context, provider: (try .creator.id catch null), outcome: .state}
+      end | select(.name | text))
+  | group_by([.kind, .name])
+  # A row with no provider could be another instance of any same-name check.
+  | map(select(all(.[]; .provider | text)) | group_by(.provider)[] | select(length == 1) | .[0]
+        | {id: ([.kind, .provider, .name] | tojson), outcome})
+  | {failedChecks: ([.[] | select(.outcome == "FAILURE") | .id] | sort),
+     passedChecks: ([.[] | select(.outcome == "SUCCESS") | .id] | sort)};
 
 def comment:
   require((.id | text) and (.createdAt | text) and (.body | type == "string")
@@ -142,6 +156,16 @@ def stamp: [.id, (.lastEditedAt // .createdAt)];
 def command($verb): .body | test("^/agent " + $verb + "[ \\t]*(\\r?\\n|$)");
 def implementation: .body | contains("<!-- issue-dev:implementation -->");
 def implementation_reply: .replyTo != null and implementation;
+def actionable_feedback:
+  (implementation or command("fix") or command("re-review") or (.body | test("^\\s*$"))) | not;
+def thread_evidence:
+  group_by(.id)
+  | map(select(length == 1) | .[0]
+        | select(any(.comments[]; actionable_feedback and
+            (.body | gsub("<!-- issue-dev:review -->"; "") | test("\\S")))))
+  | {openThreads: [.[] | select(.isResolved | not) | .id],
+     resolvedThreads: [.[] | select(.isResolved and
+       (.resolvedBy | type == "object" and (.login | text) and owner)) | .id]};
 def unanswered:
   reduce (sort_by(.lastEditedAt // .createdAt)[]) as $comment ([];
     if $comment | implementation_reply then [] else . + [$comment] end);
@@ -158,7 +182,8 @@ def signals($result):
     has("reviewDecision") and (.reviewDecision | oneof([null, "APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED"])))
   | (.commits.nodes | require(type == "array" and length == 1) | .[0].commit
     | require(.oid == $result.head and (.committedDate | text) and has("statusCheckRollup"))) as $commit
-  | ($commit.statusCheckRollup | ci) as $ci
+  | ($commit.statusCheckRollup | if . == null then [] else .contexts | nodes end) as $contexts
+  | ($commit.statusCheckRollup | ci($contexts)) as $ci
   | (.mergeable == "CONFLICTING" or (.mergeStateStatus | oneof(["DIRTY", "BEHIND"]))) as $needs_base
   | (.comments | nodes | map(comment)) as $top
   | (.reviewThreads | nodes | map(require((.id | text) and (.isResolved | bool))
@@ -166,7 +191,7 @@ def signals($result):
         | select(.state == "SUBMITTED") | comment)))) as $threads
   | ($threads | map(.comments |= unanswered)) as $unanswered
   | [$unanswered[] | select(.isResolved | not) | .comments[]
-      | select((implementation or command("fix") or command("re-review") or (.body | test("^\\s*$"))) | not) | stamp] as $feedback
+      | select(actionable_feedback) | stamp] as $feedback
   | [$top[], $unanswered[].comments[] | select((implementation | not) and command("fix")
       and (.lastEditedAt // .createdAt) >= $commit.committedDate) | stamp] as $fix
   | [$top[], $threads[].comments[] | select((implementation | not) and command("re-review")
@@ -175,6 +200,7 @@ def signals($result):
   # Own tagged thread resolution changes the merge gate, not the review event.
   | [$threads[] | select(.isResolved and (.comments[0].body // "" | contains("<!-- issue-dev:review -->") | not)) | .id] as $resolved
   | $result + {
+      repairEvidence: (($threads | thread_evidence) + ($contexts | check_evidence)),
       repair: (if .isDraft then
                  if ($fix | length) > 0 then [$result.head, ($fix | unique)] else null end
                elif ($feedback + $fix | length) > 0 or $ci.failure or $needs_base then

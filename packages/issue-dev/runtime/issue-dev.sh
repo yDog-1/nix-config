@@ -7,7 +7,7 @@ config_dir=${ISSUE_DEV_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/issue-dev}
 prompt_dir=${ISSUE_DEV_PROMPTS:-$config_dir}
 state=${ISSUE_DEV_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/issue-dev}
 launcher=${ISSUE_DEV_LAUNCHER:-issue-dev}
-readonly attempt_limit=3 repair_limit=8
+readonly attempt_limit=3
 export GH_HOST=github.com GH_PROMPT_DISABLED=1 GIT_TERMINAL_PROMPT=0
 unset GH_DEBUG GIT_TRACE GIT_TRACE_CURL GIT_CURL_VERBOSE
 
@@ -22,6 +22,8 @@ if [[ ! -f $state/enabled ]]; then
 fi
 # shellcheck source=github.sh
 source "$runtime_dir/github.sh"
+# shellcheck source=repairs.sh
+source "$runtime_dir/repairs.sh"
 # shellcheck source=pr-stops.sh
 source "$runtime_dir/pr-stops.sh"
 # shellcheck source=status.sh
@@ -36,18 +38,6 @@ select_record() {
   record=$job/${4:-}$event.event
 }
 
-repair_attempts() {
-  local file count recorded_head
-  total=0 saw_head=0
-  for file in "$job/$1"*.event; do
-    [[ -f $file ]] || continue
-    read -r count _ _ recorded_head _ < "$file" || return 1
-    [[ $count =~ ^[0-9]$ && $count -le $attempt_limit ]] || return 1
-    total=$((total + count))
-    if [[ -n ${2:-} && $recorded_head == "$2" && $count -ne 0 ]]; then saw_head=1; fi
-  done
-}
-
 # Keep one journal record per fingerprint, not merely the last event. CI and
 # comment states can oscillate. A start consumes an attempt even if hc dies.
 pending() {
@@ -59,11 +49,7 @@ pending() {
     # Never replay an uncertain start. Only a confirmed failure can retry.
     if [[ $1 == issue && $3 == initial && $attempts != 0 && $phase != exited ]]; then return 1; fi
   fi
-  [[ $attempts =~ ^[0-9]$ && $attempts -lt $attempt_limit && $result == started ]] || return 1
-  if [[ -n ${4:-} ]]; then
-    local total saw_head
-    repair_attempts "$4" && ((total < repair_limit))
-  fi
+  [[ $attempts =~ ^[0-9]$ && $attempts -lt $attempt_limit && $result == started ]]
 }
 
 merge_enabled() { [[ -f $state/enabled && -f $state/merge-enabled ]]; }
@@ -382,7 +368,7 @@ review_result_matches() {
 }
 
 snapshot_event() {
-  role='' id='' event='' delivery_only=0
+  role='' id='' event='' delivery_only=0 repair_generation=''
   if [[ $kind == issue ]]; then
     issue_needs_pr "$snap" || return "$?"
     pending issue "$number" initial || return 1
@@ -396,13 +382,18 @@ snapshot_event() {
       OPEN) ;;
       *) return 1 ;;
     esac
-    local issue repair review saved='' saved_event=''
+    local issue repair review plan saved='' saved_event=''
     result_file=$state/jobs/$repo/pr-$number/review-result.pending
     issue=$(jq -r '.issue // empty' <<< "$snap")
     repair=$(jq -r '.repair // empty' <<< "$snap")
     review=$(jq -r '.review // empty' <<< "$snap")
-    if valid_number "$issue" && [[ -n $repair ]] && pending issue "$issue" "pr:$number:repair:$repair" "repair-$number-"; then
-      return 0
+    if valid_number "$issue" && [[ -n $repair ]]; then
+      plan=$(repair_plan "$repair" "$issue") || return 2
+      if jq -e '.reason == "admit"' <<< "$plan" >/dev/null &&
+        pending issue "$issue" "pr:$number:repair:$repair" "repair-$number-"; then
+        repair_generation=$(jq -er '.reservation.index' <<< "$plan") || return 2
+        return 0
+      fi
     fi
     if [[ -n $review ]] && merge_pending "$review"; then return 0; fi
     if [[ -f $result_file ]]; then
@@ -468,7 +459,9 @@ fetch_tree_refs() {
   git check-ref-format "refs/heads/$base" || return 1
   # Do not use the shared FETCH_HEAD across worktrees.
   local fetched="refs/issue-dev/fetched/$role-$id"
-  git_local -C "$clone" fetch --no-tags --no-write-fetch-head "$url" \
+  local -a fetch=(git -c core.hooksPath=/dev/null)
+  if [[ $kind == pr && $role == issue ]]; then fetch=(timeout --kill-after=5s 90s "${fetch[@]}"); fi
+  "${fetch[@]}" -C "$clone" fetch --no-tags --no-write-fetch-head "$url" \
     "+refs/heads/$ref:$fetched/head" "+refs/heads/$base:$fetched/base" || return 1
   target=$(git_local -C "$clone" rev-parse "$fetched/head^{commit}") || return 1
   base_head=$(git_local -C "$clone" rev-parse "$fetched/base^{commit}") || return 1
@@ -585,7 +578,7 @@ select_event() {
         # on the base tip. Don't reset their journal or replay completed repairs.
         local revision
         revision=$(jq -c '[.head, .headRef, .base, .baseOid]' <<< "$snap") || return 2
-        dispatch=$(digest "$event:$revision")
+        dispatch=$(digest "$event:$revision${repair_generation:+:$repair_generation}")
       fi
       return 0 ;;
     1) return 1 ;;
@@ -742,9 +735,10 @@ run_event() {
     return 0
   fi
   local branch="issue-dev/issue-$id" base head base_head target fetch_status=0 prepare_status=0 fetch_log fetch_output=''
-  local retry_closed=- retry_kind=ordinary
+  local retry_closed=- retry_kind=ordinary repair_signal='' repair_timeout='' repair_reserved_at=''
   if [[ $kind == pr ]]; then
     head=$(jq -er '.head | select(test("^[a-f0-9]{40}$"))' <<< "$snap")
+    if [[ $role == issue ]]; then repair_signal=$(jq -er '.repair' <<< "$snap") || return; fi
   else
     initial_retry_baseline "$record" || return 1
     if [[ ! -f $record ]]; then capture_initial_baseline "$snap" || return 1; fi
@@ -752,7 +746,7 @@ run_event() {
   # Buffer diagnostics until we know whether this preflight counts as an attempt.
   fetch_log=$(mktemp "$job/.fetch.XXXXXX")
   fetch_tree_refs > "$fetch_log" 2>&1 || fetch_status=$?
-  if [[ $kind == issue ]] && ((fetch_status == 0)); then
+  if [[ $kind == issue || -n $repair_signal ]] && ((fetch_status == 0)); then
     prepare_tree >> "$fetch_log" 2>&1 || prepare_status=$?
   fi
   fetch_output=$(<"$fetch_log")
@@ -797,6 +791,7 @@ run_event() {
     rm -f -- "$result_file"
   fi
   local cursor=0
+  if [[ -n $repair_signal ]]; then reserve_repair "$repair_signal" || return "$(( $? != 2 ))"; fi
   attempts=$((attempts + 1))
   if [[ $kind == issue ]]; then
     if [[ -f $record ]]; then read -r _ _ _ _ _ cursor _ < "$record"; fi
@@ -804,7 +799,9 @@ run_event() {
     if ((fetch_status || prepare_status)); then phase=exited; fi
     record_initial started "$phase" - - "${cursor:-0}" || return
   else
-    record_result started prepare "$head"
+    local phase=prepare
+    if [[ -n $repair_signal ]] && ((fetch_status || prepare_status)); then phase=prepare-failed; fi
+    record_result started "$phase" "$head" || return
   fi
   exec > >(exec 6>&- 8>&- 9>&-; tee "$job/$event-attempt-$attempts.log") 2>&1
   trap 'status=$?; log "worker exited with status $status"' EXIT
@@ -812,7 +809,7 @@ run_event() {
   if [[ -n $fetch_output ]]; then printf '%s\n' "$fetch_output" >&2; fi
   ((fetch_status == 0)) || return "$fetch_status"
   ((prepare_status == 0)) || return "$prepare_status"
-  if [[ $kind == pr ]]; then prepare_tree; fi
+  if [[ $kind == pr && $role == pr ]]; then prepare_tree; fi
 
   local prompt role_prompt session sessions pi_path
   session="${repo//\//-}-$role-$id"
@@ -835,11 +832,17 @@ run_event() {
     prompt+=" If this work cannot continue without confirmed manual intervention, end with the exact final line PR-STOP $head MANUAL-REQUIRED. Do not use it for pending CI, transient errors, or work limited only by this pass."
   fi
   # Non-interactive Pi has no scheduler and never owns the retry/merge decision.
-  local pi_rc=0
+  local pi_rc=0 duration=${ISSUE_DEV_TIMEOUT:-60m}
+  if [[ -n $repair_signal ]]; then
+    if ! duration=$(remaining_repair_time) || [[ ! -f $state/enabled ]]; then
+      record_result started prepare-failed "$head"
+      return
+    fi
+  fi
   (
     cd "$tree" || exit 1
     pi_path=$(type -P pi) && command -v timeout >/dev/null || exit 127
-    timeout --kill-after=20s "${ISSUE_DEV_TIMEOUT:-60m}" python3 "$runtime_dir/start-pi.py" "$pi_path" -p --no-approve --no-extensions --no-mcp \
+    timeout --kill-after=20s "$duration" python3 "$runtime_dir/start-pi.py" "$pi_path" -p --no-approve --no-extensions --no-mcp \
       --no-skills --no-prompt-templates --no-themes --no-context-files \
       --session-dir "$sessions" --session-id "$session" --name "$repo/$role#$id" \
       --append-system-prompt "$prompt_dir/$role_prompt.md" -- "$prompt"
@@ -852,7 +855,10 @@ run_event() {
     finish_initial "${cursor:-0}"
     return
   fi
-  if ((pi_rc)); then return "$pi_rc"; fi
+  if ((pi_rc)); then
+    if [[ -n $repair_signal ]]; then record_repair_exit || return; fi
+    return "$pi_rc"
+  fi
   record_result started result "$head"
   local lines last_line result_line
   lines=$(jq -Rrs 'split("\n") | map(select(test("\\S"))) | .[-2:] | join("\n")' "$job/last.log")
@@ -974,6 +980,9 @@ case ${1:-} in
         initial_slot "$number" && initial_pr_inventory || exit "$(( $? == 2 ))"
         initial_candidate || exit 0
         exec 6>&-
+      elif [[ $role == issue ]]; then
+        queue_repair_worker
+        exit
       else
         flock -n "$job/lock" true || exit 0
       fi
