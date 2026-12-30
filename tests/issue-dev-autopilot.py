@@ -340,9 +340,10 @@ def test(root):
         pending = issue(REPO, 207, labels=["agent:investigate"])
         pending["blockedBy"] = conn([issue(REPO, 80)])
         dropped = issue(REPO, 208, labels=["agent:investigate"])
+        later = issue(REPO, 209, labels=["agent:investigate"])
         parent = issue(REPO, 250, labels=["agent:autopilot"])
         parent.update(body="## Issue-dev autopilot\n```issue-dev\n- #201: repo-only\n```", subIssues=conn([child]))
-        data["issues"].update({str(i["number"]): i for i in [child, conflict, wrong_owner, pending, dropped, parent]})
+        data["issues"].update({str(i["number"]): i for i in [child, conflict, wrong_owner, pending, dropped, later, parent]})
     edit(investigation_issues)
 
     def investigation_comments(number):
@@ -356,7 +357,7 @@ def test(root):
     run("detect", "issue", REPO, "205")
     run("run", "issue", REPO, "205")
     assert not logs("status")
-    run("schedule-investigations", REPO, LOSE_INVESTIGATION_RESPONSE="1")
+    run("schedule-investigations", REPO, status=1, LOSE_INVESTIGATION_RESPONSE="1")
     blocked, = investigation_comments(201)
     assert "sandbox-unavailable" in blocked["body"] and "完了" not in blocked["body"]
     run("schedule-investigations", REPO)
@@ -370,9 +371,27 @@ def test(root):
     run("schedule-investigations", REPO)
     unblocked, = investigation_comments(207)
     assert unblocked["id"] == pending["id"] and "sandbox-unavailable" in unblocked["body"]
-    run("schedule-investigations", REPO, DROP_INVESTIGATION_POST="1")
-    run("schedule-investigations", REPO, DROP_INVESTIGATION_POST="1")
+    run("schedule-investigations", REPO, status=1, DROP_INVESTIGATION_POST="1")
+    assert not investigation_comments(209), "a failed POST still consumes this poll's write budget"
+    run("schedule-investigations", REPO, status=1)
     assert logs("dropped-investigation-post") == [208] and not investigation_comments(208)
+    assert len(investigation_comments(209)) == 1, "an unresolved delivery must not hide later candidates"
+    run("schedule-investigations", REPO, status=1)
+    assert not investigation_comments(208)
+
+    # With independent proof that the original POST never created a comment,
+    # the operator can supply the status marker on the same Issue. Adopt its
+    # ID and update it without removing the receipt or making another POST.
+    receipt = state / "jobs" / REPO / "investigation-208" / "create-attempted"
+    assert receipt.is_file()
+    placeholder = dict(blocked, id=2008, body=f"Investigation status recovery\n\n{INVESTIGATION_MARKER}")
+    write(root / "comments-widget-208", [placeholder])
+    run("schedule-investigations", REPO)
+    recovered, = investigation_comments(208)
+    assert recovered["id"] == 2008 and recovered["body"] == blocked["body"] and receipt.is_file()
+    status_updates = logs("status")
+    run("schedule-investigations", REPO)
+    assert logs("status") == status_updates
     assert not starts() and not logs("queued") and not (state / "worktrees").exists()
     assert not list((state / "jobs").rglob("*.event")) and model(REPO)["prs"] == original["prs"]
     write(model_file(REPO), original)

@@ -27,11 +27,11 @@ investigation_notice() (
   jq -e --arg body "$body" '.body == $body' <<< "$existing" >/dev/null && return 0
 
   receipt=$job/create-attempted
-  if [[ $existing == null && -e $receipt ]]; then
+  if [[ $existing == null && ( -e $receipt || -L $receipt ) ]]; then
     # GitHub cannot deduplicate comment creation by request ID. If a POST
     # was attempted, only adopt a comment observed on this exact Issue.
     log "$repo Issue #$number: investigation status comment not observed; no duplicate POST"
-    return 0
+    return 2
   fi
   [[ $(gh api user --jq .login) == yDog-1 ]] || return 2
   fresh=$(issue_snapshot "$number") || return 2
@@ -39,8 +39,11 @@ investigation_notice() (
   if [[ $existing == null ]]; then
     (set -o noclobber; : > "$receipt") || return 2
   fi
-  status_write "$existing" "$body" || log "$repo Issue #$number: investigation status delivery unconfirmed"
-  return 3 # At most one status write attempt per repository per poll.
+  if ! status_write "$existing" "$body"; then
+    log "$repo Issue #$number: investigation status delivery unconfirmed"
+    return 4
+  fi
+  return 3
 )
 
 schedule_investigations() (
@@ -57,7 +60,9 @@ schedule_investigations() (
     investigation_notice || rc=$?
     case $rc in
       0) ;;
+      # A write attempt consumes this poll's write budget even on failure.
       3) break ;;
+      4) failed=1; break ;;
       *) log "$repo Issue #$number: investigation status deferred"; failed=1 ;;
     esac
   done
