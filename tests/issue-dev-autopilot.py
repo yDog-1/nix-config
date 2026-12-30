@@ -84,6 +84,11 @@ def log(name, value):
         f.write(json.dumps(value) + "\n")
 
 
+def merge_receipts(repo, number):
+    job = Path(os.environ["XDG_STATE_HOME"], "issue-dev", "jobs", repo, f"pr-{number}")
+    return [read(path) for path in sorted(job.glob("*.event.merge"))]
+
+
 def gh(args):
     if args[:2] == ["api", "graphql"]:
         fields = dict(arg.split("=", 1) for arg in args[2:] if "=" in arg)
@@ -122,7 +127,15 @@ def gh(args):
             if remaining and len((Path(os.environ["MOCK_ROOT"]) / "pr-reads").read_text().splitlines()) <= remaining:
                 print('HTTP/2.0 503 Service Unavailable\nRetry-After: 0\n\n{}')
                 sys.exit(1)
-            node["pullRequest"] = next((p for p in data["prs"] if p["number"] == int(number)), None)
+            pr = next((p for p in data["prs"] if p["number"] == int(number)), None)
+            if (pr and (new_head := os.environ.get("MERGE_CHANGED_HEAD"))
+                    and any(receipt["status"] == "proposed" for receipt in merge_receipts(repo, number))):
+                # Only the post-proposal read sees the changed revision. Pi
+                # and the start observer have already completed by this point.
+                pr["headRefOid"] = new_head
+                pr["commits"]["nodes"][0]["commit"]["oid"] = new_head
+                log("changed-pr-reads", [repo, int(number), new_head])
+            node["pullRequest"] = pr
         elif query == "initial-prs.graphql":
             node["pullRequests"] = conn([pr for pr in data["prs"] if pr["state"] == "OPEN"])
             if data.get("incomplete_prs"):
@@ -153,6 +166,21 @@ def gh(args):
         parts = args[-1].split("/")
         file = Path(os.environ["MOCK_ROOT"], f"comments-{parts[2]}-{parts[4]}")
         print(json.dumps([read(file) if file.exists() else []]))
+    elif args[:3] == ["api", "--method", "PUT"] and os.environ.get("GOLDEN_FIXTURE"):
+        # No Git or GitHub mutation: even a confirmed response is synthetic.
+        outcome = os.environ.get("MERGE_RESPONSE")
+        endpoint = os.environ.get("MERGE_ENDPOINT", "")
+        sha = os.environ.get("MERGE_SHA", "")
+        if (outcome not in {"confirmed", "ambiguous"}
+                or args[3:] != [endpoint, "-f", f"sha={sha}", "-f", "merge_method=squash"]):
+            log("unexpected-gh", args)
+            sys.exit(2)
+        _, owner, repo, _, number, _ = endpoint.split("/")
+        receipts = [[receipt["status"], receipt["head"]] for receipt in merge_receipts(f"{owner}/{repo}", number)]
+        log("merge-requests", dict(args=args[2:], receipts=receipts))
+        if outcome == "ambiguous":
+            sys.exit("mock connection lost after merge request")
+        print('{"merged":true}')
     elif args[:2] == ["api", "--method"]:
         method, endpoint, _, body = args[2:]
         parts = endpoint.split("/")

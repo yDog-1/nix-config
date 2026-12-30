@@ -21,7 +21,7 @@ python3 -B tests/idd-golden.py "$pkg/bin/issue-dev" --observe investigation > /t
 diff -u tests/idd-golden/investigation.jsonl /tmp/idd-investigation.jsonl
 ```
 
-Use `intake`, `ordering`, `legacy`, `investigation` or `review`. `--observe` never writes a snapshot. Explain intentional differences in review, then update only the affected expectation and rerun the check. Do not accept a diff solely because the new implementation emitted it. To validate the assertion itself, in a disposable copy change an exit or remove an expected write/step and confirm ordinary comparison exits nonzero with a diff.
+Use `intake`, `ordering`, `legacy`, `investigation`, `review` or `merge_boundary`. `--observe` never writes a snapshot. Explain intentional differences in review, then update only the affected expectation and rerun the check. Do not accept a diff solely because the new implementation emitted it. To validate the assertion itself, in a disposable copy change an exit or remove an expected write/step and confirm ordinary comparison exits nonzero with a diff.
 
 ## Interface inventory
 
@@ -33,13 +33,16 @@ Use `intake`, `ordering`, `legacy`, `investigation` or `review`. `--observe` nev
 
 ## Coverage and baseline limits
 
-| Golden fixture  | Boundary evidence                                                                                                                             |
-| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `intake`        | Usage/exit, owner/repository/label gates, malformed stdin, incomplete PR inventory, off switch                                                |
-| `ordering`      | Parent and dependency verification, worker locks, temporary fetch failure, stale dispatch, crash/restart state, retry and completion ordering |
-| `legacy`        | Unrecognized journal fails closed; a recognized old reservation is not released on age alone                                                  |
-| `investigation` | Status-only operation, partial queue, label conflict, dependency hold, accepted and unconfirmed writes, repeated poll without duplicate POST  |
-| `review`        | Untrusted, draft and CI-pending holds; bounded PR-read retry; review status and approval hold; CI failure selects repair; dirty/clean reap    |
+| Golden fixture   | Boundary evidence                                                                                                                             |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `intake`         | Usage/exit, owner/repository/label gates, malformed stdin, incomplete PR inventory, off switch                                                |
+| `ordering`       | Parent and dependency verification, worker locks, temporary fetch failure, stale dispatch, crash/restart state, retry and completion ordering |
+| `legacy`         | Unrecognized journal fails closed; a recognized old reservation is not released on age alone                                                  |
+| `investigation`  | Status-only operation, partial queue, label conflict, dependency hold, accepted and unconfirmed writes, repeated poll without duplicate POST  |
+| `review`         | Untrusted, draft and CI-pending holds; bounded PR-read retry; review status and approval hold; CI failure selects repair; dirty/clean reap    |
+| `merge_boundary` | One HEAD-bound mock squash request on confirmation or lost response; zero with approval missing, revision changed, or a replayed decision     |
+
+The merge fixture checks the `sent` receipt at the instant the mock receives the request, then distinguishes a confirmed response from an ambiguous one by the controller's report. For ambiguity, the mock still returns an open, approved PR on the next invocation: the persisted receipt, not a remote state change, must prevent another request or Pi start. The mock never merges anything.
 
 The golden transcript models the durable crash boundary; the existing suite additionally tests actual worker death, abandonment, more repair-budget and CI infra cases, paginated input, and merge-request outcomes with mocks. These tests are complementary, not assertions of live GitHub or Core behavior.
 

@@ -39,6 +39,14 @@ class Case:
     def rev_parse(self, ref):
         return subprocess.check_output(["git", "-C", self.root / "remote", "rev-parse", ref], text=True).strip()
 
+    def seed_pr_branch(self):
+        remote = self.root / "remote"
+        self.git("-C", remote, "switch", "-c", "issue-dev/issue-1")
+        self.git("-C", remote, "-c", "user.name=Test", "-c", "user.email=test@example.test",
+                 "commit", "--allow-empty", "-m", "fixture change")
+        self.head = self.rev_parse("issue-dev/issue-1")
+        self.git("-C", remote, "switch", "main")
+
     def normalize(self, text):
         text = text.replace(str(self.root), "$FIXTURE").replace(self.base, "$BASE").replace(self.head, "$HEAD")
         text = re.sub(r"(?<=起動確認 \(UTC\): )\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", "$START", text)
@@ -123,12 +131,19 @@ class Case:
             row["stdout"] = self.normalize(result.stdout)
         if diagnostics:
             row["stderr"] = self.normalize(result.stderr)
-        # Keep comment method, target, exact body and delivery effect. Any
-        # unexpected write (including a proposed PUT) is observable too.
+        # Keep the actual write target, payload and outcome; a sent merge
+        # receipt is not the same thing as confirmed delivery.
         for key, values in {
             "writes": [[method, endpoint, self.normalize(body)] for method, endpoint, body in self.delta("writes")],
             "delivered": [[repo, n] for repo, n, _ in self.delta("status")],
             "pr reads": self.delta("pr-reads"),
+            "changed PR reads": [[repo, n, self.normalize(head)] for repo, n, head in self.delta("changed-pr-reads")],
+            "merge requests": [dict(args=[self.normalize(arg) for arg in call["args"]],
+                                    receipts=[[status, self.normalize(head)] for status, head in call["receipts"]])
+                               for call in self.delta("merge-requests")],
+            "merge reports": [self.normalize(line) for line in (result.stdout + result.stderr).splitlines()
+                              if line.startswith(("issue-dev merged ", "issue-dev merge not confirmed ",
+                                                  "issue-dev merge deferred:"))],
         }.items():
             if values:
                 row[key] = values
@@ -247,11 +262,7 @@ def investigation(c):
 
 def review(c):
     c.issues(issue(REPO, 1))
-    c.git("-C", c.root / "remote", "switch", "-c", "issue-dev/issue-1")
-    c.git("-C", c.root / "remote", "-c", "user.name=Test", "-c", "user.email=test@example.test",
-          "commit", "--allow-empty", "-m", "fixture change")
-    c.head = c.rev_parse("issue-dev/issue-1")
-    c.git("-C", c.root / "remote", "switch", "main")
+    c.seed_pr_branch()
     (c.state / "merge-enabled").touch()
     for name, pr in [("foreign author", c.pr(author=dict(OWNER, login="other"))),
                      ("draft", c.pr(draft=True)), ("CI pending", c.pr(ci="PENDING"))]:
@@ -276,7 +287,28 @@ def review(c):
     c.step("reap is restart-safe", "reap", REPO)
 
 
-CASES = (intake, ordering, legacy, investigation, review)
+def merge_boundary(c):
+    c.issues(issue(REPO, 1))
+    c.seed_pr_branch()
+    (c.state / "merge-enabled").touch()
+
+    def detect(name, number, *, approval="APPROVED", **env):
+        pr = dict(c.pr(number=number), reviewDecision=approval)
+        c.edit(lambda d: d.update(prs=[pr]))
+        c.step(name, "detect-pr", REPO, stdin=json.dumps(pr), PI_RESULT=f"MERGE {c.head}", **env)
+
+    detect("approved merge confirmed", 87, MERGE_RESPONSE="confirmed",
+           MERGE_ENDPOINT=f"repos/{REPO}/pulls/87/merge", MERGE_SHA=c.head)
+    detect("approval required: proposal only", 88, approval="REVIEW_REQUIRED")
+    detect("approved but revision moved after proposal", 89, MERGE_CHANGED_HEAD=c.base)
+    lost_response = dict(MERGE_RESPONSE="ambiguous", MERGE_ENDPOINT=f"repos/{REPO}/pulls/90/merge", MERGE_SHA=c.head)
+    detect("approved merge request loses response", 90, **lost_response)
+    # The simulated PR is still reported open and approved; a fresh process
+    # must rely on the sent receipt, not on a change in the remote snapshot.
+    detect("restart cannot replay the sent decision", 90, **lost_response)
+
+
+CASES = (intake, ordering, legacy, investigation, review, merge_boundary)
 
 
 def render(rows):
