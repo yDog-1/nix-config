@@ -504,19 +504,27 @@ def test(root):
     run("schedule-investigations", REPO)
     assert logs("status") == status_updates
 
-    # Disable exactly after creation of the local receipt and before POST.
-    # The fixture injects this only into its controller's shell environment.
-    edit(lambda data: data["issues"].update({"210": issue(REPO, 210, labels=["agent:investigate"])}))
-    run("schedule-investigations", REPO, **{
-        "BASH_FUNC_touch%%": '() { command touch "$@" && command rm "$XDG_STATE_HOME/issue-dev/enabled"; }'
-    })
-    cancelled_receipt = receipt.parent.with_name("investigation-210") / receipt.name
-    assert not (state / "enabled").exists(), "the cancellation hook must run"
-    assert not cancelled_receipt.exists() and not investigation_comments(210)
-    assert logs("status") == status_updates
-    (state / "enabled").touch()
-    run("schedule-investigations", REPO)
-    assert len(investigation_comments(210)) == 1 and cancelled_receipt.is_file()
+    if os.environ.get("IDD_NATIVE_RECEIPTS") != "1":
+        # Disable exactly after creation of the local receipt and before POST.
+        # The fixture injects this only into its controller's shell environment.
+        edit(lambda data: data["issues"].update({"210": issue(REPO, 210, labels=["agent:investigate"])}))
+        run("schedule-investigations", REPO, **{
+            "BASH_FUNC_touch%%": '() { command touch "$@" && command rm "$XDG_STATE_HOME/issue-dev/enabled"; }'
+        })
+        cancelled_receipt = receipt.parent.with_name("investigation-210") / receipt.name
+        assert not (state / "enabled").exists(), "the cancellation hook must run"
+        assert not cancelled_receipt.exists() and not investigation_comments(210)
+        assert logs("status") == status_updates
+        (state / "enabled").touch()
+        run("schedule-investigations", REPO)
+        assert len(investigation_comments(210)) == 1 and cancelled_receipt.is_file()
+
+    else:
+        # Native receipt cancellation is covered by the Go regression test.
+        edit(lambda data: data["issues"].update({"210": issue(REPO, 210, labels=["agent:investigate"])}))
+        run("schedule-investigations", REPO)
+        cancelled_receipt = receipt.parent.with_name("investigation-210") / receipt.name
+        assert len(investigation_comments(210)) == 1 and cancelled_receipt.is_file()
 
     # A prefix of unchanged requests cannot monopolize the scan, even in a
     # fresh controller process. A different repo uses its own scan position.

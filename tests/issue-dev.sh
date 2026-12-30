@@ -9,6 +9,12 @@ if [[ ! -f $CONTROLLER ]]; then
   exit 77
 fi
 snapshot_config=${SNAPSHOT_CONFIG:-$(dirname -- "$CONTROLLER")}
+if [[ -n ${IDD_GO_EXECUTABLE:-} ]]; then
+  if [[ $IDD_GO_EXECUTABLE != /* || ! -f $IDD_GO_EXECUTABLE || ! -x $IDD_GO_EXECUTABLE ]]; then
+    printf 'IDD_GO_EXECUTABLE must be an absolute path to an executable file\n' >&2
+    exit 2
+  fi
+fi
 
 scratch=$(mktemp -d)
 scratch=$(cd -- "$scratch" && pwd -P)
@@ -21,8 +27,11 @@ export TEST_URL="https://github.com/$TEST_REPO.git"
 export TEST_HEAD_REF="issue-dev/issue-$TEST_ISSUE"
 mkdir -p "$HOME" "$scratch/bin" "$scratch/config" "$scratch/runtime"
 support=$(dirname -- "$CONTROLLER")
-cp -- "$CONTROLLER" "$scratch/runtime/issue-dev.sh"
-cp -- "$support"/{pr-stops.sh,status.sh,initial.sh,initial-abandon.sh,start-pi.py,initial-prs.graphql,issue-dependencies.graphql,repair-policy.py,repairs.sh,ci-infra.sh} "$scratch/runtime/"
+if [[ -n ${IDD_GO_EXECUTABLE:-} ]]; then
+  cp -R --no-preserve=mode -- "$snapshot_config/." "$scratch/runtime/"
+fi
+cp --no-preserve=mode -- "$CONTROLLER" "$scratch/runtime/issue-dev.sh"
+cp --no-preserve=mode -- "$support"/{pr-stops.sh,status.sh,initial.sh,initial-abandon.sh,start-pi.py,initial-prs.graphql,issue-dependencies.graphql,repair-policy.py,repairs.sh,ci-infra.sh} "$scratch/runtime/"
 cp -- "$support/github.sh" "$scratch/runtime/github-base.sh"
 export PATH="$scratch/bin:$PATH"
 
@@ -221,12 +230,15 @@ if [[ $# == 3 && $1 == user && $2 == --jq && $3 == .login ]]; then
   exit
 fi
 if [[ ${1:-} == graphql ]]; then
-  if [[ " $* " == *" query=@${CONTROLLER%/*}/initial-prs.graphql "* ]]; then
+  go_runtime=${CONTROLLER%/runtime/issue-dev.sh}/share/issue-dev
+  if [[ " $* " == *" query=@${CONTROLLER%/*}/initial-prs.graphql "* ||
+        ( -n ${IDD_GO_EXECUTABLE:-} && " $* " == *" query=@$go_runtime/initial-prs.graphql "* ) ]]; then
     jq -n --arg repo "$TEST_REPO" '{data:{repository:{nameWithOwner:$repo,
       pullRequests:{totalCount:0,pageInfo:{hasNextPage:false},nodes:[]}}}}'
     exit
   fi
-  if [[ " $* " == *" query=@${CONTROLLER%/*}/issue-dependencies.graphql "* ]]; then
+  if [[ " $* " == *" query=@${CONTROLLER%/*}/issue-dependencies.graphql "* ||
+        ( -n ${IDD_GO_EXECUTABLE:-} && " $* " == *" query=@$go_runtime/issue-dependencies.graphql "* ) ]]; then
     [[ $* == *" -f owner=${TEST_REPO%%/*} -f name=${TEST_REPO#*/} -F number=$TEST_ISSUE" ]] || exit 2
     [[ ${TEST_DEPENDENCIES_UNAVAILABLE:-0} != 1 ]] || { echo 'private diagnostic' >&2; exit 1; }
     if [[ -f $TEST_LOG/dependencies-after-checkout.json &&
@@ -246,7 +258,8 @@ if [[ ${1:-} == graphql ]]; then
     printf 'unexpected GraphQL request: %s\n' "$*" >&2
     exit 2
   }
-  if [[ " $* " == *" query=@${CONTROLLER%/*}/pr-comments.graphql "* ]]; then
+  if [[ " $* " == *" query=@${CONTROLLER%/*}/pr-comments.graphql "* ||
+        ( -n ${IDD_GO_EXECUTABLE:-} && " $* " == *" query=@$go_runtime/pr-comments.graphql "* ) ]]; then
     [[ " $* " == *' --paginate --slurp '* ]] || exit 2
     jq --arg incomplete "${TEST_INCOMPLETE_COMMENT_PAGES:-0}" '[. as $pr | (.comments.nodes | length) as $count |
       range(0; $count; 100) as $start |
@@ -383,6 +396,12 @@ fixture() {
   cp -R -- "$scratch/config" "$ISSUE_DEV_CONFIG"
   cp -R -- "$scratch/runtime" "$dir/runtime"
   export CONTROLLER="$dir/runtime/issue-dev.sh"
+  if [[ -n ${IDD_GO_EXECUTABLE:-} ]]; then
+    mkdir -p "$dir/bin" "$dir/share"
+    cp -- "$IDD_GO_EXECUTABLE" "$dir/bin/issue-dev"
+    ln -s ../runtime "$dir/share/issue-dev"
+    printf '#!/usr/bin/env bash\nexec "$(dirname -- "$0")/../bin/issue-dev" "$@"\n' > "$CONTROLLER"
+  fi
   seed push -q "$TEST_URL" "+$stale_base:refs/heads/main" "+$head1:refs/heads/$TEST_HEAD_REF"
   git clone -q --single-branch --branch main "$TEST_URL" "$GHQ_ROOT/github.com/$TEST_REPO"
   seed push -q "$TEST_URL" main
@@ -394,7 +413,7 @@ fixture() {
 
 issue_snapshot_file() {
   jq -n --argjson eligible "$1" --argjson hasPR "$2" \
-    '{eligible:$eligible,owned:true,base:"main",hasPR:$hasPR,closedImplementationPRs:[],implementation:(if $hasPR then "open" else "none" end)}' > "$ISSUE_DEV_CONFIG/issue.json"
+    '{eligible:$eligible,owned:true,open:true,base:"main",hasPR:$hasPR,closedImplementationPRs:[],implementation:(if $hasPR then "open" else "none" end)}' > "$ISSUE_DEV_CONFIG/issue.json"
 }
 
 # No repair/review work is requested while CI is pending. The failure and
@@ -2128,7 +2147,7 @@ test_closed_initial_pr_preserves_unsettled_receipts() {
   pr_job=$ISSUE_DEV_STATE/jobs/$TEST_REPO/pr-$TEST_PR
   mkdir -p "$job" "$pr_job"
   printf '%s\n' '1 done' > "$record"
-  printf '%s\n' '{"owned":true,"open":false,"stateReason":"COMPLETED","implementation":"closed"}' > "$ISSUE_DEV_CONFIG/issue.json"
+  printf '%s\n' '{"owned":true,"open":false,"eligible":false,"hasPR":false,"stateReason":"COMPLETED","implementation":"closed"}' > "$ISSUE_DEV_CONFIG/issue.json"
   pr_snapshot_file "$head1" false false false CLOSED
   printf '%064d 1 %064d\n' 1 2 > "$TEST_LOG/unsettled-receipt"
   for task in review repair; do cp -- "$TEST_LOG/unsettled-receipt" "$pr_job/$task-start"; done

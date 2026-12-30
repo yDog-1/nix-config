@@ -3,7 +3,10 @@
   pkgs,
   self,
   system,
-}: {
+}: let
+  idd = self.packages.${system}.idd;
+  iddBash = pkgs.callPackage ../packages/idd/bash.nix {};
+in {
   zsh-command-completions =
     pkgs.runCommand "zsh-command-completions-tests" {
       nativeBuildInputs = [pkgs.zsh pkgs.coreutils pkgs.gnugrep pkgs.python3Packages.pip inputs.layat.packages.${system}.layat];
@@ -20,13 +23,10 @@
       touch "$out"
     '';
 
-  issue-dev-standalone = let
-    package = self.packages.${system}.idd;
-  in
+  issue-dev-standalone =
     pkgs.runCommand "issue-dev-tests" {
-      nativeBuildInputs = [pkgs.bash pkgs.coreutils pkgs.git pkgs.gnugrep pkgs.jq pkgs.python3 pkgs.util-linux];
-      ISSUE_DEV_BIN = pkgs.lib.getExe package;
-      SNAPSHOT_CONFIG = "${package}/share/issue-dev";
+      nativeBuildInputs = [pkgs.bashInteractive pkgs.coreutils pkgs.git pkgs.gnugrep pkgs.jq pkgs.python3 pkgs.util-linux];
+      SNAPSHOT_CONFIG = "${iddBash}/share/issue-dev";
       AUTOPILOT_DOC = ../docs/issue-dev.md;
     } ''
       bash ${../tests/issue-dev-github.sh}
@@ -35,7 +35,10 @@
       bash ${../tests/issue-dev-recovery.sh}
       python3 -B ${../tests/issue-dev-repair.py}
       bash ${../tests/issue-dev.sh}
-      python3 ${../tests/issue-dev-autopilot.py}
+      ISSUE_DEV_BIN=${pkgs.lib.getExe iddBash} python3 -B ${../tests/issue-dev-autopilot.py}
+      IDD_GO_EXECUTABLE=${idd}/bin/.issue-dev-go bash ${../tests/issue-dev.sh}
+      IDD_NATIVE_RECEIPTS=1 OLD_ISSUE_DEV_BIN=${pkgs.lib.getExe iddBash} \
+        ISSUE_DEV_BIN=${pkgs.lib.getExe idd} python3 -B ${../tests/issue-dev-autopilot.py}
       touch "$out"
     '';
 
@@ -44,10 +47,12 @@
       nativeBuildInputs = [pkgs.bash pkgs.git pkgs.python3];
       src = pkgs.lib.fileset.toSource {
         root = ../tests;
-        fileset = pkgs.lib.fileset.unions [../tests/idd-golden.py ../tests/idd-golden ../tests/issue-dev-autopilot.py];
+        fileset = pkgs.lib.fileset.unions [../tests/idd-golden.py ../tests/idd-golden ../tests/idd-compat.py ../tests/issue-dev-autopilot.py];
       };
     } ''
-      python3 -B "$src/idd-golden.py" ${pkgs.lib.getExe self.packages.${system}.idd}
+      python3 -B "$src/idd-golden.py" ${pkgs.lib.getExe iddBash}
+      python3 -B "$src/idd-golden.py" ${pkgs.lib.getExe idd}
+      python3 -B "$src/idd-compat.py" ${pkgs.lib.getExe iddBash} ${pkgs.lib.getExe idd}
       touch "$out"
     '';
 
