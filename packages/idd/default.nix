@@ -8,7 +8,7 @@
   python3,
   util-linux,
 }:
-runCommand "issue-dev" {
+runCommand "idd" {
   meta.mainProgram = "issue-dev";
 } ''
   data="$out/share/issue-dev"

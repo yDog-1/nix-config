@@ -130,7 +130,7 @@
       '';
 
     packages.${system} = {
-      issue-dev = pkgs.callPackage ./packages/issue-dev {};
+      idd = pkgs.callPackage ./packages/idd {};
       layat = inputs.layat.packages.${system}.layat;
     };
 
@@ -170,7 +170,7 @@
       inherit pkgs;
       extraSpecialArgs = {
         inherit inputs;
-        issueDevPackage = self.packages.${system}.issue-dev;
+        issueDevPackage = self.packages.${system}.idd;
         inherit (cfg) homeConfigName homeDirectory nixosConfigName userName;
       };
 

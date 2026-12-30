@@ -6,7 +6,7 @@
 
 すでに旧配置で運用中の場合は、先に[旧配置からの切り替え](#旧配置からの切り替え)を参照してください。
 
-1. `home-manager switch --flake .#ydog-1` を実行します。ghronは上流の`main`が公開するNixパッケージを`flake.lock`で固定してインストールします。Home Managerはghronの設定、ユーザー用の起動ラッパー、`~/.config/issue-dev/prompts/`のPiプロンプトを配置します。実行コードとクエリは`issue-dev`パッケージのNixストア内にあり、layatは不要です。
+1. `home-manager switch --flake .#ydog-1` を実行します。ghronは上流の`main`が公開するNixパッケージを`flake.lock`で固定してインストールします。Home Managerはghronの設定、ユーザー用の起動ラッパー、`~/.config/issue-dev/prompts/`のPiプロンプトを配置します。実行コードとクエリは`idd`パッケージのNixストア内にあり、layatは不要です。
 2. `gh auth status --hostname github.com`で、`yDog-1`が現在のアカウントであることを確認します。`gh`の保存済み認証を使います。停止通知を投稿するため、対象リポジトリのIssueへの書き込み権限が必要です。サービスは検出時だけ`GH_TOKEN`をghronへ渡します。ghronはフックへ`GH_TOKEN`を渡しません。Piは既存のHome ManagerのラッパーとSOPSの設定を使います。
 3. `ghq list`で対象cloneを確認します。初期値は`yDog-1/kelpi`、`yDog-1/herdr-kt`、`yDog-1/ghron`です。cloneは`$(ghq root)/github.com/yDog-1/<repo>`に置き、`origin`を該当するGitHubリポジトリに向けます。非公開リポジトリの場合は、HTTPSで非対話fetchできるGit認証も確認します。
 4. `hc server status`でローカルCoreを確認します。Desktopは不要です。ログアウト中に動かす場合は、`loginctl show-user "$USER" -p Linger`でユーザーのsystemdが維持されることを確認します。
@@ -175,10 +175,12 @@ GitHub Actionsが標準のホステッドランナーを割り当てられず、
 
 ## 単体ビルドと検証
 
-新しいチェックアウトから、個人のHome ManagerプロファイルやGitHub認証なしで実行できます。
+Nixパッケージ名は[`idd` (Issue-Driven Development)](../packages/idd/default.nix)です。パッケージ名だけの変更で、CLIの`issue-dev`、設定と状態のパス、Home Managerのタイマーとサービスの名前は変わりません。設定や状態の移行は不要です。
+
+新しいチェックアウトから、個人のHome ManagerプロファイルやGitHub認証なしで実行できます。チェック名は従来どおりです。
 
 ```bash
-nix build --no-link .#issue-dev
+nix build --no-link .#idd
 nix build --no-link --print-build-logs .#checks.x86_64-linux.issue-dev-standalone
 ```
 
@@ -193,7 +195,7 @@ nix flake check --print-build-logs
 
 結合チェックはghronの生成設定・クエリ、実行時のリポジトリ一覧、タイマーのサービスが単体ビルドと同じパッケージを呼ぶことを検証します。
 
-Home Managerを使わず運用する場合は、`issue-dev`に加えて`git`、`gh`、`ghq`、`hc`、`pi`を`PATH`に用意してください。許可するリポジトリを`${XDG_CONFIG_HOME:-$HOME/.config}/issue-dev/repos`に1行ずつ、Piプロンプトを同じディレクトリの`implement.md`と`review.md`に配置します。パッケージ単体には利用者固有の認証確認やタイマーは含まれません。
+Home Managerを使わず運用する場合は、`idd`が提供する`issue-dev`コマンドに加えて`git`、`gh`、`ghq`、`hc`、`pi`を`PATH`に用意してください。許可するリポジトリを`${XDG_CONFIG_HOME:-$HOME/.config}/issue-dev/repos`に1行ずつ、Piプロンプトを同じディレクトリの`implement.md`と`review.md`に配置します。パッケージ単体には利用者固有の認証確認やタイマーは含まれません。
 
 ## 旧配置からの切り替え
 
@@ -233,7 +235,7 @@ Home Managerの世代を切り戻しても、`issue-dev` のジャーナルは�
 ```bash
 backup=$(mktemp -d)
 git show 75a2364:packages/issue-dev/runtime/issue-dev.sh > "$backup/old-issue-dev.sh"
-bash tests/issue-dev-repair-rollback.sh packages/issue-dev/runtime/issue-dev.sh "$backup/old-issue-dev.sh"
+bash tests/issue-dev-repair-rollback.sh packages/idd/runtime/issue-dev.sh "$backup/old-issue-dev.sh"
 rm -- "$backup/old-issue-dev.sh"
 rmdir -- "$backup"
 ```

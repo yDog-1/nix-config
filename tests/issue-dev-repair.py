@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-runtime = Path(os.environ.get("SNAPSHOT_CONFIG", Path(__file__).resolve().parents[1] / "packages/issue-dev/runtime"))
+runtime = Path(os.environ.get("SNAPSHOT_CONFIG", Path(__file__).resolve().parents[1] / "packages/idd/runtime"))
 spec = importlib.util.spec_from_file_location("policy", runtime / "repair-policy.py")
 policy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(policy)

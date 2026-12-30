@@ -2,7 +2,7 @@
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
-export CONTROLLER="${CONTROLLER:-${SNAPSHOT_CONFIG:-$root/packages/issue-dev/runtime}/issue-dev.sh}"
+export CONTROLLER="${CONTROLLER:-${SNAPSHOT_CONFIG:-$root/packages/idd/runtime}/issue-dev.sh}"
 if [[ $CONTROLLER != /* ]]; then CONTROLLER="$PWD/$CONTROLLER"; fi
 if [[ ! -f $CONTROLLER ]]; then
   printf 'SKIP: controller not present: %s\n' "$CONTROLLER" >&2
