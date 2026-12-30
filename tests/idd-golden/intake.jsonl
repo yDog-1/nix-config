@@ -1,0 +1,11 @@
+{"exit": 2, "stderr": "issue-dev usage: issue-dev retry-issue OWNER/REPO NUMBER; issue-dev schedule-initial|schedule-investigations OWNER/REPO; issue-dev detect-issue|detect-pr OWNER/REPO < node.json; issue-dev detect|run issue|pr OWNER/REPO NUMBER; issue-dev reap OWNER/REPO\n", "step": "unknown action"}
+{"exit": 2, "stderr": "issue-dev repository is not allowed\n", "step": "wrong owner"}
+{"exit": 2, "stderr": "issue-dev repository is not allowed\n", "step": "not allowlisted"}
+{"exit": 2, "stderr": "issue-dev invalid Issue candidate for yDog-1/widget\n", "step": "bad issue JSON"}
+{"exit": 2, "stderr": "issue-dev invalid or incomplete PR candidate for yDog-1/widget\n", "step": "bad PR JSON"}
+{"exit": 2, "stderr": "issue-dev invalid or incomplete PR candidate for yDog-1/widget\n", "step": "incomplete PR node"}
+{"exit": 1, "stderr": "issue-dev yDog-1/widget: Open PR inventory unavailable or incomplete\n", "step": "partial inventory"}
+{"exit": 0, "step": "untrusted author and missing label"}
+{"exit": 0, "stderr": "", "step": "shutdown skips detection even with invalid input"}
+{"exit": 1, "stderr": "issue-dev automation is disabled\n", "step": "shutdown rejects manual retry"}
+{"exit": 1, "stderr": "issue-dev automation is disabled\n", "step": "shutdown rejects grant verification"}

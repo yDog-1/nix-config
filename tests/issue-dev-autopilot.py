@@ -116,6 +116,13 @@ def gh(args):
                 node["nameWithOwner"] = OTHER
             if os.environ.get("INCOMPLETE_INVESTIGATION_QUEUE"):
                 node["issues"]["pageInfo"]["hasNextPage"] = True
+        elif query == "pr.graphql" and os.environ.get("GOLDEN_FIXTURE"):
+            log("pr-reads", [repo, int(number)])
+            remaining = int(os.environ.get("PR_BUSY_READS", "0"))
+            if remaining and len((Path(os.environ["MOCK_ROOT"]) / "pr-reads").read_text().splitlines()) <= remaining:
+                print('HTTP/2.0 503 Service Unavailable\nRetry-After: 0\n\n{}')
+                sys.exit(1)
+            node["pullRequest"] = next((p for p in data["prs"] if p["number"] == int(number)), None)
         elif query == "initial-prs.graphql":
             node["pullRequests"] = conn([pr for pr in data["prs"] if pr["state"] == "OPEN"])
             if data.get("incomplete_prs"):
@@ -136,6 +143,8 @@ def gh(args):
                 print(json.dumps({"errors": [{"message": "mock unavailable"}]}))
                 return
         else:
+            if os.environ.get("GOLDEN_FIXTURE"):
+                log("unexpected-gh", args)
             raise AssertionError(args)
         print(json.dumps(dict(data=dict(repository=node))))
     elif args == ["api", "user", "--jq", ".login"]:
@@ -149,6 +158,9 @@ def gh(args):
         parts = endpoint.split("/")
         repo = parts[2]
         stamp = "2026-01-02T00:00:00Z"
+        if os.environ.get("GOLDEN_FIXTURE"):
+            log("writes", [method, endpoint, body.removeprefix("body=")])
+            assert method in {"POST", "PATCH"} and parts[:2] == ["repos", "yDog-1"] and parts[3] == "issues"
         if method == "POST":
             number = int(parts[4])
             if body.endswith(INVESTIGATION_MARKER) and os.environ.get("DROP_INVESTIGATION_POST"):
@@ -175,6 +187,8 @@ def gh(args):
             log("lost-comment-response", [repo, number, comments[-1]["id"]])
             sys.exit("mock connection lost after GitHub created the comment")
     else:
+        if os.environ.get("GOLDEN_FIXTURE"):
+            log("unexpected-gh", args)
         raise AssertionError(args)
 
 
@@ -189,11 +203,18 @@ def mock(name, args):
             assert "--json" in args and any(arg.startswith("herdr.tab=") for arg in args)
             print(os.environ.get("MOCK_ACTIVE_TERMINALS", '{"terminals":[]}'))
             return
-        command = args[args.index("--") + 1:]
+        separator = args.index("--")
+        command = args[separator + 1:]
+        if os.environ.get("GOLDEN_FIXTURE"):
+            log("core", args[:separator])
+            assert command[0] == os.environ["ISSUE_DEV_BIN"], command
         log("queued", command)
         if not os.environ.get("QUEUE_ONLY"):
             os.execvp(command[0], command)
     elif name == "git":
+        if os.environ.get("GOLDEN_FIXTURE") and "push" in args:
+            log("unexpected-git", args)
+            sys.exit(2)
         if os.environ.get("FAIL_FETCH") and "fetch" in args:
             sys.exit(1)
         git = os.environ["REAL_GIT"]
@@ -201,8 +222,13 @@ def mock(name, args):
     else:
         assert name == "pi"
         prompt = args[-1]
-        _, _, repo, _, number, *_ = prompt.split()
+        if os.environ.get("GOLDEN_FIXTURE") and prompt.startswith("Review "):
+            _, repo, _, number, *_ = prompt.split()
+        else:
+            _, _, repo, _, number, *_ = prompt.split()
         number = int(number.removeprefix("#"))
+        if os.environ.get("GOLDEN_FIXTURE"):
+            log("pi-argv", args)
         log("starts", [repo, number, prompt])
         log("sessions", [args[args.index("--session-dir") + 1], args[args.index("--session-id") + 1], os.getcwd()])
         if os.environ.get("HOLD_PI"):
@@ -211,6 +237,10 @@ def mock(name, args):
         elif os.environ.get("RECLOSE_PR_AT"):
             change_pr(repo, number, "CLOSED", closed_at=os.environ["RECLOSE_PR_AT"])
             sys.exit(1)
+        elif os.environ.get("GOLDEN_FIXTURE"):
+            if result := os.environ.get("PI_RESULT"):
+                print(result)
+            sys.exit(int(os.environ.get("PI_EXIT", "0")))
         elif not os.environ.get("NO_PR"):
             change_pr(repo, number, "OPEN")
 
@@ -233,7 +263,7 @@ def init(repo):
     write(model_file(repo), dict(issues={str(i["number"]): i for i in issues}, prs=[bot, unrelated]))
 
 
-def test(root):
+def setup(root):
     state_home = root / "state-home"
     state = state_home / "issue-dev"
     config_home = root / "config-home"
@@ -272,6 +302,12 @@ def test(root):
         (root / "ghq/github.com/yDog-1").mkdir(parents=True, exist_ok=True)
         git("clone", url, root / "ghq/github.com" / repo)
         init(repo)
+
+    return state, package, git
+
+
+def test(root):
+    state, package, git = setup(root)
 
     def run(*args, status=0, stdin="", **env):
         proc = sp.run([package, *args], env=os.environ | env, input=stdin, timeout=25, capture_output=True, text=True)

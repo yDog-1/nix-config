@@ -1,0 +1,3 @@
+{"exit": 1, "state changes": {"issue-1/initial-event": ["1", "future-format", "nonsense"]}, "step": "unknown record fails closed"}
+{"delivered": [["widget", 2]], "exit": 0, "state changes": {"issue-1/initial-event": ["1", "blocked", "no-associated-pr", "$NONCE1", "-", "0"]}, "step": "old compatible stop still reserves", "writes": [["POST", "repos/yDog-1/widget/issues/2/comments", "**自動初回実装: リポジトリの予約待ち**\n\nIssue #1 の初回実装予約を確認しました。\n\n予約を安全に解除できる状態は確認できません。オーナーは Issue #1 の作業と関連 PR の状態を確認してください。\n\n<!-- issue-dev:status:initial-reservation -->"]]}
+{"exit": 0, "step": "old reservation is not a time-based lease"}

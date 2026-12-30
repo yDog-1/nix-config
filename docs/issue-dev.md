@@ -207,7 +207,7 @@ nix build --no-link .#checks.x86_64-linux.issue-dev
 nix flake check --print-build-logs
 ```
 
-結合チェックはghronの生成設定・クエリ、実行時のリポジトリ一覧、タイマーのサービスが単体ビルドと同じパッケージを呼ぶことを検証します。
+結合チェックはghronの生成設定・クエリ、実行時のリポジトリ一覧、タイマーのサービスが単体ビルドと同じパッケージを呼ぶことを検証します。Go移行に向けた振る舞いの基準と独立チェックは [idd golden contract](idd-golden.md) を参照してください。
 
 Home Managerを使わず運用する場合は、`idd`が提供する`issue-dev`コマンドに加えて`git`、`gh`、`ghq`、`hc`、`pi`を`PATH`に用意してください。許可するリポジトリを`${XDG_CONFIG_HOME:-$HOME/.config}/issue-dev/repos`に1行ずつ、Piプロンプトを同じディレクトリの`implement.md`と`review.md`に配置します。パッケージ単体には利用者固有の認証確認やタイマーは含まれません。
 

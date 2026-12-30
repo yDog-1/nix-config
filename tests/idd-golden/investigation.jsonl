@@ -1,0 +1,8 @@
+{"exit": 0, "step": "conflicts never dispatch implementation"}
+{"exit": 1, "step": "incomplete investigation queue"}
+{"delivered": [["widget", 1]], "exit": 1, "state changes": {"investigation-1/create-attempted": true, "investigations/cursor": 1}, "step": "status created but response lost", "writes": [["POST", "repos/yDog-1/widget/issues/1/comments", "**自動調査: 停止（sandbox-unavailable）**\n\n認証情報とホストから分離された調査環境が未実装です。調査は開始していません。\n\n<!-- issue-dev:status:investigation -->"]]}
+{"delivered": [["widget", 2]], "exit": 0, "state changes": {"investigation-2/create-attempted": true, "investigations/cursor": 2}, "step": "next candidate reports conflict", "writes": [["POST", "repos/yDog-1/widget/issues/2/comments", "**自動調査: 停止（label-conflict）**\n\n`agent:investigate` を `agent:ready` または `agent:autopilot` と併用できません。\n\n<!-- issue-dev:status:investigation -->"]]}
+{"exit": 0, "step": "restart adopts status without writing or starting"}
+{"delivered": [["widget", 1]], "exit": 0, "state changes": {"investigations/cursor": 1}, "step": "dependency hold updates same comment", "writes": [["PATCH", "repos/yDog-1/widget/issues/comments/1001", "**自動調査: 前提Issueの確認待ち**\n\nすべての前提Issueの完了を確認できませんでした。\n\n<!-- issue-dev:status:investigation -->"]]}
+{"exit": 1, "state changes": {"investigation-4/create-attempted": true, "investigations/cursor": 4}, "step": "ambiguous create without a visible comment", "writes": [["POST", "repos/yDog-1/widget/issues/4/comments", "**自動調査: 停止（sandbox-unavailable）**\n\n認証情報とホストから分離された調査環境が未実装です。調査は開始していません。\n\n<!-- issue-dev:status:investigation -->"]]}
+{"exit": 1, "step": "must not replay ambiguous create"}
