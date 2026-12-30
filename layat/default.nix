@@ -1,7 +1,9 @@
-{profiles, ...} @ args: let
-  mkProfile = profile: profileConfig: let
-    entries = import (./. + "/${profile}") (args // profileConfig);
-  in
-    entries;
-in
-  builtins.mapAttrs mkProfile profiles
+{
+  inputs,
+  pkgs,
+}: checkoutRoot:
+inputs.layat.lib.mkManifest {
+  inherit pkgs;
+  root = inputs.layat.lib.homeRoot;
+  entries = import ./ydog-1 {inherit checkoutRoot inputs pkgs;};
+}
