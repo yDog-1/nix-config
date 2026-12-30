@@ -22,7 +22,7 @@ export TEST_HEAD_REF="issue-dev/issue-$TEST_ISSUE"
 mkdir -p "$HOME" "$scratch/bin" "$scratch/config" "$scratch/runtime"
 support=$(dirname -- "$CONTROLLER")
 cp -- "$CONTROLLER" "$scratch/runtime/issue-dev.sh"
-cp -- "$support"/{pr-stops.sh,status.sh,initial.sh,start-pi.py,initial-prs.graphql,issue-dependencies.graphql} "$scratch/runtime/"
+cp -- "$support"/{pr-stops.sh,status.sh,initial.sh,start-pi.py,initial-prs.graphql,issue-dependencies.graphql,repair-policy.py,repairs.sh,ci-infra.sh} "$scratch/runtime/"
 cp -- "$support/github.sh" "$scratch/runtime/github-base.sh"
 export PATH="$scratch/bin:$PATH"
 
@@ -262,6 +262,10 @@ if [[ ${1:-} == graphql ]]; then
   fi
   exit
 fi
+case " $* " in
+  *" repos/$TEST_REPO/actions/jobs/2468 "*) cat "$TEST_LOG/ci-job.json"; exit ;;
+  *" repos/$TEST_REPO/check-runs/2468/annotations?per_page=100 "*) cat "$TEST_LOG/ci-annotations.json"; exit ;;
+esac
 pr_comments="$TEST_LOG/pr-comments.jsonl"
 pr_node="$ISSUE_DEV_CONFIG/pr-node.json"
 if [[ $# == 3 && $1 == --paginate && $2 == --slurp && $3 == "repos/$TEST_REPO/issues/$TEST_PR/comments" ]]; then
@@ -404,7 +408,8 @@ pr_snapshot_file() {
     --arg review "$review" --argjson mergeReady "$4" \
     'def signal: if . == "" then null else . end;
     {number:$number,trusted:true,issue:$issue,head:$head,base:"main",baseOid:$baseOid,headRef:$headRef,state:$state,
-     draft:false,repair:($repair | signal),review:($review | signal),mergeReady:$mergeReady}' > "$ISSUE_DEV_CONFIG/pr.json"
+     draft:false,repair:($repair | signal),review:($review | signal),mergeReady:$mergeReady,
+     issueState:"OPEN",repairEvidence:{failedChecks:[],passedChecks:[]}}' > "$ISSUE_DEV_CONFIG/pr.json"
 }
 
 pr_candidate_fixture() {
@@ -1069,7 +1074,7 @@ test_repair_fetch_failure_is_logged() {
   count pi 0
   [[ ! -e $(worktree "issue-$TEST_ISSUE") ]] || fail 'failed fetch created a worktree'
   journal=$(compgen -G "$(issue_job)/repair-*.event")
-  assert_eq "1 started prepare $head1" "$(<"$journal")" 'fetch failure counts as an attempt'
+  assert_eq "1 started prepare-failed $head1" "$(<"$journal")" 'confirmed failure before Pi counts as a retryable attempt'
   attempt_log=$(compgen -G "$(issue_job)/*-attempt-1.log")
   grep -Fq "couldn't find remote ref refs/heads/$TEST_HEAD_REF" "$attempt_log" ||
     fail "fetch diagnostic missing from attempt log; worker output: $output"
@@ -1377,25 +1382,330 @@ test_reap_unseen_merge() {
   count pi 1
 }
 
-test_repair_budget() {
-  pr_candidate_fixture repair-budget
+add_pr_command() {
+  update_pr_node --arg id "$1" --arg login "$2" --arg time "$3" --arg body "$4" '
+    .comments.nodes += [{id:$id,body:$body,createdAt:$time,lastEditedAt:null,isMinimized:false,
+      author:{__typename:"User",login:$login}}]'
+}
+
+advance_repair_head() {
+  local head
+  head=$(seed commit-tree "$1^{tree}" -p "$1" -m "$2")
+  publish_head "$head"
+  update_pr_node --arg head "$head" '.headRefOid = $head | .commits.nodes[0].commit.oid = $head'
+}
+
+assert_repair_stop_notice() {
+  local reason=$1
+  assert_eq 1 "$(jq -s --arg reason "\`$reason\`" '
+    map(select(.method == "POST" and (.body | contains($reason)))) | length
+  ' "$TEST_LOG/review-writes.jsonl")" "posted $reason notices"
+}
+
+test_repair_same_account_closure_no_progress() {
+  pr_candidate_fixture repair-same-account-closure-no-progress
   set_ci FAILURE
-  local n
-  for n in {1..9}; do
-    update_pr_node --arg id "fix-$n" '.comments.nodes = [{id:$id,body:"/agent fix",createdAt:"2026-01-02T00:00:00Z",
-      lastEditedAt:null,isMinimized:false,author:{__typename:"User",login:"yDog-1"}}]'
+  local n writes previous=$head1
+  add_review_thread false
+  for n in {1..3}; do
+    advance_repair_head "$previous" "No progress $n"
+    previous=$(jq -r '.headRefOid' "$ISSUE_DEV_CONFIG/pr-node.json")
+    add_pr_command "fix-$n" yDog-1 2026-01-02T00:00:00Z '/agent fix'
+    detect_pr
+    count launcher "$n"
+    count pi "$n"
+  done
+
+  # Even an older payload naming the shared account as resolver cannot prove reviewer progress.
+  update_pr_node '.reviewThreads.nodes[0] |=
+    (.isResolved = true | .resolvedBy = {__typename:"User",login:"yDog-1"})'
+  for n in {4..5}; do
+    advance_repair_head "$previous" "Still no progress $n"
+    previous=$(jq -r '.headRefOid' "$ISSUE_DEV_CONFIG/pr-node.json")
+    add_pr_command "fix-$n" yDog-1 2026-01-02T00:00:00Z '/agent fix'
+    detect_pr
+    assert_eq 3 "$(jq -s length "$TEST_LOG/launcher.jsonl")" "launches after $n distinct HEAD/comment stamps without verified progress"
+    assert_repair_stop_notice no-progress
+    writes=$(jq -s length "$TEST_LOG/review-writes.jsonl")
     run_ok run pr
-    if ((n == 8)); then
-      detect_pr
-      count review-writes 0
+    detect_pr
+    count pi 3
+    count review-writes "$writes"
+  done
+}
+
+test_repair_verified_ci_progress() {
+  pr_candidate_fixture repair-verified-ci-progress
+  update_pr_node '.commits.nodes[0].commit.statusCheckRollup |=
+    (.state = "FAILURE" | .contexts.nodes = [range(1; 11) |
+      {__typename:"CheckRun",name:"check-\(.)",checkSuite:{app:{id:"ci-app"}},status:"COMPLETED",conclusion:"FAILURE"}])'
+  local n previous=$head1
+  for n in {1..10}; do
+    if ((n > 1)); then
+      update_pr_node --arg name "check-$((n - 1))" '
+        (.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[] | select(.name == $name)).conclusion = "SUCCESS"'
+      advance_repair_head "$previous" "Fix check $((n - 1))"
+      previous=$(jq -r '.headRefOid' "$ISSUE_DEV_CONFIG/pr-node.json")
     fi
+    detect_pr
+    count launcher "$n"
+    count pi "$n"
   done
   detect_pr
+  count launcher 10
+  count pi 10
+  count review-writes 0
+}
+
+test_repair_blocked_head_rerun_is_not_progress() {
+  pr_candidate_fixture repair-blocked-head-rerun
+  update_pr_node '.commits.nodes[0].commit.statusCheckRollup |=
+    (.state = "FAILURE" | .contexts.nodes = ["check-X", "check-Y" |
+      {__typename:"CheckRun",name:.,checkSuite:{app:{id:"ci-app"}},status:"COMPLETED",conclusion:"FAILURE"}])'
+  local n blocked
+  for n in {1..3}; do
+    add_pr_command "fix-$n" yDog-1 2026-01-02T00:00:00Z '/agent fix'
+    detect_pr
+    count pi "$n"
+  done
+  advance_repair_head "$head1" "HEAD B first seen with two red checks"
+  blocked=$(jq -r '.headRefOid' "$ISSUE_DEV_CONFIG/pr-node.json")
   detect_pr
-  count pi 8
+  assert_repair_stop_notice no-progress
+  count pi 3
+
+  update_pr_node '(.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[0]).conclusion = "SUCCESS"'
+  detect_pr
+  run_ok run pr
+  count launcher 3
+  count pi 3
+
+  advance_repair_head "$blocked" "HEAD C keeps the result from the HEAD B rerun"
+  detect_pr
+  run_ok run pr
+  count launcher 3
+  count pi 3
+  assert_repair_stop_notice no-progress
+}
+
+test_repair_hosted_runner_cancellation() {
+  local result
+  for result in unassigned assigned wrong-check multiple-failures; do
+    pr_candidate_fixture "repair-hosted-runner-$result"
+    update_pr_node --arg repo "$TEST_REPO" '
+      .commits.nodes[0].commit.statusCheckRollup |= (.state = "FAILURE" | .contexts.nodes = [{
+        __typename:"CheckRun",name:"Build",checkSuite:{app:{id:"app",databaseId:15368,slug:"github-actions"}},
+        detailsUrl:"https://github.com/\($repo)/actions/runs/1357/job/2468",
+        resourcePath:"/\($repo)/runs/2468",status:"COMPLETED",conclusion:"CANCELLED"}])'
+    jq -n --arg repo "$TEST_REPO" --arg head "$head1" --arg result "$result" '
+      {id:2468,run_id:1357,head_sha:$head,name:"Build",status:"completed",conclusion:"cancelled",
+       check_run_url:"https://api.github.com/repos/\($repo)/check-runs/2468",labels:["ubuntu-latest"],
+       runner_id:(if $result == "assigned" then 1 else 0 end),runner_name:"",steps:[]}' > "$TEST_LOG/ci-job.json"
+    printf '%s\n' '[{"path":".github","start_line":1,"end_line":1,"annotation_level":"failure","title":"","raw_details":"","message":"The job was not acquired by Runner of type hosted even after multiple attempts"}]' > "$TEST_LOG/ci-annotations.json"
+    if [[ $result == wrong-check ]]; then
+      update_pr_node '(.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[0]).resourcePath += "9"'
+    elif [[ $result == multiple-failures ]]; then
+      update_pr_node '.commits.nodes[0].commit.statusCheckRollup.contexts.nodes +=
+        [{__typename:"CheckRun",name:"Unit test",status:"COMPLETED",conclusion:"FAILURE"}]'
+    fi
+    detect_pr
+    if [[ $result == unassigned ]]; then
+      run_ok run pr
+      detect_pr
+      count launcher 0
+      count pi 0
+      count merged 0
+      local -a journal
+      shopt -s nullglob
+      journal=("$(issue_job)"/repair-*.event)
+      ((${#journal[@]} == 0)) || fail 'infra-only cancellation consumed a repair'
+      add_pr_command fix-owner yDog-1 2026-01-02T00:00:00Z '/agent fix'
+      detect_pr
+      [[ $(pi_value 0 prompt) == *'verified GitHub-hosted runner acquisition cancellation'* ]] ||
+        fail 'separate owner fix did not distinguish infrastructure evidence'
+    fi
+    count launcher 1
+    count pi 1
+  done
+}
+
+test_repair_queued_worker_replay() {
+  pr_candidate_fixture repair-queued-worker-replay
+  set_ci FAILURE
+  TEST_QUEUE_ONLY=1 detect_pr
+  TEST_QUEUE_ONLY=1 detect_pr
+  count hc 1
+  count pi 0
+
+  local -a queued
+  local rc=0
+  mapfile -t queued < <(jq -r '.argv[]' "$TEST_LOG/hc.jsonl")
+  TEST_FAIL_REVIEW=1 timeout 25 "${queued[@]}" || rc=$?
+  assert_eq 1 "$rc" 'first queued repair exit status'
+  count pi 1
+  timeout 25 "${queued[@]}"
+  count hc 1
+  count pi 1
+
+  detect_pr
+  count hc 2
+  count pi 2
+}
+
+append_pr_retry_comment() {
+  local id
+  id=$(jq -s '(map(.id) | max // 0) + 1' "$TEST_LOG/pr-comments.jsonl")
+  jq -cn --argjson id "$id" --arg login "$1" --arg time "$2" --arg body "$3" '
+    {id:$id,node_id:"result-\($id)",body:$body,user:{login:$login,type:"User"},created_at:$time,updated_at:$time}' >> "$TEST_LOG/pr-comments.jsonl"
+  add_pr_command "result-$id" "$1" "$2" "$3"
+}
+
+seed_legacy_repairs() {
+  local n event
+  mkdir -p -- "$(issue_job)" "$ISSUE_DEV_STATE/jobs/$TEST_REPO/pr-$TEST_PR" "$TEST_LOG/legacy-$TEST_PR"
+  for n in {1..8}; do
+    event=$(event_digest "pr:$TEST_PR:repair:$(event_digest "legacy-$n")")
+    printf '1 done result %s\n' "$head1" > "$TEST_LOG/legacy-$TEST_PR/repair-$TEST_PR-$event.event"
+  done
+  cp -- "$TEST_LOG/legacy-$TEST_PR/"*.event "$(issue_job)/"
+}
+
+assert_legacy_repairs_preserved() {
+  local record
+  for record in "$TEST_LOG/legacy-$TEST_PR/"*.event; do
+    cmp -s -- "$record" "$(issue_job)/${record##*/}" || fail "legacy journal changed: ${record##*/}"
+  done
+}
+
+test_repair_legacy_recovery() {
+  pr_candidate_fixture repair-legacy-recovery
+  set_ci FAILURE
+  seed_legacy_repairs
+  local retry="/agent retry-repair $head1"
+  append_pr_retry_comment yDog-1 2026-01-01T12:00:00Z "$retry"
+  detect_pr
+  detect_pr
+  run_ok run pr
+  count launcher 0
+  count pi 0
   count review-writes 1
-  jq -e '.method == "POST" and (.body | contains("`repair-limit`") and contains("試行回数: 8"))' \
-    "$TEST_LOG/review-writes.jsonl" >/dev/null
+  assert_repair_stop_notice repair-limit
+  assert_legacy_repairs_preserved
+
+  append_pr_retry_comment outsider 2026-01-03T00:00:00Z "$retry"
+  detect_pr
+  count launcher 0
+  count pi 0
+  append_pr_retry_comment yDog-1 2026-01-03T00:00:01Z "/agent retry-repair $head2"
+  append_pr_retry_comment yDog-1 2026-01-03T00:00:02Z "$retry extra"
+  detect_pr
+  run_ok run pr
+  count launcher 0
+  count pi 0
+  count review-writes 1
+  assert_legacy_repairs_preserved
+
+  append_pr_retry_comment yDog-1 2026-01-03T00:00:03Z "$retry"
+  detect_pr
+  detect_pr
+  count launcher 1
+  count pi 1
+  assert_pi_worktree 0 "issue-$TEST_ISSUE" "$head1"
+  assert_legacy_repairs_preserved
+
+  # Same Issue and HEAD, but the retry comment belongs to the first PR only.
+  export TEST_PR=$((TEST_PR + 1))
+  update_pr_node --argjson number "$TEST_PR" '.number = $number | .comments.nodes = []'
+  : > "$TEST_LOG/pr-comments.jsonl"
+  : > "$TEST_LOG/review-writes.jsonl"
+  seed_legacy_repairs
+  detect_pr
+  detect_pr
+  count launcher 1
+  count pi 1
+  count review-writes 1
+  assert_repair_stop_notice repair-limit
+  assert_legacy_repairs_preserved
+
+  # A fresh, exact owner command must not override an uncertain prior start.
+  printf '1 started pi %s\n' "$head1" > "$(issue_job)/repair-$TEST_PR-$(event_digest uncertain).event"
+  append_pr_retry_comment yDog-1 2026-01-03T00:00:04Z "$retry"
+  detect_pr
+  run_ok run pr
+  count launcher 1
+  count pi 1
+  assert_legacy_repairs_preserved
+}
+
+test_repair_legacy_notice_patch_retry() {
+  pr_candidate_fixture repair-legacy-notice-patch-retry
+  set_ci FAILURE
+  seed_legacy_repairs
+  local key marker
+  key=$(event_digest "$TEST_REPO:$TEST_PR:repair:$head1:budget:repair-limit")
+  marker="<!-- issue-dev:pr-stop:$key -->"
+  printf '%s %s dispatch repair-limit 8 sent\n' "$key" "$head1" > "$ISSUE_DEV_STATE/jobs/$TEST_REPO/pr-$TEST_PR/repair-stop"
+  append_pr_retry_comment yDog-1 2026-01-01T12:00:00Z "$marker"
+
+  TEST_RESULT_WRITE_FAILURE=rejected detect_pr
+  count pr-comments 1
+  count review-writes 0
+  assert_eq "$marker" "$(jq -r '.body' "$TEST_LOG/pr-comments.jsonl")" 'original notice after rejection'
+  assert_eq 1 "$(jq -s --arg path "repos/$TEST_REPO/issues/comments/1" '
+    map(select(.[1:4] == ["--method","PATCH",$path])) | length
+  ' "$TEST_LOG/gh.jsonl")" 'attempts to patch the V1 notice before retry'
+
+  detect_pr
+  detect_pr
+  count hc 0
+  count pi 0
+  count pr-comments 1
+  count review-writes 1
+  jq -e '.method == "PATCH" and .id == 1 and (.body | contains("`repair-limit`") and
+    contains("`/agent retry-repair <HEAD>`") and endswith("<!-- issue-dev:status:repair -->"))' \
+    "$TEST_LOG/review-writes.jsonl" >/dev/null || fail 'retry did not update the original legacy notice'
+  assert_eq 0 "$(jq -s 'map(select(.[1:3] == ["--method","POST"])) | length' "$TEST_LOG/gh.jsonl")" 'legacy notice POST attempts'
+}
+
+test_repair_legacy_issue_closes_during_checkout() {
+  pr_candidate_fixture repair-legacy-issue-closes-during-checkout
+  set_ci FAILURE
+  seed_legacy_repairs
+  detect_pr
+  assert_repair_stop_notice repair-limit
+  append_pr_retry_comment yDog-1 2026-01-03T00:00:00Z "/agent retry-repair $head1"
+  TEST_QUEUE_ONLY=1 detect_pr
+  count hc 1
+  count pi 0
+
+  local -a queued reservations
+  mapfile -t queued < <(jq -r '.argv[]' "$TEST_LOG/hc.jsonl")
+  REAL_GIT=$(type -P git)
+  export REAL_GIT
+  mkdir -p -- "$TEST_LOG/bin"
+  {
+    printf '#!%s\n' "$BASH"
+    cat <<'MOCK'
+set -euo pipefail
+if [[ " $* " == *' worktree add '* ]]; then
+  "$REAL_GIT" "$@"
+  jq '(.closingIssuesReferences.nodes[] | select(.number == (env.TEST_ISSUE | tonumber))).state = "CLOSED"' \
+    "$ISSUE_DEV_CONFIG/pr-node.json" > "$TEST_LOG/pr-after-checkout.json"
+  mv -- "$TEST_LOG/pr-after-checkout.json" "$ISSUE_DEV_CONFIG/pr-node.json"
+else
+  exec "$REAL_GIT" "$@"
+fi
+MOCK
+  } > "$TEST_LOG/bin/git"
+  chmod +x "$TEST_LOG/bin/git"
+  PATH="$TEST_LOG/bin:$PATH" timeout 25 "${queued[@]}"
+
+  assert_eq CLOSED "$(jq -r '.closingIssuesReferences.nodes[0].state' "$ISSUE_DEV_CONFIG/pr-node.json")" 'linked Issue state after worktree add'
+  count pi 0
+  shopt -s nullglob
+  reservations=("$(issue_job)/repair-pass-$TEST_PR-"*.json)
+  assert_eq 0 "${#reservations[@]}" 'recovery reservations after linked Issue closed'
+  assert_legacy_repairs_preserved
 }
 
 test_abnormal_exit() {
@@ -1802,7 +2112,9 @@ for test in test_live_issue_status test_live_review_status test_live_start_retri
   test_review_result_skips_failed_or_unknown test_review_result_revalidates_target \
   test_merge_disabled test_revision_race test_dirty_completion test_merge_final_nonempty_line \
   test_merge_reconciles_without_pi test_pause_during_merge test_outstanding_repair_blocks_merge \
-  test_reap_unseen_merge test_repair_budget test_abnormal_exit test_retry_limit \
+  test_reap_unseen_merge test_repair_same_account_closure_no_progress test_repair_verified_ci_progress test_repair_queued_worker_replay test_repair_blocked_head_rerun_is_not_progress test_repair_hosted_runner_cancellation \
+  test_repair_legacy_recovery test_repair_legacy_notice_patch_retry test_repair_legacy_issue_closes_during_checkout \
+  test_abnormal_exit test_retry_limit \
   test_pr_stop_review_reconciliation test_pr_stop_prepare test_pr_stop_result_staging test_pr_stop_manual_and_stale; do
   (set -e; "$test")
   if (($? == 0)); then

@@ -30,6 +30,10 @@
       AUTOPILOT_DOC = ../docs/issue-dev.md;
     } ''
       bash ${../tests/issue-dev-github.sh}
+      bash ${../tests/issue-dev-pr-read.sh}
+      bash ${../tests/issue-dev-ci-infra.sh}
+      bash ${../tests/issue-dev-recovery.sh}
+      python3 -B ${../tests/issue-dev-repair.py}
       bash ${../tests/issue-dev.sh}
       python3 ${../tests/issue-dev-autopilot.py}
       touch "$out"

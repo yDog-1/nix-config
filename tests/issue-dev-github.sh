@@ -59,11 +59,14 @@ pr=$(jq -n '
   }}}}')
 
 fixture=$pr
-assert_pr 'managed PR ready' '.trusted and .issue == 42 and .linkedIssue == 42 and .issueState == "OPEN" and .mergeReady and .repair == null and .review != null'
+assert_pr 'managed PR ready' '.trusted and .issue == 42 and .linkedIssue == 42 and .issueState == "OPEN" and .mergeReady and .repair == null and .review != null and
+  .repairEvidence == {failedChecks:[],passedChecks:[]}'
 original_review=$(pr_snapshot 87 | jq -r .review)
 fixture=$(jq '.data.repository.pullRequest.headRepository.nameWithOwner = "elsewhere/widget" |
   .data.repository.pullRequest.labels.nodes = [{name:"agent:review"}]' <<< "$pr")
-assert_pr 'fork cannot opt into trusted review' '(.trusted | not) and .review == null and (.mergeReady | not)'
+assert_pr 'fork cannot opt into trusted review' '(.trusted | not) and .review == null and (.mergeReady | not) and (has("repairEvidence") | not)'
+fixture=$(jq '.data.repository.pullRequest.state = "CLOSED"' <<< "$pr")
+pr_snapshot 87 | jq -e 'has("repairEvidence") | not' >/dev/null
 fixture=$(jq '.data.repository.pullRequest.closingIssuesReferences.nodes[0].state = "CLOSED"' <<< "$pr")
 assert_pr 'closed linked issue blocks merge' '.issueState == "CLOSED" and (.mergeReady | not)'
 fixture=$(jq '.data.repository.pullRequest |= (.headRefName = "manual-branch" | .labels.nodes = [{name:"agent:review"}])' <<< "$pr")
@@ -87,6 +90,18 @@ answered=$(jq '.data.repository.pullRequest |= (
 fixture=$answered
 assert_pr 'answered feedback needs re-review, not a second repair' '.repair == null and .review != null and (.mergeReady | not)'
 
+answered_review=$(pr_snapshot 87 | jq -c .review)
+fixture=$(jq '.data.repository.pullRequest.reviewThreads.nodes[0] |=
+  (.isResolved = true | .resolvedBy = {__typename:"User",login:"YDOG-1"})' <<< "$answered")
+assert_pr 'same-account closure permits merge but earns no repair progress' '.mergeReady and .repair == null and
+  .repairEvidence == {failedChecks:[],passedChecks:[]}'
+[[ $(pr_snapshot 87 | jq -c .review) == "$answered_review" ]]
+snapshot_with_resolver=$(pr_snapshot 87)
+fixture=$(jq 'del(.data.repository.pullRequest.reviewThreads.nodes[0].resolvedBy)' <<< "$fixture")
+[[ $(pr_snapshot 87) == "$snapshot_with_resolver" ]]
+fixture=$(jq '.data.repository.pullRequest.reviewThreads.nodes[0].isResolved = false' <<< "$fixture")
+assert_pr 'reopened finding blocks merge' '(.mergeReady | not)'
+
 fixture=$(jq '.data.repository.pullRequest.reviewThreads.nodes[0].comments.nodes[1].author.login = "someone-else"' <<< "$answered")
 assert_pr 'untrusted reply cannot retire trusted feedback' '.repair != null'
 fixture=$(jq '.data.repository.pullRequest.reviewThreads.nodes[0].comments.nodes |= (. + [.[0] | .id="later" |
@@ -94,7 +109,8 @@ fixture=$(jq '.data.repository.pullRequest.reviewThreads.nodes[0].comments.nodes
 assert_pr 'new feedback after reply can request repair' '.repair != null'
 
 fixture=$(jq '.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup = null' <<< "$feedback")
-assert_pr 'comment-only repair with no CI' '.repair != null and .review == null and (.mergeReady | not)'
+assert_pr 'comment-only repair with no CI' '.repair != null and .review == null and (.mergeReady | not) and
+  .repairEvidence.failedChecks == [] and .repairEvidence.passedChecks == []'
 fixture=$(jq '.data.repository.pullRequest.mergeStateStatus = "BEHIND"' <<< "$pr")
 assert_pr 'required base update needs repair' '.repair != null and .review == null and (.mergeReady | not)'
 original_repair=$(pr_snapshot 87 | jq -r .repair)
@@ -121,6 +137,38 @@ fixture=$(jq '.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRo
 fixture=$(jq '.data.repository.pullRequest.isDraft = true' <<< "$fixture")
 assert_pr 'draft failing CI is not an implicit repair request' '.repair == null and .review == null and (.mergeReady | not)'
 
+fixture=$(jq '.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup |= (
+  def run($app; $name; $conclusion): {__typename:"CheckRun",name:$name,status:"COMPLETED",conclusion:$conclusion,checkSuite:{app:{id:$app}}};
+  def ctx($actor; $name; $state): {__typename:"StatusContext",context:$name,state:$state,creator:{id:$actor}};
+  .state="FAILURE" | .contexts.nodes = [
+    run("app-a"; "lint"; "FAILURE"), run("app-b"; "lint"; "SUCCESS"), run("app-a"; "old-name"; "FAILURE"),
+    run("app-a"; "duplicate"; "FAILURE"), run("app-a"; "duplicate"; "FAILURE"),
+    run("app-a"; "overlap"; "SUCCESS"), (run("app-a"; "overlap"; null) | .status="QUEUED"),
+    run("app-a"; "neutral"; "NEUTRAL"), run("app-a"; "cancelled"; "CANCELLED"),
+    run("app-a"; "unknown-provider"; "SUCCESS"), run(null; "unknown-provider"; "FAILURE"),
+    ctx("actor"; "legacy"; "FAILURE"), ctx("actor"; "errored"; "ERROR"), ctx(null; "no-creator"; "SUCCESS")])' <<< "$pr")
+assert_pr 'only identified, unambiguous App check failures and successes' '.repairEvidence == {
+  failedChecks: ([["CheckRun","app-a","lint"],["CheckRun","app-a","old-name"]] | map(tojson)),
+  passedChecks: ([["CheckRun","app-b","lint"]] | map(tojson))}'
+fixture=$(jq '.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup |= (
+  .state="SUCCESS" | .contexts.nodes |= map(select(.checkSuite.app.id == "app-a" and (.name == "lint" or .name == "old-name")) |
+    .id=("rerun-" + .name) | .conclusion="SUCCESS" | if .name == "old-name" then .name="renamed" else . end))' <<< "$fixture")
+assert_pr 'a rerun can pass under the same identity, a renamed check cannot' '.repairEvidence.failedChecks == [] and
+  .repairEvidence.passedChecks == ([["CheckRun","app-a","lint"],["CheckRun","app-a","renamed"]] | map(tojson)) and .repair == null'
+
+fixture=$(jq '.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup |= (
+  .state="FAILURE" | .contexts.nodes=[{__typename:"StatusContext",context:"legacy",state:"FAILURE",creator:{id:"owner"}}])' <<< "$pr")
+assert_pr 'commit status failure requests repair but earns no evidence' '.repair != null and .review == null and (.mergeReady | not) and
+  .repairEvidence == {failedChecks:[],passedChecks:[]}'
+fixture=$(jq '.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup |=
+  (.state="SUCCESS" | .contexts.nodes[0].state="SUCCESS")' <<< "$fixture")
+assert_pr 'commit status success permits merge but earns no evidence' '.repair == null and .review != null and .mergeReady and
+  .repairEvidence == {failedChecks:[],passedChecks:[]}'
+
+fixture=$(jq '.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup |=
+  (.state="FAILURE" | .contexts.nodes=[])' <<< "$pr")
+assert_pr 'aggregate red without check observations is not evidence' '.repairEvidence.failedChecks == [] and .repairEvidence.passedChecks == []'
+
 assert_unavailable() {
   local output
   if output=$(pr_snapshot 87 2>&1) || [[ -n $output ]]; then
@@ -129,6 +177,8 @@ assert_unavailable() {
   fi
 }
 fixture=$(jq '.data.repository.pullRequest.reviewThreads.pageInfo.hasNextPage = true' <<< "$pr")
+assert_unavailable
+fixture=$(jq '.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup.contexts.pageInfo.hasNextPage = true' <<< "$pr")
 assert_unavailable
 fixture=$(jq '.errors = [{message:"private API error"}]' <<< "$pr")
 assert_unavailable

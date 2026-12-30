@@ -63,6 +63,16 @@ fragment IssueDevPullRequest on PullRequest {
             nodes {
               __typename
               ... on CheckRun {
+                name
+                detailsUrl
+                resourcePath
+                checkSuite {
+                  app {
+                    id
+                    databaseId
+                    slug
+                  }
+                }
                 status
                 conclusion
               }
