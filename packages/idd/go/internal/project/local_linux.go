@@ -156,6 +156,15 @@ func (l *Local) Issue(i Issue) Evidence {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return Evidence{Unknown, "initial job record unavailable"}
 	}
+	if i.QueueApproved {
+		abandoned, err := l.abandonment(i.Ref)
+		if err != nil {
+			return Evidence{Unknown, "idd queue child abandonment state unavailable"}
+		}
+		if abandoned {
+			return Evidence{Blocked, "queue child recorded as abandoned by idd"}
+		}
+	}
 	if l.claimErr {
 		return Evidence{Unknown, "idd generation observation unavailable"}
 	}
@@ -165,12 +174,17 @@ func (l *Local) Issue(i Issue) Evidence {
 	if claim.Phase != "" {
 		return Evidence{Waiting, "idd handoff or reservation; no verified initial start"}
 	}
+	if len(i.PRs) == 0 {
+		if evidence := l.dependencyEvidence(i); evidence.State != "" {
+			return evidence
+		}
+	}
 	if i.Investigation && len(i.PRs) == 0 && !i.UnresolvedDependency && !l.disabled {
 		// Investigation currently runs status-only preflight; there is no
 		// sandboxed investigation worker in this controller generation.
 		return Evidence{Blocked, "investigation sandbox unavailable"}
 	}
-	if l.disabled && (i.Approved || i.Investigation) {
+	if l.disabled && (i.Approved || i.QueueApproved || i.Investigation) {
 		return Evidence{Waiting, "idd execution disabled"}
 	}
 	return Evidence{}
@@ -212,7 +226,10 @@ func (l *Local) Pull(p rawPR, issues []Issue) Evidence {
 			if len(f) != 3 || !digestPattern.MatchString(f[0]) || !digestPattern.MatchString(f[2]) {
 				return Evidence{Unknown, "unrecognized repair start record"}
 			}
-			raw, _, err := readReceipt(issueDir, f[0]+".event")
+			raw, _, err := readReceipt(issueDir, fmt.Sprintf("repair-%d-%s.event", p.Number, f[0]))
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return Evidence{Unknown, "repair attempt record unavailable"}
+			}
 			event := receiptFields(raw)
 			if err == nil && len(event) == 4 && event[0] == f[1] && event[1] == "started" && event[2] == "pi" && event[3] == p.HeadRefOid {
 				if claim.Live && !at.Before(claim.Since) {

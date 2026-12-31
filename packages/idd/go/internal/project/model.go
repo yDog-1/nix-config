@@ -31,14 +31,17 @@ type Evidence struct {
 }
 type Issue struct {
 	Ref
-	Open, Approved, Investigation bool
-	QueueParent, QueuedChild      bool
-	CloseReason                   string
-	Parent                        *Ref
-	Children, Dependencies        []Ref
-	UnresolvedDependency          bool
-	PRs                           []string
-	Work                          Evidence
+	Open, Approved, Investigation    bool
+	QueueParent, QueuedChild         bool
+	QueueApproved, QueueGrantUnknown bool
+	queueLeaf                        bool
+	CloseReason                      string
+	Parent                           *Ref
+	Children, Dependencies           []Ref
+	CompletedDependencies            []Ref
+	UnresolvedDependency             bool
+	PRs                              []string
+	Work                             Evidence
 }
 type Pull struct {
 	Ref
@@ -131,12 +134,16 @@ func issueState(i Issue, pulls map[string]Pull) Evidence {
 		return Evidence{Waiting, "unfinished prerequisite"}
 	case i.Approved:
 		return Evidence{Waiting, "approved; no verified active worker"}
+	case i.QueueApproved:
+		return Evidence{Waiting, "verified owner parent grant; no verified active worker"}
+	case i.QueueGrantUnknown:
+		return Evidence{Unknown, "owner parent grant could not be verified"}
 	case i.Investigation:
 		return Evidence{Waiting, "investigation requested; no verified active worker"}
 	case i.QueueParent:
 		return Evidence{Waiting, "owner's queue parent; not a runnable child"}
 	case i.QueuedChild:
-		return Evidence{Backlog, "queued under an owner parent; no verified activation"}
+		return Evidence{Backlog, "queued under an owner parent; no verified grant"}
 	default:
 		return Evidence{Backlog, "not approved for execution"}
 	}

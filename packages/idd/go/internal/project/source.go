@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"idd/internal/github"
 )
 
 var repoRefPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}$`)
@@ -18,7 +20,10 @@ func validRef(r Ref) bool {
 	return idPattern.MatchString(r.ID) && r.Number > 0 && repoRefPattern.MatchString(r.Repository.NameWithOwner)
 }
 
-type login struct{ Login string }
+type login struct {
+	Login string
+	Type  string `json:"__typename"`
+}
 type label struct{ Name string }
 type dependency struct {
 	Ref
@@ -46,7 +51,7 @@ type rawIssue struct {
 	ClosedByPullRequestsReferences connection[rawPR]
 }
 
-const issueFields = refFields + ` state stateReason author{login} parent{` + refFields + `} labels(first:20){` + paging + ` nodes{name}} subIssues(first:20){` + paging + ` nodes{` + refFields + `}} blockedBy(first:20){` + paging + ` nodes{` + refFields + ` state stateReason}} closedByPullRequestsReferences(first:20,includeClosedPrs:true){` + paging + ` nodes{` + prFields + `}}`
+const issueFields = refFields + ` state stateReason author{login __typename} parent{` + refFields + `} labels(first:20){` + paging + ` nodes{name}} subIssues(first:20){` + paging + ` nodes{` + refFields + `}} blockedBy(first:20){` + paging + ` nodes{` + refFields + ` state stateReason}} closedByPullRequestsReferences(first:20,includeClosedPrs:true){` + paging + ` nodes{` + prFields + `}}`
 
 type Tracks struct{ Issues, PRs map[string][]int }
 
@@ -227,7 +232,7 @@ func (gh *GitHub) Snapshot(ctx context.Context, c Config, b Board, tracks Tracks
 			continue
 		}
 		if pos, ok := index[i.Parent.Key()]; ok && issues[pos].ID == i.Parent.ID && issues[pos].QueueParent {
-			issues[j].QueuedChild = slices.ContainsFunc(issues[pos].Children, func(r Ref) bool { return r.ID == i.ID })
+			issues[j].QueuedChild = slices.ContainsFunc(issues[pos].Children, func(r Ref) bool { return r.Key() == i.Key() && r.ID == i.ID })
 		}
 	}
 	for id, p := range rawPulls {
@@ -242,7 +247,29 @@ func (gh *GitHub) Snapshot(ctx context.Context, c Config, b Board, tracks Tracks
 			}
 		}
 	}
+	gh.observeGrants(ctx, issues)
 	return issues, related, nil
+}
+
+func (gh *GitHub) observeGrants(ctx context.Context, issues []Issue) {
+	type observed struct {
+		grant github.ParentGrant
+		err   error
+	}
+	byParent := map[string]observed{}
+	for j := range issues {
+		i := &issues[j]
+		if !i.Open || !i.QueuedChild || !i.queueLeaf || i.Approved || len(i.PRs) != 0 || !strings.EqualFold(i.Parent.Repository.NameWithOwner, i.Repository.NameWithOwner) {
+			continue
+		}
+		g, seen := byParent[i.Parent.ID]
+		if !seen {
+			g.grant, g.err = gh.parentGrant(ctx, *i.Parent)
+			byParent[i.Parent.ID] = g
+		}
+		i.QueueGrantUnknown = g.err != nil
+		i.QueueApproved = !i.QueueGrantUnknown && slices.Contains(g.grant.Children, github.IssueIdentity{ID: i.ID, Number: github.Number(i.Number)})
+	}
 }
 
 func managedBranch(p rawPR, branch string) (int, bool) {
@@ -322,9 +349,13 @@ func (gh *GitHub) expand(ctx context.Context, r rawIssue) (Issue, []rawPR, error
 			return i, nil, errors.New("incomplete native dependency relationship")
 		}
 		i.Dependencies = append(i.Dependencies, dep.Ref)
-		i.UnresolvedDependency = i.UnresolvedDependency || dep.State != "CLOSED" || dep.StateReason != "COMPLETED"
+		if dep.State == "CLOSED" && dep.StateReason == "COMPLETED" {
+			i.CompletedDependencies = append(i.CompletedDependencies, dep.Ref)
+		} else {
+			i.UnresolvedDependency = true
+		}
 	}
-	if r.Author != nil && strings.EqualFold(r.Author.Login, "yDog-1") {
+	if r.Author != nil && r.Author.Type == "User" && strings.EqualFold(r.Author.Login, "yDog-1") {
 		var ready, auto, investigate bool
 		for _, l := range labels {
 			switch l.Name {
@@ -337,7 +368,8 @@ func (gh *GitHub) expand(ctx context.Context, r rawIssue) (Issue, []rawPR, error
 			}
 		}
 		i.Approved = ready && !auto && !investigate
-		i.QueueParent = auto && !investigate
+		i.QueueParent = i.Open && auto && !investigate
+		i.queueLeaf = len(i.Children) == 0 && !auto && !investigate
 		i.Investigation = investigate && !ready && !auto
 		if investigate && (ready || auto) {
 			i.Work = Evidence{Blocked, "conflicting owner requests"}

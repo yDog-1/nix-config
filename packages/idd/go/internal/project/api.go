@@ -20,9 +20,9 @@ type graphql struct {
 	remaining       int
 }
 
-func New(token string) *GitHub {
+func New(token, runtime string) *GitHub {
 	c := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	return &GitHub{g: graphql{client: c, endpoint: "https://api.github.com/graphql", token: token, remaining: 1500, pause: pause}}
+	return &GitHub{g: graphql{client: c, endpoint: "https://api.github.com/graphql", token: token, remaining: 1500, pause: pause}, runtime: runtime}
 }
 
 func pause(ctx context.Context, d time.Duration) error {
@@ -38,7 +38,7 @@ func pause(ctx context.Context, d time.Duration) error {
 
 // read accepts only the fixed query documents defined by this package.
 func (g *graphql) read(ctx context.Context, operation, query string, vars map[string]any, out any) error {
-	if !strings.HasPrefix(query, "query(") {
+	if after, ok := strings.CutPrefix(query, "query"); !ok || !strings.HasPrefix(strings.TrimSpace(after), "(") {
 		return errors.New("Project transport only supports read queries")
 	}
 	raw, err := json.Marshal(map[string]any{"query": query, "variables": vars})
@@ -156,4 +156,7 @@ func collect[T any](first *connection[T], fetch func(any) (connection[T], error)
 const paging = `pageInfo{hasNextPage endCursor}`
 const refFields = `id number repository{nameWithOwner}`
 
-type GitHub struct{ g graphql }
+type GitHub struct {
+	g       graphql
+	runtime string
+}

@@ -79,7 +79,7 @@ func TestVerifiedWorkerReceiptsAndNoLocalWrites(t *testing.T) {
 	pdir, _ := l.job(p.Ref, "pr")
 	e := strings.Repeat("b", 64)
 	write(pdir, "repair-start", e+" 1 "+strings.Repeat("c", 64)+"\n")
-	write(dir, e+".event", "1 started pi "+p.HeadRefOid+"\n")
+	write(dir, "repair-44-"+e+".event", "1 started pi "+p.HeadRefOid+"\n")
 	l.Sample()
 	if s := l.Pull(p, []Issue{issue}); s.State != Repairing {
 		t.Fatal(s)
@@ -105,5 +105,44 @@ func TestVerifiedWorkerReceiptsAndNoLocalWrites(t *testing.T) {
 	p.HeadRefOid = strings.Repeat("e", 40)
 	if s := l.Pull(p, nil); s.State != "" {
 		t.Fatal(s)
+	}
+}
+
+func TestCompletedManagedPrerequisiteWithLocalAbandonment(t *testing.T) {
+	c := Config{Repos: []string{"yDog-1/kelpi"}}
+	repos, err := SelectRepos(c, []string{"yDog-1/kelpi", "yDog-1/ghron"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := Local{State: t.TempDir(), Repos: repos}
+	dep := ref("ghron", "Dependency", 7)
+	i := Issue{Ref: ref("kelpi", "Investigation", 7), Open: true, Investigation: true, CompletedDependencies: []Ref{dep}}
+	if got := l.Issue(i); got != (Evidence{Blocked, "investigation sandbox unavailable"}) {
+		t.Fatalf("without abandoned prerequisite: %+v", got)
+	}
+	// ghron is managed by idd but not selected for projection. Its old
+	// namespace uses different capitalization from the current allowlist.
+	dir := filepath.Join(l.State, "jobs/YDOG-1/Ghron/issue-7")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(dir, "initial-abandoned")
+	if err := os.Symlink("missing-target", marker); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.Issue(i); got != (Evidence{Waiting, "prerequisite recorded as abandoned by idd"}) {
+		t.Fatalf("abandoned prerequisite lost to the sandbox status: %+v", got)
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("missing-job", dir); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.Issue(i); got != (Evidence{Unknown, "idd prerequisite abandonment state unavailable"}) {
+		t.Fatalf("unsafe prerequisite directory treated as absence: %+v", got)
 	}
 }

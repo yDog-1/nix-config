@@ -15,10 +15,10 @@ buildGoModule {
   src = ./go;
   vendorHash = null;
   subPackages = ["cmd/issue-dev"];
-  nativeCheckInputs = [bash git python3 util-linux];
+  nativeCheckInputs = [bash git jq python3 util-linux];
   checkPhase = ''
     runHook preCheck
-    go test ./...
+    IDD_TEST_RUNTIME=${./runtime} go test ./...
     runHook postCheck
   '';
   postInstall = ''

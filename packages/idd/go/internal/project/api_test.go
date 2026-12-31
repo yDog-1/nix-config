@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -19,7 +20,7 @@ func page[T any](nodes ...T) connection[T] {
 }
 
 func issueFixture(r Ref, state string, labels ...label) rawIssue {
-	return rawIssue{Ref: r, State: state, Author: &login{Login: "yDog-1"}, Labels: page(labels...), SubIssues: page[Ref](), BlockedBy: page[dependency](), ClosedByPullRequestsReferences: page[rawPR]()}
+	return rawIssue{Ref: r, State: state, Author: &login{Login: "yDog-1", Type: "User"}, Labels: page(labels...), SubIssues: page[Ref](), BlockedBy: page[dependency](), ClosedByPullRequestsReferences: page[rawPR]()}
 }
 
 type fakeItem struct {
@@ -27,10 +28,10 @@ type fakeItem struct {
 	Archived            bool
 }
 type boardFixture struct {
-	t                        *testing.T
-	items                    map[string]fakeItem
-	reads, rateHits          int
-	failPermissions, partial bool
+	t                                      *testing.T
+	items                                  map[string]fakeItem
+	reads, rateHits, grantReads            int
+	failPermissions, partial, partialGrant bool
 }
 
 func (b *boardFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -55,8 +56,9 @@ func (b *boardFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	kelpi := ref("Kelpi", "K", 7)
 	parent := ref("Kelpi", "Parent", 8)
+	sibling := ref("Kelpi", "Sibling", 10)
 	switch {
-	case !strings.HasPrefix(q.Query, "query("):
+	case !strings.HasPrefix(q.Query, "query(") && !strings.HasPrefix(q.Query, "query ("):
 		b.t.Error("attempted a non-read request")
 		w.WriteHeader(http.StatusBadRequest)
 	case strings.Contains(q.Query, "fields(first:"):
@@ -136,8 +138,10 @@ func (b *boardFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				p.PageInfo = pageInfo{HasNextPage: ptr(true), EndCursor: "open2"}
 			} else {
 				i := issueFixture(parent, "OPEN", label{"agent:autopilot"})
-				i.SubIssues = page(kelpi)
-				p = page(i)
+				i.SubIssues = page(kelpi, sibling)
+				s := issueFixture(sibling, "OPEN")
+				s.Parent = &parent
+				p = page(i, s)
 			}
 		case "herdr-kt":
 			i := issueFixture(ref(name, "H", 7), "OPEN", label{"agent:ready"})
@@ -151,6 +155,23 @@ func (b *boardFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			b.t.Error("unexpected repository")
 		}
 		emit(map[string]any{"repository": map[string]any{"nameWithOwner": "yDog-1/" + name, "defaultBranchRef": map[string]any{"name": "main"}, "issues": p}})
+	case strings.Contains(q.Query, "userContentEdits(first:"):
+		b.grantReads++
+		if q.Variables["name"] != "Kelpi" || q.Variables["number"] != float64(8) {
+			b.t.Error("wrong queue parent lookup")
+		}
+		author := map[string]any{"__typename": "User", "login": "yDog-1"}
+		child := func(r Ref) map[string]any {
+			return map[string]any{"id": r.ID, "number": r.Number, "state": "OPEN", "author": author, "repository": map[string]any{"nameWithOwner": "yDog-1/Kelpi"}}
+		}
+		emit(map[string]any{"repository": map[string]any{"nameWithOwner": "yDog-1/Kelpi", "issue": map[string]any{
+			"id": parent.ID, "number": parent.Number, "state": "OPEN", "author": author,
+			"body":   "## Issue-dev autopilot\n\n```issue-dev\n- #7: repo-only\n```\n\nPrivate fixture text",
+			"editor": nil, "lastEditedAt": nil, "includesCreatedEdit": false,
+			"userContentEdits": map[string]any{"totalCount": 0, "pageInfo": map[string]bool{"hasPreviousPage": false, "hasNextPage": b.partialGrant}, "nodes": []any{}},
+			"labels":           map[string]any{"totalCount": 1, "pageInfo": map[string]bool{"hasNextPage": false}, "nodes": []map[string]string{{"name": "agent:autopilot"}}},
+			"subIssues":        map[string]any{"totalCount": 2, "pageInfo": map[string]bool{"hasNextPage": false}, "nodes": []any{child(kelpi), child(sibling)}},
+		}}})
 	case strings.Contains(q.Query, "issue(number:"):
 		name, _ := q.Variables["name"].(string)
 		if name != "nix-config" || q.Variables["number"] != float64(9) {
@@ -194,7 +215,11 @@ func TestProjectAPIPlan(t *testing.T) {
 	}}
 	srv := httptest.NewServer(f)
 	defer srv.Close()
-	gh := New("test-only")
+	runtime := os.Getenv("IDD_TEST_RUNTIME")
+	if runtime == "" {
+		runtime = "../../../runtime"
+	}
+	gh := New("test-only", runtime)
 	gh.g.client = srv.Client()
 	gh.g.endpoint = srv.URL
 	var retries int
@@ -238,29 +263,35 @@ func TestProjectAPIPlan(t *testing.T) {
 		t.Fatalf("unrecognized option produced a plan: %v", err)
 	}
 	c.Options[Waiting] = "w"
-	if err := run(); err != nil || retries != 1 {
-		t.Fatalf("dry-run or retry: %v, %d", err, retries)
+	reads := f.grantReads
+	if err := run(); err != nil || retries != 1 || f.grantReads != reads+1 {
+		t.Fatalf("dry-run, retry or shared grant lookup: %v, %d, %d", err, retries, f.grantReads-reads)
 	}
 	first := out.String()
-	for _, want := range []string{"plan: update yDog-1/Kelpi Issue #7", "plan: add yDog-1/herdr-kt Issue #7", "plan: add yDog-1/nix-config PR #12", "Parent: https://github.com/yDog-1/Kelpi/issues/8", "6 card changes planned (read-only)"} {
+	for _, want := range []string{"plan: update yDog-1/Kelpi Issue #7", "plan: add yDog-1/herdr-kt Issue #7", "plan: add yDog-1/nix-config PR #12", "Parent: https://github.com/yDog-1/Kelpi/issues/8", "7 card changes planned (read-only)", "yDog-1/Kelpi Issue #7 waiting: verified owner parent grant", "yDog-1/Kelpi Issue #10 backlog: queued under an owner parent; no verified grant"} {
 		if !strings.Contains(first, want) {
 			t.Fatalf("missing %q in %s", want, first)
 		}
 	}
-	if strings.Contains(first, "plan: update yDog-1/nix-config Issue #9") || strings.Contains(first, "not-managed") {
+	if strings.Contains(first, "plan: update yDog-1/nix-config Issue #9") || strings.Contains(first, "not-managed") || strings.Contains(first, "Private fixture text") {
 		t.Fatal("planned a change to an archived or unrelated card")
 	}
 	if err := run(); err != nil || out.String() != first {
 		t.Fatalf("same board snapshot did not produce the same plan: %v", err)
 	}
+	f.partialGrant = true
+	if err := run(); err != nil || !strings.Contains(out.String(), "yDog-1/Kelpi Issue #7 unknown: owner parent grant could not be verified") {
+		t.Fatalf("incomplete grant was not reported: %v\n%s", err, out.String())
+	}
+	f.partialGrant = false
 	// Simulate a fresh read of a card added outside idd since the last plan.
 	f.items["H"] = fakeItem{ID: "item_H", Status: "w", Details: "waiting: unfinished prerequisite\nBlocked by: https://github.com/yDog-1/Kelpi/issues/7"}
-	if err := run(); err != nil || !strings.Contains(out.String(), "5 card changes planned (read-only)") {
+	if err := run(); err != nil || !strings.Contains(out.String(), "6 card changes planned (read-only)") {
 		t.Fatalf("did not re-read Project membership and values: %v\n%s", err, out.String())
 	}
 	c.Options[Waiting] = "alt"
 	c.Include = []State{Waiting}
-	if err := run(); err != nil || !strings.Contains(out.String(), "2 card changes planned (read-only)") || !strings.Contains(out.String(), "plan: update yDog-1/herdr-kt Issue #7") {
+	if err := run(); err != nil || !strings.Contains(out.String(), "3 card changes planned (read-only)") || !strings.Contains(out.String(), "plan: update yDog-1/herdr-kt Issue #7") {
 		t.Fatalf("mapping/filter did not affect only the plan: %v\n%s", err, out.String())
 	}
 }

@@ -59,7 +59,7 @@ func projectSync(ctx context.Context, e controller.Engine, args []string) int {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
-	if err = project.ReportPlan(ctx, c, project.New(token), &project.Local{State: e.State, Repos: repos}, e.Stdout, show); err != nil {
+	if err = project.ReportPlan(ctx, c, project.New(token, e.Runtime), &project.Local{State: e.State, Repos: repos}, e.Stdout, show); err != nil {
 		e.Log("project-sync: %v", err)
 		return 1
 	}

@@ -160,17 +160,17 @@ func kind(pull bool) string {
 	return "Issue"
 }
 
+// SelectRepos validates the Project selection but keeps the entire local
+// idd allowlist. A selected Issue may depend on an unselected managed repo.
 func SelectRepos(c Config, runtime []string) (map[string]string, error) {
 	result := map[string]string{}
-	for _, repo := range c.Repos {
-		key := strings.ToLower(repo)
-		for _, r := range runtime {
-			if strings.EqualFold(r, repo) {
-				result[key] = r
-				break
-			}
+	for _, r := range runtime {
+		if repoPattern.MatchString(r) {
+			result[strings.ToLower(r)] = r
 		}
-		if result[key] == "" {
+	}
+	for _, repo := range c.Repos {
+		if result[strings.ToLower(repo)] == "" {
 			return nil, fmt.Errorf("repository %s is not in the idd managed allowlist", repo)
 		}
 	}
