@@ -115,7 +115,7 @@ func (e Engine) reconcileOneInitial(ctx context.Context, n github.Number) error 
 			if !*s.Owned {
 				return errors.New("issue owner not verified")
 			}
-			if !*s.Open && s.StateReason != nil && *s.StateReason == "COMPLETED" &&
+			if r.State != journal.Done && !*s.Open && s.StateReason != nil && *s.StateReason == "COMPLETED" &&
 				(s.Implementation == "none" || s.Implementation == "closed") {
 				if err := e.reconcileNormalCompletion(ctx, n, job); err != nil {
 					return fmt.Errorf("normal-session completion: %w", err)
