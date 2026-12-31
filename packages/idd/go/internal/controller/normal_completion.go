@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"time"
 
@@ -51,7 +52,13 @@ func (e Engine) confirmNormalCompletion(ctx context.Context, n github.Number, di
 }
 
 func (e Engine) verifyNormalCompletion(ctx context.Context, n github.Number, job *journal.LockedJob, prior string, create bool) error {
-	r, err := job.NormalCompletionInitial()
+	var candidate journal.NormalCompletionCandidate
+	var err error
+	if create {
+		candidate, err = job.UnrecordedNormalCompletion()
+	} else {
+		candidate.InitialRecord, err = job.NormalCompletionInitial()
+	}
 	if err != nil {
 		return err
 	}
@@ -63,19 +70,14 @@ func (e Engine) verifyNormalCompletion(ctx context.Context, n github.Number, job
 	if err != nil {
 		return err
 	}
-	raw, err := json.Marshal(struct {
-		Version int                             `json:"version"`
-		Repo    string                          `json:"repo"`
-		Issue   github.Number                   `json:"issue"`
-		Journal string                          `json:"journal"`
-		Proof   github.NormalCompletionEvidence `json:"proof"`
-	}{1, e.Repo, n, eventDigest(r.Raw), proof})
-	if err != nil {
-		return err
-	}
-	value := string(raw) + "\n"
-	if !create && prior != value {
-		return errors.New("stored completion does not match the current GitHub evidence and journal")
+	if !create {
+		value, err := e.normalCompletionValue(n, candidate.Raw, proof)
+		if err != nil {
+			return err
+		}
+		if prior != value {
+			return errors.New("stored completion does not match the current GitHub evidence and journal")
+		}
 	}
 	prs := make([]uint64, 0, len(proof.RelatedPRs))
 	for _, pr := range proof.RelatedPRs {
@@ -86,36 +88,99 @@ func (e Engine) verifyNormalCompletion(ctx context.Context, n github.Number, job
 		return err
 	}
 	defer locks.Close()
-	if err := e.normalCompletionReceipts(n, r.ClosedPRs, proof.RelatedPRs); err != nil {
+	check := func() error {
+		if err := e.normalCompletionReceipts(n, candidate.ClosedPRs, proof.RelatedPRs); err != nil {
+			return err
+		}
+		if create && e.InitialInventory(ctx) != 0 {
+			return errors.New("competing managed PR or incomplete open PR inventory")
+		}
+		fresh, err := client.NormalCompletion(ctx, n)
+		if err != nil {
+			return err
+		}
+		if !proof.Equal(fresh) {
+			return errors.New("GitHub evidence changed under related PR locks")
+		}
+		if err := e.requireIdleWorkers(ctx, n, prs); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !e.Enabled() {
+			return errors.New("controller disabled before normal completion")
+		}
+		return nil
+	}
+	var comments []taskComment
+	if candidate.HasStart {
+		comments, err = e.readTaskComments(ctx, n, false)
+		if err != nil {
+			return err
+		}
+	}
+	if err := check(); err != nil {
 		return err
-	}
-	fresh, err := client.NormalCompletion(ctx, n)
-	if err != nil {
-		return err
-	}
-	if !proof.Equal(fresh) {
-		return errors.New("GitHub evidence changed while locking related PRs")
-	}
-	if create && e.InitialInventory(ctx) != 0 {
-		return errors.New("competing managed PR or incomplete open PR inventory")
-	}
-	if err := e.requireIdleWorkers(ctx, n, prs); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if !e.Enabled() {
-		return errors.New("controller disabled before normal completion")
 	}
 	if !create {
 		return nil
 	}
-	if err := job.RecordNormalCompletion(value); err != nil {
+	if candidate.HasStart {
+		current, err := job.UnrecordedNormalCompletion()
+		if err != nil {
+			return err
+		}
+		if current.Raw != candidate.Raw || !current.HasStart {
+			return errors.New("initial journal or start receipt changed before stopped status delivery")
+		}
+		if candidate.State == journal.Blocked {
+			delivered, _, err := e.deliverInitialBlocked(ctx, n, job, candidate.Initial, comments)
+			if err != nil {
+				return err
+			}
+			candidate, err = job.UnrecordedNormalCompletion()
+			if err != nil {
+				return err
+			}
+			if !candidate.HasStart || !reflect.DeepEqual(candidate.Initial, delivered) {
+				return errors.New("initial journal or start receipt changed during blocked status delivery")
+			}
+		} else {
+			notice := pickTaskComment(comments, "initial", "")
+			if notice != nil && notice.ID <= 0 {
+				return errors.New("invalid stopped status comment ID")
+			}
+			body := initialStoppedStatus + "\n\n" + taskStatusMarker("initial")
+			if err := e.writeTaskStatus(ctx, n, notice, body, false); err != nil {
+				return err
+			}
+		}
+		// Status delivery can outlast the verified closure or idle worker inventory.
+		if err := check(); err != nil {
+			return err
+		}
+	}
+	value, err := e.normalCompletionValue(n, candidate.Raw, proof)
+	if err != nil {
+		return err
+	}
+	if err := job.RecordNormalCompletion(value, candidate); err != nil {
 		return err
 	}
 	e.Log("%s Issue #%s: verified normal-session completion by PR #%s", e.Repo, n, proof.PR)
 	return nil
+}
+
+func (e Engine) normalCompletionValue(n github.Number, initial string, proof github.NormalCompletionEvidence) (string, error) {
+	raw, err := json.Marshal(struct {
+		Version int                             `json:"version"`
+		Repo    string                          `json:"repo"`
+		Issue   github.Number                   `json:"issue"`
+		Journal string                          `json:"journal"`
+		Proof   github.NormalCompletionEvidence `json:"proof"`
+	}{1, e.Repo, n, eventDigest(initial), proof})
+	return string(raw) + "\n", err
 }
 
 func (e Engine) normalCompletionReceipts(n github.Number, baseline []string, prs []github.Number) error {
@@ -130,6 +195,9 @@ func (e Engine) normalCompletionReceipts(n github.Number, baseline []string, prs
 		for _, entry := range entries {
 			if strings.HasSuffix(entry.Name(), ".merge") {
 				return fmt.Errorf("PR #%s has a merge handoff", pr)
+			}
+			if entry.Name() == "repair-stop-adopt" {
+				return fmt.Errorf("PR #%s has an unsettled repair stop handoff", pr)
 			}
 		}
 	}
