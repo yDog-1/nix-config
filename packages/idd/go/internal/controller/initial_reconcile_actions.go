@@ -113,13 +113,6 @@ func (e Engine) reconcileOneInitial(ctx context.Context, n github.Number) error 
 			if r.Reason == journal.PRClosed {
 				return snapshotErr
 			}
-			pendingStart, err := initialExists(filepath.Join(dir, "initial-start"))
-			if err != nil {
-				return err
-			}
-			if pendingStart {
-				return snapshotErr
-			}
 		} else {
 			if !*s.Owned {
 				return errors.New("issue owner not verified")
@@ -139,12 +132,6 @@ func (e Engine) reconcileOneInitial(ctx context.Context, n github.Number) error 
 					return e.ReconcileAbandonment(ctx, n, job)
 				}
 				return nil
-			}
-			if !*s.Open && s.Implementation == "none" && r.State != journal.Done {
-				pendingStart, err := initialExists(filepath.Join(dir, "initial-start"))
-				if err != nil || pendingStart {
-					return err
-				}
 			}
 			implementation, err = effectiveImplementation(r, s)
 			if err != nil {
