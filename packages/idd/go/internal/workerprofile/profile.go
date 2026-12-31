@@ -58,7 +58,7 @@ func Load(root, snapshot string) (Profiles, error) {
 	if err != nil {
 		return nil, err
 	}
-	return parse(raw, string(projection), immutableFile)
+	return parse(raw, string(projection), immutableExecutable)
 }
 
 // object accepts precisely the named fields, rejecting duplicate keys as well
@@ -91,7 +91,7 @@ func object(raw []byte, names ...string) (map[string]json.RawMessage, error) {
 	return fields, nil
 }
 
-func parse(raw []byte, projection string, checkFile func(string, bool) bool) (Profiles, error) {
+func parse(raw []byte, projection string, checkExecutable func(string) bool) (Profiles, error) {
 	if len(raw) > maxManifest || !utf8.Valid(raw) {
 		return nil, errors.New("invalid managed.json encoding or size")
 	}
@@ -125,7 +125,7 @@ func parse(raw []byte, projection string, checkFile func(string, bool) bool) (Pr
 	}
 	profiles := make(Profiles, 3)
 	for _, role := range []Role{Implementation, Repair, Review} {
-		profile, err := parseCommand(roles[string(role)], checkFile)
+		profile, err := parseCommand(roles[string(role)], checkExecutable)
 		if err != nil {
 			return nil, fmt.Errorf("%s profile: %w", role, err)
 		}
@@ -134,7 +134,7 @@ func parse(raw []byte, projection string, checkFile func(string, bool) bool) (Pr
 	return profiles, nil
 }
 
-func parseCommand(raw []byte, checkFile func(string, bool) bool) (Command, error) {
+func parseCommand(raw []byte, checkExecutable func(string) bool) (Command, error) {
 	fields, err := object(raw, "driver", "executable", "args", "skills", "extensions")
 	if err != nil {
 		return Command{}, err
@@ -143,7 +143,7 @@ func parseCommand(raw []byte, checkFile func(string, bool) bool) (Command, error
 	if json.Unmarshal(fields["driver"], &driver) != nil || driver != "pi" {
 		return Command{}, errors.New("unsupported worker driver")
 	}
-	if json.Unmarshal(fields["executable"], &executable) != nil || !checkFile(executable, true) {
+	if json.Unmarshal(fields["executable"], &executable) != nil || !checkExecutable(executable) {
 		return Command{}, errors.New("executable is not an immutable executable file")
 	}
 	var args []string
@@ -167,18 +167,16 @@ func parseCommand(raw []byte, checkFile func(string, bool) bool) (Command, error
 		}
 		seen[flag] = true
 	}
-	for _, resource := range []struct{ key, flag string }{{"skills", "--skill"}, {"extensions", "--extension"}} {
+	// Store membership pins bytes, not behavior. None of the candidate
+	// bundles has met the managed role's runtime boundaries. Keep the v1
+	// fields, but reject selections before admitting work or launching Pi.
+	for _, key := range []string{"skills", "extensions"} {
 		var paths []string
-		if json.Unmarshal(fields[resource.key], &paths) != nil || paths == nil {
-			return Command{}, fmt.Errorf("%s must be an array of store files", resource.key)
+		if json.Unmarshal(fields[key], &paths) != nil || paths == nil {
+			return Command{}, fmt.Errorf("%s must be an array", key)
 		}
-		seenPaths := map[string]bool{}
-		for _, path := range paths {
-			if !checkFile(path, false) || seenPaths[path] {
-				return Command{}, fmt.Errorf("invalid or repeated %s path", resource.key)
-			}
-			args = append(args, resource.flag, path)
-			seenPaths[path] = true
+		if len(paths) != 0 {
+			return Command{}, fmt.Errorf("%s: no managed Pi bundles are approved; set %s = [] in managed-config.nix and rebuild", key, key)
 		}
 	}
 	return Command{Executable: executable, Options: args}, nil
@@ -193,7 +191,7 @@ func storeFilePath(path string) bool {
 	return ok && generation.StorePath("/nix/store/"+root)
 }
 
-func immutableFile(path string, executable bool) bool {
+func immutableExecutable(path string) bool {
 	if !storeFilePath(path) {
 		return false
 	}
@@ -202,5 +200,5 @@ func immutableFile(path string, executable bool) bool {
 		return false
 	}
 	info, err := os.Stat(resolved)
-	return err == nil && info.Mode().IsRegular() && (!executable || info.Mode().Perm()&0111 != 0)
+	return err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0111 != 0
 }

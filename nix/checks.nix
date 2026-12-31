@@ -103,14 +103,13 @@ in {
       });
     aRepos = ["yDog-1/widget" "yDog-1/other"];
     a = pkgs.lib.getExe (fixture "A" aRepos false defaultProfile);
-    bLauncher = fixture "B" ["yDog-1/other"] false (defaultProfile
-      // {
-        args = ["--model" "model with spaces; $(false)" "--thinking" "high"];
-        skills = ["${mockSkill}"];
-        extensions = ["${mockExtension}"];
-      });
+    bLauncher =
+      fixture "B" ["yDog-1/other"] false (defaultProfile
+        // {args = ["--model" "model with spaces; $(false)" "--thinking" "high"];});
     b = pkgs.lib.getExe bLauncher;
-    bClosure = pkgs.closureInfo {rootPaths = [bLauncher];};
+    skillLauncher = fixture "skill" aRepos false (defaultProfile // {skills = ["${mockSkill}"];});
+    extensionLauncher = fixture "extension" aRepos false (defaultProfile // {extensions = ["${mockExtension}"];});
+    fixtureClosure = pkgs.closureInfo {rootPaths = [bLauncher skillLauncher extensionLauncher];};
     old = pkgs.lib.getExe (fixture "old" ["yDog-1/widget"] true defaultProfile);
     invalid = pkgs.lib.getExe (fixture "A" aRepos false (defaultProfile // {args = ["--session-dir" "/tmp"];}));
     broken = pkgs.lib.getExe (fixture "A" aRepos false (defaultProfile // {executable = "${brokenPi}";}));
@@ -156,12 +155,18 @@ in {
         inherit src;
         nativeBuildInputs = [pkgs.bash pkgs.git pkgs.openssl pkgs.python3];
       } ''
-        grep -Fxq -- ${mockPi} ${bClosure}/store-paths
-        grep -Fxq -- ${mockSkill} ${bClosure}/store-paths
-        grep -Fxq -- ${mockExtension} ${bClosure}/store-paths
-        python3 -B "$src/idd-generation.py" ${a} ${b} ${poll} ${hookPoll} ${old} ${invalid} ${broken}
+        grep -Fxq -- ${mockPi} ${fixtureClosure}/store-paths
+        grep -Fxq -- ${mockSkill} ${fixtureClosure}/store-paths
+        grep -Fxq -- ${mockExtension} ${fixtureClosure}/store-paths
+        python3 -B "$src/idd-generation.py" ${a} ${b} ${poll} ${hookPoll} ${old} ${invalid} ${broken} ${pkgs.lib.getExe skillLauncher} ${pkgs.lib.getExe extensionLauncher}
         touch "$out"
       '';
+
+  idd-pi-resources =
+    pkgs.runCommand "idd-pi-resources" {nativeBuildInputs = [pkgs.python3];} ''
+      python3 -B ${../tests/idd-pi-resources.py} ${pkgs.lib.getExe pkgs.llm-agents.pi}
+      touch "$out"
+    '';
 
   issue-dev = let
     inherit (self.homeConfigurations.ydog-1) config;

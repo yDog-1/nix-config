@@ -138,7 +138,7 @@ def test_enrolled_legacy(root, old, new, poll):
     assert not (root / "starts").exists() and not (root / "writes").exists()
 
 
-def test(root, a, b, poll, invalid):
+def test(root, a, b, poll, invalid, skill_launcher, extension_launcher):
     os.environ["ISSUE_DEV_BIN"] = a
     legacy, _, git = fixture.setup(root)
     state = legacy.with_name("issue-dev-managed")
@@ -193,7 +193,14 @@ def test(root, a, b, poll, invalid):
     assert f"worktree {tree}" in worktrees.splitlines(), worktrees
     enabled.touch()
     assert "unsupported profile argument" in run(invalid, "schedule-initial", fixture.REPO, status=1).stderr
-    assert not logs("gh-argv") and not logs("queued")
+    for launcher, field in ((skill_launcher, "skills"), (extension_launcher, "extensions")):
+        for args in (("_poll", poll), ("schedule-initial", fixture.REPO)):
+            err = run(launcher, *args, status=1).stderr
+            assert f"implementation profile: {field}: no managed Pi bundles are approved" in err, err
+            assert f"set {field} = [] in managed-config.nix and rebuild" in err, err
+    for effect in ("gh-argv", "queued", "starts", "writes"):
+        assert not logs(effect), effect
+    assert not list(gen.glob("root-*"))
     assert str(Path(a).parent.parent) in run(a, "generation-status").stdout
     # Stop automation while the mock nix-store command is still registering
     # the root. The intent must settle without even calling synthetic herdr.
@@ -300,9 +307,7 @@ def test(root, a, b, poll, invalid):
     old_args, new_args = logs("pi-argv")
     isolation = ["-p", "--no-approve", "--no-extensions", "--no-mcp", "--no-skills",
                  "--no-prompt-templates", "--no-themes", "--no-context-files"]
-    deployed = json.loads((Path(b).parent.parent / "config/managed.json").read_text())["profiles"]["implementation"]
-    [skill], [extension] = deployed["skills"], deployed["extensions"]
-    configured = ["--model", "model with spaces; $(false)", "--thinking", "high", "--skill", skill, "--extension", extension]
+    configured = ["--model", "model with spaces; $(false)", "--thinking", "high"]
     for args, options in ((old_args, []), (new_args, configured)):
         assert args[:8] == isolation and args[-2] == "--", args
         assert args[16:-2] == options and args[-1].startswith("Work on yDog-1/"), args
@@ -529,13 +534,13 @@ if __name__ == "__main__":
     if sys.argv[1] in {"gh", "git", "pi", "nix-store"}:
         mock(sys.argv[1], sys.argv[2:])
     else:
-        a, b, poll, hook_poll, old, invalid, broken = sys.argv[1:]
+        a, b, poll, hook_poll, old, invalid, broken, skill_launcher, extension_launcher = sys.argv[1:]
         path = os.environ["PATH"]
         with tempfile.TemporaryDirectory(prefix="idd-enrolled-", dir="/tmp") as directory:
             test_enrolled_legacy(Path(directory), old, a, poll)
         os.environ["PATH"] = path
         with tempfile.TemporaryDirectory(prefix="idd-gen-", dir="/tmp") as directory:
-            test(Path(directory), a, b, poll, invalid)
+            test(Path(directory), a, b, poll, invalid, skill_launcher, extension_launcher)
         with tempfile.TemporaryDirectory(prefix="idd-failed-review-", dir="/tmp") as directory:
             test_ghron_hook(Path(directory), path, a, b, poll, hook_poll, broken, failed_review=True)
         with tempfile.TemporaryDirectory(prefix="idd-ghron-", dir="/tmp") as directory:
