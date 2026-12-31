@@ -300,7 +300,10 @@ def test(root, a, b, poll, invalid):
     old_args, new_args = logs("pi-argv")
     isolation = ["-p", "--no-approve", "--no-extensions", "--no-mcp", "--no-skills",
                  "--no-prompt-templates", "--no-themes", "--no-context-files"]
-    for args, options in ((old_args, []), (new_args, ["--model", "model with spaces; $(false)", "--thinking", "high"])):
+    deployed = json.loads((Path(b).parent.parent / "config/managed.json").read_text())["profiles"]["implementation"]
+    [skill], [extension] = deployed["skills"], deployed["extensions"]
+    configured = ["--model", "model with spaces; $(false)", "--thinking", "high", "--skill", skill, "--extension", extension]
+    for args, options in ((old_args, []), (new_args, configured)):
         assert args[:8] == isolation and args[-2] == "--", args
         assert args[16:-2] == options and args[-1].startswith("Work on yDog-1/"), args
     assert logs("queued") == [*queued, next_argv]

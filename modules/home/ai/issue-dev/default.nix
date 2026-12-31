@@ -14,7 +14,7 @@
     pi = lib.getExe config.programs.pi-coding-agent.package;
   };
   inherit (managedConfig) repos;
-  manifest = pkgs.writeText "issue-dev-managed.json" (builtins.toJSON managedConfig);
+  manifest = import ../../../../packages/idd/managed-manifest.nix {inherit pkgs;} managedConfig;
   repoFile = pkgs.writeText "issue-dev-repos" (lib.concatLines repos);
   snapshot = pkgs.runCommand "issue-dev-config" {} ''
     mkdir -p "$out/prompts"

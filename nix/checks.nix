@@ -61,24 +61,28 @@ in {
       exec "$MOCK_ROOT/bin/pi" "$@"
     '';
     brokenPi = pkgs.writeScript "idd-fixture-broken-pi" "#!/nonexistent-idd-fixture-interpreter\n";
-    fixture = label: repos: legacy: args: executable: let
-      profile = {
-        driver = "pi";
-        inherit executable;
-        inherit args;
-        skills = [];
-        extensions = [];
+    mockSkill = pkgs.writeText "SKILL.md" "synthetic skill fixture";
+    mockExtension = pkgs.writeText "idd-fixture-extension.ts" "// synthetic extension fixture";
+    mkManifest = import ../packages/idd/managed-manifest.nix {inherit pkgs;};
+    defaultProfile = {
+      driver = "pi";
+      executable = "${mockPi}";
+      args = [];
+      skills = [];
+      extensions = [];
+    };
+    configFor = repos: profile: {
+      version = 1;
+      inherit repos;
+      profiles = {
+        implementation = profile;
+        repair = profile;
+        review = profile;
+        investigation = "status-only";
       };
-      manifest = pkgs.writeText "idd-fixture-managed.json" (builtins.toJSON {
-        version = 1;
-        inherit repos;
-        profiles = {
-          implementation = profile;
-          repair = profile;
-          review = profile;
-          investigation = "status-only";
-        };
-      });
+    };
+    fixture = label: repos: legacy: profile: let
+      manifest = mkManifest (configFor repos profile);
       snapshot = pkgs.runCommand "idd-fixture-config-${label}" {} ''
         mkdir -p "$out/prompts"
         printf '%s\n' ${pkgs.lib.escapeShellArgs repos} > "$out/repos"
@@ -98,11 +102,20 @@ in {
         checkPhase = old.checkPhase + ''ln -s ${snapshot} "$out/config"'';
       });
     aRepos = ["yDog-1/widget" "yDog-1/other"];
-    a = pkgs.lib.getExe (fixture "A" aRepos false [] "${mockPi}");
-    b = pkgs.lib.getExe (fixture "B" ["yDog-1/other"] false ["--model" "model with spaces; $(false)" "--thinking" "high"] "${mockPi}");
-    old = pkgs.lib.getExe (fixture "old" ["yDog-1/widget"] true [] "${mockPi}");
-    invalid = pkgs.lib.getExe (fixture "A" aRepos false ["--session-dir" "/tmp"] "${mockPi}");
-    broken = pkgs.lib.getExe (fixture "A" aRepos false [] "${brokenPi}");
+    a = pkgs.lib.getExe (fixture "A" aRepos false defaultProfile);
+    bLauncher = fixture "B" ["yDog-1/other"] false (defaultProfile
+      // {
+        args = ["--model" "model with spaces; $(false)" "--thinking" "high"];
+        skills = ["${mockSkill}"];
+        extensions = ["${mockExtension}"];
+      });
+    b = pkgs.lib.getExe bLauncher;
+    bClosure = pkgs.closureInfo {rootPaths = [bLauncher];};
+    old = pkgs.lib.getExe (fixture "old" ["yDog-1/widget"] true defaultProfile);
+    invalid = pkgs.lib.getExe (fixture "A" aRepos false (defaultProfile // {args = ["--session-dir" "/tmp"];}));
+    broken = pkgs.lib.getExe (fixture "A" aRepos false (defaultProfile // {executable = "${brokenPi}";}));
+    rejectsContextless = override:
+      !(builtins.tryEval (mkManifest (configFor aRepos (defaultProfile // override))).drvPath).success;
     poll = pkgs.writeShellScript "idd-fixture-poll" ''
       exec ${b} schedule-initial yDog-1/other
     '';
@@ -136,13 +149,19 @@ in {
       fileset = pkgs.lib.fileset.unions [../tests/idd-generation.py ../tests/idd-golden.py ../tests/issue-dev-autopilot.py];
     };
   in
-    pkgs.runCommand "idd-generation-handover" {
-      inherit src;
-      nativeBuildInputs = [pkgs.bash pkgs.git pkgs.openssl pkgs.python3];
-    } ''
-      python3 -B "$src/idd-generation.py" ${a} ${b} ${poll} ${hookPoll} ${old} ${invalid} ${broken}
-      touch "$out"
-    '';
+    assert rejectsContextless {executable = builtins.unsafeDiscardStringContext "${mockPi}";};
+    assert rejectsContextless {skills = [(builtins.unsafeDiscardStringContext "${mockSkill}")];};
+    assert rejectsContextless {extensions = [(builtins.unsafeDiscardStringContext "${mockExtension}")];};
+      pkgs.runCommand "idd-generation-handover" {
+        inherit src;
+        nativeBuildInputs = [pkgs.bash pkgs.git pkgs.openssl pkgs.python3];
+      } ''
+        grep -Fxq -- ${mockPi} ${bClosure}/store-paths
+        grep -Fxq -- ${mockSkill} ${bClosure}/store-paths
+        grep -Fxq -- ${mockExtension} ${bClosure}/store-paths
+        python3 -B "$src/idd-generation.py" ${a} ${b} ${poll} ${hookPoll} ${old} ${invalid} ${broken}
+        touch "$out"
+      '';
 
   issue-dev = let
     inherit (self.homeConfigurations.ydog-1) config;
