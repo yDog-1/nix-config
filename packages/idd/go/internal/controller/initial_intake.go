@@ -483,7 +483,7 @@ func (e Engine) initialSlotItem(ctx context.Context, candidate, item github.Numb
 			if err != nil {
 				return 0, 2
 			}
-			if record.State == journal.Complete || item == candidate {
+			if item == candidate {
 				return 0, 0
 			}
 			if normal {
@@ -491,6 +491,9 @@ func (e Engine) initialSlotItem(ctx context.Context, candidate, item github.Numb
 					e.Log("%s Issue #%s: normal-session completion unverifiable: %v", e.Repo, item, err)
 					return item, 1
 				}
+				return 0, 0
+			}
+			if record.State == journal.Complete {
 				return 0, 0
 			}
 			if explicit && record.State == journal.Blocked && record.ClosedPRs == nil && record.Retry == journal.Ordinary && (record.Reason == journal.NoAssociatedPR || record.Reason == journal.PRClosed) && record.Nonce != "" {

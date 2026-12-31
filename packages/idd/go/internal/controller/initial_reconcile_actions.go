@@ -15,6 +15,8 @@ import (
 	"idd/internal/statedir"
 )
 
+const initialStoppedStatus = "**自動初回実装: 停止（実行終了、結果未確認）**"
+
 func (e Engine) ReconcileInitial(ctx context.Context) int {
 	if !e.Enabled() {
 		return 0
@@ -111,6 +113,13 @@ func (e Engine) reconcileOneInitial(ctx context.Context, n github.Number) error 
 			if r.Reason == journal.PRClosed {
 				return snapshotErr
 			}
+			pendingStart, err := initialExists(filepath.Join(dir, "initial-start"))
+			if err != nil {
+				return err
+			}
+			if pendingStart {
+				return snapshotErr
+			}
 		} else {
 			if !*s.Owned {
 				return errors.New("issue owner not verified")
@@ -122,11 +131,20 @@ func (e Engine) reconcileOneInitial(ctx context.Context, n github.Number) error 
 				}
 				return nil
 			}
+			if normal {
+				return errors.New("issue snapshot conflicts with recorded normal-session completion")
+			}
 			if !*s.Open && (s.Implementation == "closed" || (s.StateReason != nil && *s.StateReason == "NOT_PLANNED")) {
 				if s.StateReason != nil && *s.StateReason == "NOT_PLANNED" {
 					return e.ReconcileAbandonment(ctx, n, job)
 				}
 				return nil
+			}
+			if !*s.Open && s.Implementation == "none" && r.State != journal.Done {
+				pendingStart, err := initialExists(filepath.Join(dir, "initial-start"))
+				if err != nil || pendingStart {
+					return err
+				}
 			}
 			implementation, err = effectiveImplementation(r, s)
 			if err != nil {
@@ -164,6 +182,9 @@ func (e Engine) reconcileOneInitial(ctx context.Context, n github.Number) error 
 			}
 		}
 	}
+	if normal {
+		return errors.New("initial journal conflicts with recorded normal-session completion")
+	}
 	if r.State == journal.Blocked {
 		return e.reconcileInitialBlocked(ctx, n, job, r)
 	}
@@ -186,7 +207,7 @@ func (e Engine) reconcileOneInitial(ctx context.Context, n github.Number) error 
 		if err != nil || !exists {
 			return err
 		}
-		message = "**自動初回実装: 停止（実行終了、結果未確認）**"
+		message = initialStoppedStatus
 	default:
 		return errors.New("unsupported initial state")
 	}
@@ -199,7 +220,11 @@ func (e Engine) reconcileOneInitial(ctx context.Context, n github.Number) error 
 	return removeInitialReceipt(dir, "initial-completion-pending")
 }
 
-func (e Engine) reconcileInitialBlocked(ctx context.Context, n github.Number, job *journal.LockedJob, r journal.Initial) error {
+var errInitialNoticeUnconfirmed = errors.New("stopped status comment does not match the journal notice")
+
+// deliverInitialBlocked only settles notice metadata. Receipt removal and
+// command processing are separate so normal completion cannot rearm a worker.
+func (e Engine) deliverInitialBlocked(ctx context.Context, n github.Number, job *journal.LockedJob, r journal.Initial, comments []taskComment) (journal.Initial, *taskComment, error) {
 	var message string
 	switch r.Reason {
 	case journal.AttemptLimit:
@@ -213,23 +238,15 @@ func (e Engine) reconcileInitialBlocked(ctx context.Context, n github.Number, jo
 	case journal.GitHubUnavailable:
 		message = "初回実装を停止しました。GitHubで対応PRの有無を確認できませんでした。"
 	default:
-		return errors.New("unsupported initial stop reason")
+		return r, nil, errors.New("unsupported initial stop reason")
 	}
-	var err error
-	if r.Nonce == "" {
-		r, err = BlockInitial(job, r, r.Reason)
-		if err != nil {
-			return err
-		}
-	}
-	marker := "<!-- issue-dev:blocked:" + r.Nonce + " -->"
-	comments, err := e.readTaskComments(ctx, n, false)
-	if err != nil {
-		return err
+	marker := ""
+	if r.Nonce != "" {
+		marker = "<!-- issue-dev:blocked:" + r.Nonce + " -->"
 	}
 	notice := pickTaskComment(comments, "initial", marker)
 	found := false
-	if notice != nil {
+	if notice != nil && marker != "" {
 		for _, line := range strings.Split(notice.Body, "\n") {
 			if line == marker {
 				found = true
@@ -239,7 +256,7 @@ func (e Engine) reconcileInitialBlocked(ctx context.Context, n github.Number, jo
 	}
 	if !found {
 		if r.NoticeSent || r.NoticeID != "" {
-			return nil
+			return r, nil, errInitialNoticeUnconfirmed
 		}
 		cursor := r.Cursor
 		if cursor == "" {
@@ -247,43 +264,65 @@ func (e Engine) reconcileInitialBlocked(ctx context.Context, n github.Number, jo
 		}
 		for _, c := range comments {
 			if c.ID <= 0 {
-				return errors.New("invalid comment ID")
+				return r, nil, errors.New("invalid comment ID")
 			}
 			id := strconv.FormatInt(c.ID, 10)
 			if compareDecimal(id, cursor) > 0 {
 				cursor = id
 			}
 		}
-		r.Cursor = cursor
-		if err = WriteInitial(job, r); err != nil {
-			return err
+		if r.Nonce == "" {
+			var err error
+			r.Cursor = cursor
+			r, err = BlockInitial(job, r, r.Reason)
+			if err != nil {
+				return r, nil, err
+			}
+			marker = "<!-- issue-dev:blocked:" + r.Nonce + " -->"
+		} else if r.Cursor != cursor {
+			r.Cursor = cursor
+			if err := WriteInitial(job, r); err != nil {
+				return r, nil, err
+			}
 		}
 		message += "\n\nIssueがOpenで着手許可（`agent:ready` または親Issueの承認）があり、対応PRがなければ、新しいコメントの先頭行に `/agent retry` と書いて再開できます。"
-		if err = e.writeTaskStatus(ctx, n, notice, message+"\n\n"+marker+"\n"+taskStatusMarker("initial"), false); err != nil {
-			return err
+		if err := e.writeTaskStatus(ctx, n, notice, message+"\n\n"+marker+"\n"+taskStatusMarker("initial"), false); err != nil {
+			return r, nil, err
 		}
 		r.NoticeSent = true
-		if err = WriteInitial(job, r); err != nil {
-			return err
-		}
-		return removeInitialReceipt(e.initialJob(n), "initial-start")
-	}
-	if err = removeInitialReceipt(e.initialJob(n), "initial-start"); err != nil {
-		return err
+		return r, nil, WriteInitial(job, r)
 	}
 	if notice.ID <= 0 {
-		return errors.New("invalid notice ID")
+		return r, nil, errors.New("invalid notice ID")
 	}
 	noticeID := strconv.FormatInt(notice.ID, 10)
 	if r.NoticeID == "" {
 		r.NoticeSent = false
 		r.NoticeID = noticeID
-		if err = WriteInitial(job, r); err != nil {
-			return err
-		}
-	} else if r.NoticeID != noticeID {
+		return r, notice, WriteInitial(job, r)
+	}
+	if r.NoticeID != noticeID {
+		return r, nil, errInitialNoticeUnconfirmed
+	}
+	return r, notice, nil
+}
+
+func (e Engine) reconcileInitialBlocked(ctx context.Context, n github.Number, job *journal.LockedJob, r journal.Initial) error {
+	comments, err := e.readTaskComments(ctx, n, false)
+	if err != nil {
+		return err
+	}
+	r, notice, err := e.deliverInitialBlocked(ctx, n, job, r, comments)
+	if errors.Is(err, errInitialNoticeUnconfirmed) {
 		return nil
 	}
+	if err != nil {
+		return err
+	}
+	if err := removeInitialReceipt(e.initialJob(n), "initial-start"); err != nil || notice == nil {
+		return err
+	}
+	noticeID := r.NoticeID
 	command := ""
 	for _, c := range comments {
 		if c.ID <= 0 || c.User == nil || c.User.Type != "User" || !strings.EqualFold(c.User.Login, "ydog-1") {

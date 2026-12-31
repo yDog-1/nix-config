@@ -225,6 +225,10 @@ func TestNormalCompletionReleasesQueuedReservation(t *testing.T) {
 	if blocker, code := observeQueuedReservation(t, f.engine); code == 0 {
 		t.Fatalf("a receipt for a different journal released #105: blocker #%d", blocker)
 	}
+	writeManualCompletionFile(t, filepath.Join(f.job, journal.InitialName()), "1 complete - - - 123 - [] ordinary\n")
+	if blocker, code := observeQueuedReservation(t, f.engine); code == 0 {
+		t.Fatalf("a conflicting managed completion journal released #105: blocker #%d", blocker)
+	}
 }
 
 func TestNormalCompletionKeepsUnsettledReservation(t *testing.T) {
@@ -246,9 +250,9 @@ func TestNormalCompletionKeepsUnsettledReservation(t *testing.T) {
 			t.Setenv("IDD_FIXTURE_PR_TERMINALS", `{}`)
 			return nil
 		}},
-		{"unsettled initial start receipt", func(t *testing.T, f manualCompletionFixture) func() {
+		{"mismatched initial start receipt", func(t *testing.T, f manualCompletionFixture) func() {
 			path := filepath.Join(f.job, "initial-start")
-			f.history[path] = strings.TrimSuffix(journal.InitialName(), ".event") + " 1 -\n"
+			f.history[path] = strings.TrimSuffix(journal.InitialName(), ".event") + " 2 -\n"
 			writeManualCompletionFile(t, path, f.history[path])
 			return nil
 		}},

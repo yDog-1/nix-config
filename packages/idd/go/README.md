@@ -43,9 +43,12 @@ query establishes historical closure, not settlement on the host.
 
 Go adds an `initial-normal-completion` record beside the initial journal under
 the existing repository, issue, and related PR locks. The record binds the
-GitHub evidence to a digest of the exact old journal bytes. Go leaves the
-journal, lock files, worktree, and historical receipts in place. Repeating
-reconciliation with the same evidence does not rewrite the record.
+GitHub evidence to a digest of the exact stopped journal bytes. If a matching
+`initial-start` receipt is still pending, Go uses the existing stopped-attempt
+status rules to settle it before recording normal completion. GitHub closure
+does not establish worker exit. Go retains the stopped journal, lock files,
+worktree, and historical receipts. Repeating reconciliation with the same
+evidence does not rewrite the record.
 
 Go checks the record against the current journal, GitHub evidence, and local
 settlement before treating the reservation as settled. Missing, incomplete,
@@ -79,10 +82,12 @@ Manager or run `issue-dev` against real host state as part of that work.
    are outside the authorization, stop before running it.
 4. Check for the `verified normal-session completion by PR #114` log and the
    `initial-normal-completion` record for #104. Confirm that the record matches
-   the saved journal bytes and that the historical journal, worktree, and
-   receipts remain intact. If the controller defers reconciliation, keep the
-   reservation and report the blocker. A zero exit status alone does not prove
-   that reconciliation ran or that #104 settled.
+   the stopped journal. If reconciliation settled a pending `initial-start`,
+   the stopped journal's notice fields are the only journal fields that can
+   change. Confirm that the worktree and historical receipts remain intact.
+   If the controller defers reconciliation, keep the reservation and report the
+   blocker. A zero exit status alone does not prove that reconciliation ran or
+   that #104 settled.
 5. Compare the job files and worker activity for #105 against the baseline.
    Do not run `schedule-initial` to test the slot. The offline
    `TestNormalCompletionReleasesQueuedReservation` test checks that #105 no
