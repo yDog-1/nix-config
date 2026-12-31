@@ -16,6 +16,10 @@ except OSError:
 try:
     child = subprocess.Popen([os.path.abspath(sys.argv[1]), *sys.argv[2:]], close_fds=False)
 except OSError as exc:
+    try:
+        os.write(3, b"not-started\n")
+    except OSError:
+        pass
     print(f"issue-dev: could not start Pi: {exc.strerror}", file=sys.stderr)
     sys.exit(127 if isinstance(exc, FileNotFoundError) else 126)
 

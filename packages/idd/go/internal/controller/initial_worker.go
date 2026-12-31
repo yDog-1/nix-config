@@ -13,11 +13,14 @@ import (
 )
 
 func (e Engine) runInitial(ctx context.Context, n github.Number, role, id, dispatch string, parent github.Number) (code int) {
+	beforeJournalWrite := true
+	defer func() {
+		if beforeJournalWrite {
+			e.confirmExit(ctx)
+		}
+	}()
 	first, result := e.PlanInitial(ctx, n, parent)
 	if result != 0 {
-		// Planning is read-only: a failed first snapshot has not opened
-		// the job for writes, charged an attempt, or started Pi.
-		e.confirmExit()
 		return selectedExit(result)
 	}
 	if role != "" && (role != "issue" || id != n.String() || dispatch != first.Dispatch) {
@@ -104,6 +107,7 @@ func (e Engine) runInitial(ctx context.Context, n github.Number, role, id, dispa
 	}
 	if implementation == "closed" {
 		if newJournal {
+			beforeJournalWrite = false
 			if _, err := BlockInitial(job, state, journal.PRClosed); err != nil {
 				return 1
 			}
@@ -120,16 +124,18 @@ func (e Engine) runInitial(ctx context.Context, n github.Number, role, id, dispa
 	}
 	state.Attempts, state.State, state.Exited = p.Attempts+1, journal.Started, preflightErr != nil
 	state.Reason, state.Nonce, state.NoticeID, state.NoticeSent = "", "", "", false
+	beforeJournalWrite = false
 	if err := WriteInitial(job, state); err != nil {
 		return 1
 	}
 	if preflightErr != nil {
 		// The existing attempt record durably says Exited and this path
 		// cannot start Pi. Leave retry eligibility to the issue journal.
-		e.confirmExit()
+		e.confirmExit(ctx)
 	}
 	e, log, err := e.attemptLog(p.Job, p.Event, state.Attempts)
 	if err != nil {
+		e.confirmExit(ctx)
 		return 1
 	}
 	defer log.Close()
@@ -144,17 +150,16 @@ func (e Engine) runInitial(ctx context.Context, n github.Number, role, id, dispa
 	}
 	w := piWork{Kind: "issue", Role: "issue", Event: p.Event, Tree: tree, Job: p.Job,
 		Number: n, ID: n, Parent: parent, Base: base.Base, BaseHead: fetched.BaseHead, Attempts: state.Attempts}
-	code, _ = e.runPi(ctx, w, workerDuration(), startReceipt{job.ReplaceReceipt, job.ReadReceipt}, nil)
-	if ctx.Err() != nil {
-		// An interrupted controller has not confirmed the outcome of this attempt.
+	code, launch := e.runPi(ctx, w, workerDuration(), startReceipt{job.ReplaceReceipt, job.ReadReceipt}, nil)
+	if ctx.Err() != nil || launch == piUnconfirmed {
 		return max(1, code)
 	}
-	if code != 0 {
+	if code != 0 || launch == piNotLaunched {
 		state.Exited = true
 		if err := WriteInitial(job, state); err != nil {
 			return 1
 		}
-		e.confirmExit()
+		e.confirmExit(ctx)
 		return code
 	}
 	fresh, _ = e.Legacy(ctx, "", "issue_snapshot", n.String())

@@ -335,7 +335,12 @@ func (d Deployment) reserve(key string, args []string) (string, error) {
 		return "", err
 	}
 	if err := d.Pin(path); err != nil || !d.pinned(token, d.Root) {
-		return "", errors.New("generation GC root not confirmed; no worker submitted; preserve the intent for recovery")
+		pinErr := errors.Join(errors.New("generation GC root not confirmed; no worker submitted"), err)
+		c.phase = "settled"
+		if settleErr := l.Replace("claim-"+token, c.encode()); settleErr != nil {
+			return "", errors.Join(pinErr, fmt.Errorf("settling unsubmitted intent: %w; preserve state for recovery", settleErr))
+		}
+		return "", pinErr
 	}
 	return token, nil
 }

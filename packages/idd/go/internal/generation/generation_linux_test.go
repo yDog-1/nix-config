@@ -1,6 +1,7 @@
 package generation
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -122,13 +123,10 @@ func TestHandoverAndRollback(t *testing.T) {
 }
 
 func TestAmbiguousAndIncompatibleState(t *testing.T) {
-	for _, scenario := range []string{"lost submission response", "worker crash", "missing GC root", "invalid claim", "unknown schema", "invalid manifest", "failed pin"} {
+	for _, scenario := range []string{"lost submission response", "worker crash", "missing GC root", "invalid claim", "unknown schema", "invalid manifest"} {
 		t.Run(scenario, func(t *testing.T) {
 			a, b := deployments(t)
 			var token string
-			if scenario == "failed pin" {
-				a.Pin = func(string) error { return errors.New("pin interrupted") }
-			}
 			queueErr := a.Queue("key", request, permit, func(id string) error {
 				token = id
 				if !a.pinned(token, rootA) {
@@ -139,11 +137,7 @@ func TestAmbiguousAndIncompatibleState(t *testing.T) {
 				}
 				return nil
 			})
-			if scenario == "failed pin" {
-				if queueErr == nil || token != "" {
-					t.Fatal("failed pin did not prohibit submission")
-				}
-			} else if scenario != "lost submission response" {
+			if scenario != "lost submission response" {
 				check(t, queueErr)
 			}
 			receipt := filepath.Join(a.dir(), "claim-"+token)
@@ -176,6 +170,55 @@ func TestAmbiguousAndIncompatibleState(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFailedPinAllowsNextPoll(t *testing.T) {
+	for _, scenario := range []string{"deadline before root", "deadline after root", "unconfirmed root"} {
+		t.Run(scenario, func(t *testing.T) {
+			a, _ := deployments(t)
+			var root string
+			a.Pin = func(path string) error {
+				root = path
+				if scenario == "deadline after root" {
+					check(t, os.Symlink(rootA, path))
+				}
+				if scenario == "unconfirmed root" {
+					return nil
+				}
+				return context.DeadlineExceeded
+			}
+			attempts := 0
+			err := a.Queue("key", request, permit, func(string) error { attempts++; return nil })
+			if err == nil || !strings.Contains(err.Error(), "GC root not confirmed") || attempts != 0 {
+				t.Fatalf("failed pin: error=%v submissions=%d", err, attempts)
+			}
+			if scenario != "unconfirmed root" && !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("pin error lost: %v", err)
+			}
+			statusContains(t, a, "settled=1", "pending=0")
+			check(t, a.Prepare(true))
+			if _, err := os.Lstat(root); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("partial root not cleaned: %v", err)
+			}
+			a.Pin = func(path string) error { return os.Symlink(rootA, path) }
+			check(t, a.Queue("key", request, permit, func(string) error { attempts++; return nil }))
+			if attempts != 1 {
+				t.Fatalf("next poll submissions=%d", attempts)
+			}
+		})
+	}
+}
+
+func TestStopAfterPinPreventsSubmission(t *testing.T) {
+	a, _ := deployments(t)
+	attempts := 0
+	check(t, a.Queue("key", request, func() bool { return false }, func(string) error { attempts++; return nil }))
+	if attempts != 0 {
+		t.Fatalf("submission after stop: %d", attempts)
+	}
+	statusContains(t, a, "settled=1")
+	check(t, a.Prepare(true))
+	statusContains(t, a, "settled=0")
 }
 
 func TestDispatchLockAcrossExec(t *testing.T) {

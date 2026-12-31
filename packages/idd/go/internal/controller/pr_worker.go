@@ -116,10 +116,16 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 		if selection == 2 {
 			// Only read-only planning failed. No attempt or Pi start
 			// needs reconciliation, and no merged-PR cleanup ran.
-			e.confirmExit()
+			e.confirmExit(ctx)
 		}
 		return selectedExit(selection)
 	}
+	safeToSettle := true
+	defer func() {
+		if safeToSettle {
+			e.confirmExit(ctx)
+		}
+	}()
 	if role != "" && (role != first.Role || id != first.ID.String() || dispatch != first.Dispatch) {
 		return 0
 	}
@@ -151,6 +157,7 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 	}
 	tx := e.reviewTransaction(p)
 	if p.DeliveryOnly {
+		safeToSettle = false
 		saved, err := job.Read("review-result.pending", 1<<20)
 		if err != nil || tx.FinishSavedReview(json.RawMessage(saved), 3) != nil {
 			return 1
@@ -163,6 +170,7 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 			return 1
 		}
 		if merge {
+			safeToSettle = false
 			log, err := os.OpenFile(filepath.Join(p.Job, p.Event+"-merge.log"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
 			if err != nil {
 				return 1
@@ -194,15 +202,20 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 		e.Log("%s", moved)
 		return 0
 	}
+	if !e.Enabled() || ctx.Err() != nil {
+		return 0
+	}
 	if p.Role == "pr" {
 		saved, err := pendingReviewResult(tx.ResultFile)
 		if err == nil {
+			safeToSettle = false
 			if err := tx.FinishSavedReview(json.RawMessage(saved), 3); err != nil {
 				return 1
 			}
 			if err := job.Remove("review-result.pending"); err != nil {
 				return 1
 			}
+			safeToSettle = true
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return 1
 		}
@@ -210,6 +223,9 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 	var reservation RepairReservation
 	if p.Role == "issue" {
 		reservation, err = e.ReserveRepair(ctx, p, p.Repair, preflightErr != nil)
+		if err == nil || errors.Is(err, errRepairReservationUnknown) {
+			safeToSettle = false
+		}
 		if errors.Is(err, ErrRepairChanged) {
 			return 0
 		}
@@ -225,15 +241,17 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 	if p.Role == "issue" && preflightErr != nil {
 		phase = "prepare-failed"
 	}
+	safeToSettle = false
 	if err := write("started", phase); err != nil {
 		return 1
 	}
 	if preflightErr != nil {
 		// The prepare/prepare-failed record is durable and no Pi started.
-		e.confirmExit()
+		e.confirmExit(ctx)
 	}
 	e, log, err := e.attemptLog(p.Job, p.Event, attempt)
 	if err != nil {
+		e.confirmExit(ctx)
 		return 1
 	}
 	defer log.Close()
@@ -251,14 +269,14 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 		tree, err = e.PrepareTree(preflight, fetched)
 		cancel()
 		if err != nil {
-			e.confirmExit()
+			e.confirmExit(ctx)
 			return processExit(err)
 		}
 	}
 	duration := workerDuration()
 	if p.Role == "issue" {
 		remaining, err := RemainingRepairTime(reservation)
-		if err != nil || !e.Enabled() {
+		if err != nil {
 			if p.RepairOwner == "" && write("started", "prepare-failed") != nil {
 				return 1
 			}
@@ -268,16 +286,23 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 	}
 	w := piWork{Kind: "pr", Role: p.Role, Number: number, ID: p.ID, Event: p.Event, Head: s.Head, Tree: tree, Job: p.Job,
 		Base: s.Base, BaseHead: fetched.BaseHead, LinkedIssue: s.linkage(), InfrastructureFailure: s.CIInfraConfirmed, Attempts: attempt, Snapshot: p.Snapshot}
-	code, acknowledged := e.runPi(ctx, w, duration, startReceipt{reconcile.Replace, reconcile.Read}, func() error { return write("started", "pi") })
-	if ctx.Err() != nil {
+	code, launch := e.runPi(ctx, w, duration, startReceipt{reconcile.Replace, reconcile.Read}, func() error { return write("started", "pi") })
+	if ctx.Err() != nil || launch == piUnconfirmed {
 		return max(1, code)
 	}
+	if launch == piNotLaunched {
+		if code == 0 && p.Role == "issue" && p.RepairOwner == "" && write("started", "prepare-failed") != nil {
+			return 1
+		}
+		e.confirmExit(ctx)
+		return code
+	}
 	if code != 0 {
-		if code < 124 && acknowledged && p.Role == "issue" {
+		if code < 124 && p.Role == "issue" {
 			if write("started", "exited") != nil {
 				return 1
 			}
-			e.confirmExit()
+			e.confirmExit(ctx)
 		}
 		return code
 	}

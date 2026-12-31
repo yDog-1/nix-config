@@ -30,8 +30,8 @@ func (e Engine) Enabled() bool { return enabled(e.State) }
 
 // confirmExit settles the generation claim, not the attempt. Call only after
 // a known no-start or confirmed exit with the existing journal write complete.
-func (e Engine) confirmExit() {
-	if e.ConfirmExit != nil {
+func (e Engine) confirmExit(ctx context.Context) {
+	if ctx.Err() == nil && e.ConfirmExit != nil {
 		e.ConfirmExit()
 	}
 }

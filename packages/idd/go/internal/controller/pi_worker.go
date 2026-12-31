@@ -93,30 +93,41 @@ type startReceipt struct {
 	read    func(string, int64) (string, error)
 }
 
+type piLaunch uint8
+
+const (
+	piNotLaunched piLaunch = iota
+	piUnconfirmed
+	piAcknowledged
+)
+
 // runPi uses the existing exec handshake and GNU timeout exit protocol. A
 // flock descriptor is close-on-exec; only the start notification pipe is
 // inherited by the helper, and the helper closes it on exec of Pi.
-func (e Engine) runPi(ctx context.Context, w piWork, duration string, prReceipt startReceipt, recordStart func() error) (int, bool) {
+func (e Engine) runPi(ctx context.Context, w piWork, duration string, prReceipt startReceipt, recordStart func() error) (int, piLaunch) {
+	if !e.Enabled() {
+		return 0, piNotLaunched
+	}
 	sessions := filepath.Join(e.State, "sessions", e.Repo, w.Role+"-"+w.ID.String())
 	if err := os.MkdirAll(sessions, 0700); err != nil {
-		return 1, false
+		return 1, piNotLaunched
 	}
 	pi, err := exec.LookPath("pi")
 	if err != nil {
-		return 127, false
+		return 127, piNotLaunched
 	}
 	pi, err = filepath.Abs(pi)
 	if err != nil {
-		return 127, false
+		return 127, piNotLaunched
 	}
 	lastLog, err := openWorkerLog(filepath.Join(w.Job, "last.log"))
 	if err != nil {
-		return 1, false
+		return 1, piNotLaunched
 	}
 	defer lastLog.Close()
 	ackReader, ackWriter, err := os.Pipe()
 	if err != nil {
-		return 1, false
+		return 1, piNotLaunched
 	}
 	defer ackReader.Close()
 	rolePrompt, prompt := w.prompt(e.Repo)
@@ -127,28 +138,38 @@ func (e Engine) runPi(ctx context.Context, w piWork, duration string, prReceipt 
 		"--append-system-prompt", filepath.Join(e.Prompts, rolePrompt), "--", prompt)
 	cmd.Dir, cmd.ExtraFiles = w.Tree, []*os.File{ackWriter}
 	cmd.Stdout, cmd.Stderr = io.MultiWriter(lastLog, e.Stdout), e.Stderr
+	if !e.Enabled() {
+		ackWriter.Close()
+		return 0, piNotLaunched
+	}
 	if err := cmd.Start(); err != nil {
 		ackWriter.Close()
-		return processExit(err), false
+		return processExit(err), piNotLaunched
 	}
 	ackWriter.Close()
-	joined := make(chan bool, 1)
+	joined := make(chan piLaunch, 1)
 	go func() {
 		reader := bufio.NewReader(ackReader)
 		ack, err := reader.ReadString('\n')
-		if err != nil || ack != "started\n" {
-			joined <- false
-			return
+		switch {
+		case err == nil && ack == "not-started\n":
+			joined <- piNotLaunched
+		case err == nil && ack == "started\n":
+			finished := make(chan struct{})
+			go func() {
+				_, _ = io.Copy(io.Discard, reader)
+				close(finished)
+			}()
+			if e.observePi(ctx, w, prReceipt, recordStart, finished) {
+				joined <- piAcknowledged
+			} else {
+				joined <- piUnconfirmed
+			}
+		default:
+			joined <- piUnconfirmed
 		}
-		finished := make(chan struct{})
-		go func() {
-			_, _ = io.Copy(io.Discard, reader)
-			close(finished)
-		}()
-		joined <- e.observePi(ctx, w, prReceipt, recordStart, finished)
 	}()
-	code := processExit(cmd.Wait())
-	return code, <-joined
+	return processExit(cmd.Wait()), <-joined
 }
 
 func processExit(err error) int {
