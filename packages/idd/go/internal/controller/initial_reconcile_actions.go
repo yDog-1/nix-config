@@ -118,7 +118,7 @@ func (e Engine) reconcileOneInitial(ctx context.Context, n github.Number) error 
 			if r.State != journal.Done && !*s.Open && s.StateReason != nil && *s.StateReason == "COMPLETED" &&
 				(s.Implementation == "none" || s.Implementation == "closed") {
 				if err := e.reconcileNormalCompletion(ctx, n, job); err != nil {
-					return fmt.Errorf("normal-session completion: %w", err)
+					e.Log("%s Issue #%s: normal-session completion deferred: %v", e.Repo, n, err)
 				}
 				return nil
 			}

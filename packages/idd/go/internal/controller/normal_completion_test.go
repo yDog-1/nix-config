@@ -303,6 +303,22 @@ func TestNormalCompletionKeepsUnsettledReservation(t *testing.T) {
 	}
 }
 
+func TestUnverifiedNormalCompletionDefersWithoutFailingReconciliation(t *testing.T) {
+	f := newManualCompletionFixture(t)
+	writeManualCompletionFile(t, filepath.Join(filepath.Dir(f.engine.State), "timeline.json"), `{}`)
+	code := f.engine.ReconcileInitial(t.Context())
+	if code != 0 || !strings.Contains(f.log.String(), "repository, owner or default-branch identity could not be verified") {
+		t.Fatalf("normal completion should defer without failing reconciliation: status %d, log: %s", code, f.log)
+	}
+	if blocker, code := observeQueuedReservation(t, f.engine); blocker != stoppedIssue || code != 1 {
+		t.Fatalf("missing evidence released the stopped reservation: blocker #%d, status %d", blocker, code)
+	}
+	if _, err := os.Lstat(filepath.Join(f.job, completionReceipt)); !os.IsNotExist(err) {
+		t.Fatalf("missing evidence produced a completion record: %v", err)
+	}
+	f.assertPreserved(t)
+}
+
 func TestNormalCompletionProtectsJournalDuringSnapshotOutage(t *testing.T) {
 	f := newManualCompletionFixture(t)
 	path := filepath.Join(f.job, journal.InitialName())
