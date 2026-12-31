@@ -7,7 +7,7 @@
   ...
 }: let
   ghron = inputs.ghron.packages.${pkgs.stdenv.hostPlatform.system}.ghron;
-  stateDir = "${config.xdg.stateHome}/issue-dev";
+  stateDir = "${config.xdg.stateHome}/issue-dev-managed";
   repos = [
     "yDog-1/kelpi"
     "yDog-1/herdr-kt"
@@ -36,6 +36,7 @@
     export ISSUE_DEV_CONFIG=${snapshot}
     export ISSUE_DEV_PROMPTS=${snapshot}/prompts
     export ISSUE_DEV_STATE=${lib.escapeShellArg stateDir}
+    export ISSUE_DEV_LEGACY_STATE=${lib.escapeShellArg "${config.xdg.stateHome}/issue-dev"}
     # Nix substitutes this script's own output path at build time. $0 may
     # still name a profile link that activation repoints after Bash opens us.
     export ISSUE_DEV_LAUNCHER=${builtins.placeholder "out"}/bin/issue-dev

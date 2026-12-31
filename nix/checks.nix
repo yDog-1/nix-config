@@ -57,7 +57,7 @@ in {
     '';
 
   idd-generation = let
-    fixture = label: repos: let
+    fixture = label: repos: legacy: let
       snapshot = pkgs.runCommand "idd-fixture-config-${label}" {} ''
         mkdir -p "$out/prompts"
         printf '%s\n' ${pkgs.lib.escapeShellArgs repos} > "$out/repos"
@@ -67,13 +67,15 @@ in {
     in
       pkgs.writeShellScriptBin "issue-dev" ''
         export ISSUE_DEV_LAUNCHER=${builtins.placeholder "out"}/bin/issue-dev
-        export ISSUE_DEV_STATE="$XDG_STATE_HOME/issue-dev"
+        export ISSUE_DEV_STATE="$XDG_STATE_HOME/issue-dev${pkgs.lib.optionalString (!legacy) "-managed"}"
+        ${pkgs.lib.optionalString (!legacy) ''export ISSUE_DEV_LEGACY_STATE="$XDG_STATE_HOME/issue-dev"''}
         export ISSUE_DEV_CONFIG=${snapshot}
         export ISSUE_DEV_PROMPTS=${snapshot}/prompts
         exec ${pkgs.lib.getExe idd} _managed "$@"
       '';
-    a = pkgs.lib.getExe (fixture "A" ["yDog-1/widget" "yDog-1/other"]);
-    b = pkgs.lib.getExe (fixture "B" ["yDog-1/other"]);
+    a = pkgs.lib.getExe (fixture "A" ["yDog-1/widget" "yDog-1/other"] false);
+    b = pkgs.lib.getExe (fixture "B" ["yDog-1/other"] false);
+    old = pkgs.lib.getExe (fixture "old" ["yDog-1/widget"] true);
     poll = pkgs.writeShellScript "idd-fixture-poll" ''
       exec ${b} schedule-initial yDog-1/other
     '';
@@ -111,7 +113,7 @@ in {
       inherit src;
       nativeBuildInputs = [pkgs.bash pkgs.git pkgs.openssl pkgs.python3];
     } ''
-      python3 -B "$src/idd-generation.py" ${a} ${b} ${poll} ${hookPoll}
+      python3 -B "$src/idd-generation.py" ${a} ${b} ${poll} ${hookPoll} ${old}
       touch "$out"
     '';
 
@@ -122,6 +124,7 @@ in {
     configNames = builtins.filter (pkgs.lib.hasPrefix "issue-dev/") (builtins.attrNames configFile);
   in
     assert configNames == ["issue-dev/prompts/implement.md" "issue-dev/prompts/review.md" "issue-dev/repos"];
+    assert config.systemd.user.services.issue-dev-poll.Unit.ConditionPathExists == "${config.xdg.stateHome}/issue-dev-managed/enabled";
       pkgs.runCommand "issue-dev-home-manager-integration" {
         nativeBuildInputs = [pkgs.python3];
       } ''
@@ -170,7 +173,8 @@ in {
         for role in ("implement", "review"):
             prompt = snapshot / "prompts" / f"{role}.md"
             assert prompt.is_file() and not prompt.is_symlink(), prompt
-        assert exports["ISSUE_DEV_STATE"] == "${config.xdg.stateHome}/issue-dev", runner
+        assert exports["ISSUE_DEV_STATE"] == "${config.xdg.stateHome}/issue-dev-managed", exports["ISSUE_DEV_STATE"]
+        assert exports["ISSUE_DEV_LEGACY_STATE"] == "${config.xdg.stateHome}/issue-dev", exports["ISSUE_DEV_LEGACY_STATE"]
         start = shlex.split(next(line for line in service.splitlines() if line.startswith("exec ")))
         assert start[:3] == ["exec", runner, "_poll"] and len(start) == 4, start
         poll = Path(start[3]).read_text()
