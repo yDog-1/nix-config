@@ -56,6 +56,40 @@ in {
       touch "$out"
     '';
 
+  idd-generation = let
+    fixture = label: repos: let
+      snapshot = pkgs.runCommand "idd-fixture-config-${label}" {} ''
+        mkdir -p "$out/prompts"
+        printf '%s\n' ${pkgs.lib.escapeShellArgs repos} > "$out/repos"
+        printf 'immutable %s\n' ${label} > "$out/prompts/implement.md"
+        cp "$out/prompts/implement.md" "$out/prompts/review.md"
+      '';
+    in
+      pkgs.writeShellScriptBin "issue-dev" ''
+        export ISSUE_DEV_LAUNCHER="$0"
+        export ISSUE_DEV_STATE="$XDG_STATE_HOME/issue-dev"
+        export ISSUE_DEV_CONFIG=${snapshot}
+        export ISSUE_DEV_PROMPTS=${snapshot}/prompts
+        exec ${pkgs.lib.getExe idd} _managed "$@"
+      '';
+    a = pkgs.lib.getExe (fixture "A" ["yDog-1/widget" "yDog-1/other"]);
+    b = pkgs.lib.getExe (fixture "B" ["yDog-1/other"]);
+    poll = pkgs.writeShellScript "idd-fixture-poll" ''
+      exec ${b} schedule-initial yDog-1/other
+    '';
+    src = pkgs.lib.fileset.toSource {
+      root = ../tests;
+      fileset = pkgs.lib.fileset.unions [../tests/idd-generation.py ../tests/issue-dev-autopilot.py];
+    };
+  in
+    pkgs.runCommand "idd-generation-handover" {
+      inherit src;
+      nativeBuildInputs = [pkgs.bash pkgs.git pkgs.python3];
+    } ''
+      python3 -B "$src/idd-generation.py" ${a} ${b} ${poll}
+      touch "$out"
+    '';
+
   issue-dev = let
     inherit (self.homeConfigurations.ydog-1) config;
     inherit (config.xdg) configFile;
@@ -76,7 +110,7 @@ in {
         runtime = Path(sys.argv[1])
         repos = Path(sys.argv[3]).read_text().splitlines()
         package_exe = "${pkgs.lib.getExe package}"
-        poll = Path("${pkgs.lib.head config.systemd.user.services.issue-dev-poll.Service.ExecStart}").read_text()
+        service = Path("${pkgs.lib.head config.systemd.user.services.issue-dev-poll.Service.ExecStart}").read_text()
         config_path = Path(sys.argv[2])
         config = tomllib.loads(config_path.read_text())
         # ghron parses the configuration and GraphQL documents before checking for a token.
@@ -100,12 +134,22 @@ in {
         runner = jobs[0]["command"][0]
         assert Path(runner).is_absolute() and Path(runner).name == "issue-dev", runner
         wrapper = Path(runner).read_text()
-        assert f'exec {package_exe} "$@"' in wrapper, runner
-        assert 'export ISSUE_DEV_LAUNCHER="$0"' in wrapper, runner
-        exports = [arg for line in wrapper.splitlines() if line.startswith("export ") for arg in shlex.split(line)[1:]]
-        assert "ISSUE_DEV_CONFIG=${config.xdg.configHome}/issue-dev" in exports, runner
-        assert "ISSUE_DEV_PROMPTS=${config.xdg.configHome}/issue-dev/prompts" in exports, runner
-        assert "ISSUE_DEV_STATE=${config.xdg.stateHome}/issue-dev" in exports, runner
+        assert f'exec {package_exe} _managed "$@"' in wrapper, runner
+        assert 'readlink -f -- "$0"' in wrapper, runner
+        exports = dict(arg.split("=", 1) for line in wrapper.splitlines() if line.startswith("export ")
+                       for arg in shlex.split(line)[1:] if "=" in arg)
+        snapshot = Path(exports["ISSUE_DEV_CONFIG"])
+        assert snapshot.parent == Path("/nix/store"), snapshot
+        assert snapshot / "repos" == Path(sys.argv[3]), snapshot
+        assert exports["ISSUE_DEV_PROMPTS"] == str(snapshot / "prompts"), runner
+        for role in ("implement", "review"):
+            prompt = snapshot / "prompts" / f"{role}.md"
+            assert prompt.is_file() and not prompt.is_symlink(), prompt
+        assert exports["ISSUE_DEV_STATE"] == "${config.xdg.stateHome}/issue-dev", runner
+        start = shlex.split(next(line for line in service.splitlines() if line.startswith("exec ")))
+        assert start[:3] == ["exec", runner, "_poll"] and len(start) == 4, start
+        poll = Path(start[3]).read_text()
+        assert f"--once --config {config_path}" in poll, poll
         for action in ("reconcile-issues", "schedule-initial", "reap", "schedule-investigations"):
             assert f'{runner} {action} "$repo"' in poll, poll
         for repo, pr in zip(repos, jobs, strict=True):

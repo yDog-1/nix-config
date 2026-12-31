@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"idd/internal/controller"
+	"idd/internal/generation"
 	"idd/internal/github"
 )
 
@@ -33,18 +34,41 @@ func allowlisted(config, repo string) bool {
 }
 
 func run(ctx context.Context, args []string) int {
-	arg := func(i int) string {
-		if i < len(args) {
-			return args[i]
-		}
-		return ""
-	}
 	home := os.Getenv("HOME")
 	config := setting("ISSUE_DEV_CONFIG", filepath.Join(setting("XDG_CONFIG_HOME", home+"/.config"), "issue-dev"))
 	e := controller.Engine{
 		State:  setting("ISSUE_DEV_STATE", filepath.Join(setting("XDG_STATE_HOME", home+"/.local/state"), "issue-dev")),
 		Config: config, Prompts: setting("ISSUE_DEV_PROMPTS", config), Launcher: setting("ISSUE_DEV_LAUNCHER", os.Args[0]),
 		Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		return 1
+	}
+	e.Runtime = filepath.Join(filepath.Dir(executable), "..", "share", "issue-dev")
+	if len(args) > 0 {
+		switch args[0] {
+		case "_managed":
+			return managed(ctx, e, args[1:])
+		case "generation-status":
+			return generationStatus(e, args[1:])
+		case "verify-autopilot":
+			return runAction(ctx, e, args)
+		}
+	}
+	if err := generation.RequireLegacy(e.State); err != nil {
+		e.Log("%v", err)
+		return 1
+	}
+	return runAction(ctx, e, args)
+}
+
+func runAction(ctx context.Context, e controller.Engine, args []string) int {
+	arg := func(i int) string {
+		if i < len(args) {
+			return args[i]
+		}
+		return ""
 	}
 	action := arg(0)
 	if !e.Enabled() {
@@ -54,11 +78,6 @@ func run(ctx context.Context, args []string) int {
 		}
 		return 0
 	}
-	executable, err := os.Executable()
-	if err != nil {
-		return 1
-	}
-	e.Runtime = filepath.Join(filepath.Dir(executable), "..", "share", "issue-dev")
 	e.Repo = arg(1)
 	if action == "detect" || action == "run" {
 		e.Repo = arg(2)

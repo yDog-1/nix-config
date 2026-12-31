@@ -18,6 +18,8 @@ type Engine struct {
 	State, Config, Repo, Launcher, Runtime, Prompts string
 	Stdin                                           io.Reader
 	Stdout, Stderr                                  io.Writer
+	SubmitWorker                                    func(string, []string, func(string) error) error
+	ConfirmExit                                     func()
 }
 
 func (e Engine) Log(format string, args ...any) {
@@ -58,16 +60,25 @@ func (e Engine) LaunchWorker(ctx context.Context, kind string, number github.Num
 	}
 	item := fmt.Sprintf("%s/%s#%s", e.Repo, role, id)
 	args := []string{"run", "--bg", "--rm", "--no-parent", "--no-notify", "--name", "id-" + eventDigest(item)[:24], "--cwd", clone,
-		"--label", "herdr.space=" + e.Repo, "--label", "herdr.tab=" + item, "--label", "issue-dev.managed=true", "--",
-		e.Launcher, "run", kind, e.Repo, number.String(), role, id.String(), dispatch}
+		"--label", "herdr.space=" + e.Repo, "--label", "herdr.tab=" + item, "--label", "issue-dev.managed=true", "--", e.Launcher}
+	request := []string{"run", kind, e.Repo, number.String(), role, id.String(), dispatch}
 	if kind == "issue" && parent.Valid() {
-		args = append(args, parent.String())
+		request = append(request, parent.String())
 	}
-	ctx, cancel := context.WithTimeout(ctx, time.Minute)
-	defer cancel()
-	cmd := command.Process(ctx, "hc", args...)
-	cmd.Stdout, cmd.Stderr = e.Stdout, e.Stderr
-	return cmd.Run()
+	launch := func(token string) error {
+		if token != "" {
+			args = append(args, "_worker", token)
+		}
+		ctx, cancel := context.WithTimeout(ctx, time.Minute)
+		defer cancel()
+		cmd := command.Process(ctx, "hc", append(args, request...)...)
+		cmd.Stdout, cmd.Stderr = e.Stdout, e.Stderr
+		return cmd.Run()
+	}
+	if e.SubmitWorker != nil {
+		return e.SubmitWorker(item, request, launch)
+	}
+	return launch("")
 }
 
 func (e Engine) launchClone(ctx context.Context) (string, error) {

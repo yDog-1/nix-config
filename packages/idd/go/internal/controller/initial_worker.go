@@ -146,6 +146,9 @@ func (e Engine) runInitial(ctx context.Context, n github.Number, role, id, dispa
 		if err := WriteInitial(job, state); err != nil {
 			return 1
 		}
+		if e.ConfirmExit != nil {
+			e.ConfirmExit()
+		}
 		return code
 	}
 	fresh, _ = e.Legacy(ctx, "", "issue_snapshot", n.String())

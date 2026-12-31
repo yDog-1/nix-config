@@ -263,8 +263,13 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 		return max(1, code)
 	}
 	if code != 0 {
-		if code < 124 && acknowledged && p.Role == "issue" && write("started", "exited") != nil {
-			return 1
+		if code < 124 && acknowledged && p.Role == "issue" {
+			if write("started", "exited") != nil {
+				return 1
+			}
+			if e.ConfirmExit != nil {
+				e.ConfirmExit()
+			}
 		}
 		return code
 	}

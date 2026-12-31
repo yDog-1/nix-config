@@ -49,6 +49,15 @@ func openEntry(dir *os.File, name string, flags int) (*os.File, error) {
 // TryLock attempts one nonblocking acquisition without truncating or replacing
 // the lock inode. The caller is responsible for validating the directory.
 func TryLock(dir, name string) (*Locked, error) {
+	return lockEntry(dir, name, syscall.LOCK_EX|syscall.LOCK_NB)
+}
+
+// Lock waits for a short-lived state transaction, not for a running job.
+func Lock(dir, name string) (*Locked, error) {
+	return lockEntry(dir, name, syscall.LOCK_EX)
+}
+
+func lockEntry(dir, name string, flags int) (*Locked, error) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return nil, err
@@ -69,7 +78,10 @@ func TryLock(dir, name string) (*Locked, error) {
 		err = errors.New("state lock is not a regular file")
 	}
 	if err == nil {
-		err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		err = syscall.Flock(int(lock.Fd()), flags)
+		for errors.Is(err, syscall.EINTR) {
+			err = syscall.Flock(int(lock.Fd()), flags)
+		}
 		if errors.Is(err, syscall.EWOULDBLOCK) {
 			err = ErrBusy
 		}
@@ -95,6 +107,10 @@ func OpenClaimed(dir string) (*Locked, error) {
 	}
 	return &Locked{root: root, dir: parent}, nil
 }
+
+// LockFile is borrowed for a poll subprocess to inherit the same flock.
+// The caller must not close it or explicitly unlock it.
+func (d *Locked) LockFile() *os.File { return d.lock }
 
 func (d *Locked) Close() error {
 	var unlock error
