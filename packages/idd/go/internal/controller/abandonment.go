@@ -202,9 +202,9 @@ func (e Engine) abandonCommand(ctx context.Context, t *journal.AbandonTarget, c 
 	}
 	return &journal.AbandonCommand{ID: uint64(chosen.ID), Notice: uint64(notice.ID), Node: chosen.Node, At: chosen.CreatedAt}, nil
 }
-func (e Engine) abandonIdle(ctx context.Context, n github.Number, t *journal.AbandonTarget) bool {
+func (e Engine) requireIdleWorkers(ctx context.Context, n github.Number, prs []uint64) error {
 	tabs := []string{"issue#" + n.String()}
-	for _, p := range t.PRs {
+	for _, p := range prs {
 		tabs = append(tabs, fmt.Sprintf("pr#%d", p))
 	}
 	for _, tab := range tabs {
@@ -212,16 +212,16 @@ func (e Engine) abandonIdle(ctx context.Context, n github.Number, t *journal.Aba
 		raw, err := command.Run(c, "hc", "ls", "--json", "--label", "herdr.tab="+e.Repo+"/"+tab)
 		cancel()
 		if err != nil {
-			return false
+			return fmt.Errorf("%s worker inventory unavailable: %w", tab, err)
 		}
 		var x struct {
 			Terminals json.RawMessage `json:"terminals"`
 		}
 		if json.Unmarshal([]byte(raw), &x) != nil || !bytes.Equal(bytes.TrimSpace(x.Terminals), []byte("[]")) {
-			return false
+			return fmt.Errorf("%s worker is live or herdr inventory is incomplete", tab)
 		}
 	}
-	return true
+	return nil
 }
 
 // ReconcileAbandonment requires the repository and issue locks, in that order.
@@ -287,7 +287,7 @@ func (e Engine) ReconcileAbandonment(ctx context.Context, n github.Number, job *
 		return nil
 	}
 	defer locks.Close()
-	if !e.abandonIdle(ctx, n, target) {
+	if e.requireIdleWorkers(ctx, n, target.PRs) != nil {
 		return nil
 	}
 	comments, err = e.abandonComments(ctx, n)

@@ -15,7 +15,7 @@ buildGoModule {
   src = ./go;
   vendorHash = null;
   subPackages = ["cmd/issue-dev"];
-  nativeCheckInputs = [bash git util-linux];
+  nativeCheckInputs = [bash git python3 util-linux];
   checkPhase = ''
     runHook preCheck
     go test ./...

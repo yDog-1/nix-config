@@ -1,4 +1,5 @@
 """Exercise Bash/Go handoffs on disposable state with the golden API fixtures."""
+import hashlib
 import importlib.util
 import json
 import os
@@ -44,6 +45,22 @@ def initial(case, bash, go):
     adopted = journal.read_text().split()
     assert adopted[:4] == old[:4] and int(adopted[4]) > 0
     assert len(case.logs("writes")) == 2 and log.read_bytes() == history
+
+    case.issues(golden.issue(repo, 1, state="CLOSED"), golden.issue(repo, 2, labels=["agent:ready"]))
+    stopped = journal.read_bytes()
+    receipt = journal.with_name("initial-normal-completion")
+    # Receipt creation is covered by the Go controller test.
+    proof = dict(IssueID="issue-1", PRID="pr-87", MergeOID="a" * 40, PR=87, RelatedPRs=[87])
+    record = dict(version=1, repo=repo, issue=1, journal=hashlib.sha256(stopped).hexdigest(), proof=proof)
+    completion = (json.dumps(record, separators=(",", ":")) + "\n").encode()
+    receipt.write_bytes(completion)
+    queued = case.logs("queued")
+    case.step("Bash keeps the old reservation despite the Go receipt", "detect", "issue", repo, "2",
+              diagnostics=True, QUEUE_ONLY="1")
+    result = case.transcript[-1]
+    assert result["exit"] == 0 and "initial implementation reserved by Issue #1" in result["stderr"], result
+    assert case.logs("queued") == queued and len(case.logs("pi-invocations")) == 1
+    assert journal.read_bytes() == stopped and receipt.read_bytes() == completion
 
 
 def handoff(case, bash, go):
