@@ -67,7 +67,7 @@ func (gh *GitHub) Snapshot(ctx context.Context, c Config, b Board, tracks Tracks
 					Issues           connection[rawIssue]
 				}
 			}
-			err := gh.g.call(ctx, "open Issues", `query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){nameWithOwner defaultBranchRef{name} issues(first:25,after:$after,states:[OPEN]){`+paging+` nodes{`+issueFields+`}}}}`, map[string]any{"owner": owner, "name": name, "after": after}, &data, false)
+			err := gh.g.read(ctx, "open Issues", `query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){nameWithOwner defaultBranchRef{name} issues(first:25,after:$after,states:[OPEN]){`+paging+` nodes{`+issueFields+`}}}}`, map[string]any{"owner": owner, "name": name, "after": after}, &data)
 			r := data.Repository
 			if err == nil && !strings.EqualFold(r.NameWithOwner, repo) {
 				err = errors.New("requested managed repository could not be verified")
@@ -96,7 +96,7 @@ func (gh *GitHub) Snapshot(ctx context.Context, c Config, b Board, tracks Tracks
 					PullRequests  connection[rawPR]
 				}
 			}
-			err := gh.g.call(ctx, "open PRs", `query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){nameWithOwner pullRequests(first:50,after:$after,states:[OPEN]){`+paging+` nodes{`+prFields+`}}}}`, map[string]any{"owner": owner, "name": name, "after": after}, &data, false)
+			err := gh.g.read(ctx, "open PRs", `query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){nameWithOwner pullRequests(first:50,after:$after,states:[OPEN]){`+paging+` nodes{`+prFields+`}}}}`, map[string]any{"owner": owner, "name": name, "after": after}, &data)
 			if err == nil && !strings.EqualFold(data.Repository.NameWithOwner, repo) {
 				err = errors.New("cannot verify PR repository")
 			}
@@ -278,7 +278,7 @@ func (gh *GitHub) pull(ctx context.Context, repo string, n int) (rawPR, error) {
 }
 func (gh *GitHub) lookup(ctx context.Context, repo string, n int, field, fields string, dst any) error {
 	owner, name, _ := strings.Cut(repo, "/")
-	return gh.g.call(ctx, "tracked "+field, `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){`+field+`(number:$number){`+fields+`}}}`, map[string]any{"owner": owner, "name": name, "number": n}, dst, false)
+	return gh.g.read(ctx, "tracked "+field, `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){`+field+`(number:$number){`+fields+`}}}`, map[string]any{"owner": owner, "name": name, "number": n}, dst)
 }
 
 func restOf[T any](ctx context.Context, gh *GitHub, id, field, extra, fields string, first connection[T]) ([]T, error) {
@@ -286,7 +286,7 @@ func restOf[T any](ctx context.Context, gh *GitHub, id, field, extra, fields str
 		var data struct {
 			Node struct{ Values connection[T] }
 		}
-		err := gh.g.call(ctx, "Issue "+field, `query($id:ID!,$after:String){node(id:$id){... on Issue{values:`+field+`(first:50,after:$after`+extra+`){`+paging+` nodes{`+fields+`}}}}}`, map[string]any{"id": id, "after": after}, &data, false)
+		err := gh.g.read(ctx, "Issue "+field, `query($id:ID!,$after:String){node(id:$id){... on Issue{values:`+field+`(first:50,after:$after`+extra+`){`+paging+` nodes{`+fields+`}}}}}`, map[string]any{"id": id, "after": after}, &data)
 		return data.Node.Values, err
 	})
 }

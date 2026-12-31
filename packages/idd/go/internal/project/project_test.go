@@ -61,8 +61,8 @@ func TestProjection(t *testing.T) {
 }
 
 func mockConfig() Config {
-	dry := false
-	return Config{Version: 1, Enabled: true, DryRun: &dry, Owner: "yDog-1", ID: "Board", StatusField: "Status", DetailsField: "Details", Repos: []string{"yDog-1/Kelpi", "yDog-1/herdr-kt", "yDog-1/ghron", "yDog-1/nix-config"}, Include: []State{Backlog, Waiting, Completed, Abandoned, ReviewPending, Unknown}, Options: map[State]string{Backlog: "b", Waiting: "w", Completed: "c", Abandoned: "a", ReviewPending: "r", Unknown: "u"}, NoExternalAutomation: true}
+	dry := true
+	return Config{Version: 1, Enabled: true, DryRun: &dry, Owner: "yDog-1", ID: "Board", StatusField: "Status", DetailsField: "Details", Repos: []string{"yDog-1/Kelpi", "yDog-1/herdr-kt", "yDog-1/ghron", "yDog-1/nix-config"}, Include: []State{Backlog, Waiting, Completed, Abandoned, ReviewPending, Unknown}, Options: map[State]string{Backlog: "b", Waiting: "w", Completed: "c", Abandoned: "a", ReviewPending: "r", Unknown: "u"}}
 }
 
 func TestMappingDoesNotChangeSemanticProjection(t *testing.T) {
@@ -97,6 +97,9 @@ func TestConfig(t *testing.T) {
 		valid bool
 	}{
 		{string(raw), true},
+		{strings.Replace(string(raw), `"dry_run":null`, `"dry_run":true`, 1), true},
+		{strings.Replace(string(raw), `"dry_run":null`, `"dry_run":false`, 1), false},
+		{strings.Replace(string(raw), `"version":1`, `"version":1,"external_automation_disabled":true`, 1), false},
 		{strings.Replace(string(raw), `"version":1`, `"version":1,"ENABLED":true`, 1), false},
 		{strings.Replace(string(raw), `"version":1`, `"version":1,"command":"noop"`, 1), false},
 		{strings.Replace(string(raw), `"waiting":"w"`, `"raw-label":"w"`, 1), false},
@@ -107,9 +110,8 @@ func TestConfig(t *testing.T) {
 		if err := os.WriteFile(p, []byte(tt.raw), 0600); err != nil {
 			t.Fatal(err)
 		}
-		got, err := Load(p)
-		if (err == nil) != tt.valid || got.Writes() {
-			t.Fatalf("loaded %v, err %v for %s", got.Writes(), err, tt.raw)
+		if _, err := Load(p); (err == nil) != tt.valid {
+			t.Fatalf("load error %v for %s", err, tt.raw)
 		}
 	}
 	if _, err := SelectRepos(c, []string{"yDog-1/Kelpi"}); err == nil {

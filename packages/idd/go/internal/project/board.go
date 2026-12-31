@@ -30,22 +30,19 @@ type Board struct {
 }
 
 type projectMeta struct {
-	ID                              string
-	Public, Closed, ViewerCanUpdate *bool
-	Owner                           struct {
+	ID             string
+	Public, Closed *bool
+	Owner          struct {
 		Type  string `json:"__typename"`
 		Login string
 	}
 }
 
-const projectIdentity = `id public closed viewerCanUpdate owner{__typename ... on User{login} ... on Organization{login}}`
+const projectIdentity = `id public closed owner{__typename ... on User{login} ... on Organization{login}}`
 
 func (m projectMeta) verify(c Config) error {
 	if m.ID != c.ID || (m.Owner.Type != "User" && m.Owner.Type != "Organization") || !strings.EqualFold(m.Owner.Login, c.Owner) || m.Public == nil || *m.Public || m.Closed == nil || *m.Closed {
 		return errors.New("configured Project is not verified as the intended private, open board")
-	}
-	if c.Writes() && (m.ViewerCanUpdate == nil || !*m.ViewerCanUpdate) {
-		return errors.New("Project credential cannot update the intended board")
 	}
 	return nil
 }
@@ -63,7 +60,7 @@ func (gh *GitHub) Board(ctx context.Context, c Config) (Board, error) {
 				Fields connection[field]
 			}
 		}
-		err := gh.g.call(ctx, "Project fields", `query($id:ID!,$after:String){node(id:$id){... on ProjectV2{`+projectIdentity+` fields(first:50,after:$after){`+paging+` nodes{... on ProjectV2FieldCommon{id name dataType} ... on ProjectV2SingleSelectField{options{id}}}}}}}`, map[string]any{"id": c.ID, "after": after}, &data, false)
+		err := gh.g.read(ctx, "Project fields", `query($id:ID!,$after:String){node(id:$id){... on ProjectV2{`+projectIdentity+` fields(first:50,after:$after){`+paging+` nodes{... on ProjectV2FieldCommon{id name dataType} ... on ProjectV2SingleSelectField{options{id}}}}}}}`, map[string]any{"id": c.ID, "after": after}, &data)
 		if err == nil {
 			err = data.Node.projectMeta.verify(c)
 		}
@@ -106,11 +103,11 @@ func (gh *GitHub) Board(ctx context.Context, c Config) (Board, error) {
 		var data struct {
 			Node struct{ Items connection[BoardItem] }
 		}
-		err := gh.g.call(ctx, "Project items", `query($id:ID!,$after:String,$status:String!,$details:String!,$withDetails:Boolean!){node(id:$id){... on ProjectV2{items(first:50,after:$after,archivedStates:[ARCHIVED,NOT_ARCHIVED]){`+paging+` nodes{
+		err := gh.g.read(ctx, "Project items", `query($id:ID!,$after:String,$status:String!,$details:String!,$withDetails:Boolean!){node(id:$id){... on ProjectV2{items(first:50,after:$after,archivedStates:[ARCHIVED,NOT_ARCHIVED]){`+paging+` nodes{
    id isArchived content{__typename ... on Issue{`+refFields+`} ... on PullRequest{`+refFields+`}}
    status:fieldValueByName(name:$status){... on ProjectV2ItemFieldSingleSelectValue{optionId field{... on ProjectV2FieldCommon{id}}}}
    details:fieldValueByName(name:$details) @include(if:$withDetails){... on ProjectV2ItemFieldTextValue{text field{... on ProjectV2FieldCommon{id}}}}
-  }}}}}`, map[string]any{"id": c.ID, "after": after, "status": b.statusName, "details": details, "withDetails": b.detailsName != ""}, &data, false)
+  }}}}}`, map[string]any{"id": c.ID, "after": after, "status": b.statusName, "details": details, "withDetails": b.detailsName != ""}, &data)
 		return data.Node.Items, err
 	})
 	if err != nil {
@@ -132,64 +129,4 @@ func (gh *GitHub) Board(ctx context.Context, c Config) (Board, error) {
 		b.Items[i.Content.ID] = i
 	}
 	return b, nil
-}
-
-func (gh *GitHub) Guard(ctx context.Context, c Config) error {
-	if !c.Writes() || !c.NoExternalAutomation {
-		return errors.New("Project writes not authorized")
-	}
-	type workflow struct {
-		ID      string
-		Enabled *bool
-	}
-	ws, err := collect(nil, func(after any) (connection[workflow], error) {
-		var data struct {
-			Node struct {
-				projectMeta
-				Workflows connection[workflow]
-			}
-		}
-		err := gh.g.call(ctx, "Project workflows", `query($id:ID!,$after:String){node(id:$id){... on ProjectV2{`+projectIdentity+` workflows(first:50,after:$after){`+paging+` nodes{id enabled}}}}}`, map[string]any{"id": c.ID, "after": after}, &data, false)
-		if err == nil {
-			err = data.Node.projectMeta.verify(c)
-		}
-		return data.Node.Workflows, err
-	})
-	if err != nil {
-		return err
-	}
-	for _, w := range ws {
-		if !idPattern.MatchString(w.ID) || w.Enabled == nil || *w.Enabled {
-			return errors.New("disable all built-in Project workflows before writes; workflow safety unverified")
-		}
-	}
-	return nil
-}
-
-func (gh *GitHub) Add(ctx context.Context, project, content string) (string, error) {
-	var data struct {
-		AddProjectV2ItemByID struct {
-			Item struct {
-				ID      string
-				Content struct{ ID string }
-			}
-		}
-	}
-	err := gh.g.call(ctx, "add Project item", `mutation($project:ID!,$content:ID!){addProjectV2ItemById(input:{projectId:$project,contentId:$content}){item{id content{... on Issue{id} ... on PullRequest{id}}}}}`, map[string]any{"project": project, "content": content}, &data, true)
-	item := data.AddProjectV2ItemByID.Item
-	if err == nil && (!idPattern.MatchString(item.ID) || item.Content.ID != content) {
-		err = errors.New("Project add unconfirmed; re-read on next reconciliation")
-	}
-	return item.ID, err
-}
-
-func (gh *GitHub) Update(ctx context.Context, project, item, field string, value map[string]string) error {
-	var data struct {
-		UpdateProjectV2ItemFieldValue struct{ ProjectV2Item struct{ ID string } }
-	}
-	err := gh.g.call(ctx, "update Project field", `mutation($project:ID!,$item:ID!,$field:ID!,$value:ProjectV2FieldValue!){updateProjectV2ItemFieldValue(input:{projectId:$project,itemId:$item,fieldId:$field,value:$value}){projectV2Item{id}}}`, map[string]any{"project": project, "item": item, "field": field, "value": value}, &data, true)
-	if err == nil && data.UpdateProjectV2ItemFieldValue.ProjectV2Item.ID != item {
-		err = errors.New("Project update unconfirmed; re-read on next reconciliation")
-	}
-	return err
 }

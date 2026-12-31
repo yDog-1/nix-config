@@ -3,7 +3,6 @@ package project
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -24,14 +23,14 @@ func issueFixture(r Ref, state string, labels ...label) rawIssue {
 }
 
 type fakeItem struct {
-	ID, Content, Status, Details, OwnerField string
-	Archived                                 bool
+	ID, Status, Details string
+	Archived            bool
 }
 type boardFixture struct {
-	t                                                  *testing.T
-	items                                              map[string]fakeItem
-	reads, adds, updates, rateHits                     int
-	failPermissions, enabledWorkflow, partial, loseAdd bool
+	t                        *testing.T
+	items                    map[string]fakeItem
+	reads, rateHits          int
+	failPermissions, partial bool
 }
 
 func (b *boardFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -52,62 +51,19 @@ func (b *boardFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	node := func(data any) { emit(map[string]any{"node": data}) }
 	meta := func() map[string]any {
-		return map[string]any{"id": "Board", "owner": map[string]any{"__typename": "User", "login": "yDog-1"}, "public": false, "closed": false, "viewerCanUpdate": !b.failPermissions}
+		return map[string]any{"id": "Board", "owner": map[string]any{"__typename": "User", "login": "yDog-1"}, "public": false, "closed": false}
 	}
 	kelpi := ref("Kelpi", "K", 7)
 	parent := ref("Kelpi", "Parent", 8)
 	switch {
-	case strings.HasPrefix(q.Query, "mutation"):
-		if q.Variables["project"] != "Board" {
-			b.t.Error("wrong mutation project")
-		}
-		switch {
-		case strings.Contains(q.Query, "addProjectV2ItemById"):
-			id, _ := q.Variables["content"].(string)
-			if id == "" {
-				b.t.Error("empty mutation content")
-			}
-			b.adds++
-			if b.items[id].ID != "" {
-				b.t.Error("attempted duplicate add")
-			}
-			b.items[id] = fakeItem{ID: "item_" + id, Content: id, OwnerField: "preserve"}
-			if b.loseAdd {
-				b.loseAdd = false
-				w.WriteHeader(502)
-				return
-			}
-			emit(map[string]any{"addProjectV2ItemById": map[string]any{"item": map[string]any{"id": "item_" + id, "content": map[string]any{"id": id}}}})
-		case strings.Contains(q.Query, "updateProjectV2ItemFieldValue"):
-			b.updates++
-			item, _ := q.Variables["item"].(string)
-			id := strings.TrimPrefix(item, "item_")
-			i := b.items[id]
-			if i.ID == "" || i.Archived {
-				b.t.Error("updated unknown or archived item")
-			}
-			value, _ := q.Variables["value"].(map[string]any)
-			switch q.Variables["field"] {
-			case "Status":
-				i.Status, _ = value["singleSelectOptionId"].(string)
-				if i.Status == "" {
-					b.t.Error("missing option")
-				}
-			case "Details":
-				i.Details, _ = value["text"].(string)
-				if i.Details == "" {
-					b.t.Error("missing details")
-				}
-			default:
-				b.t.Error("attempted to update owner field")
-			}
-			b.items[id] = i
-			emit(map[string]any{"updateProjectV2ItemFieldValue": map[string]any{"projectV2Item": map[string]any{"id": i.ID}}})
-		default:
-			b.t.Error("unexpected mutation")
-			w.WriteHeader(400)
-		}
+	case !strings.HasPrefix(q.Query, "query("):
+		b.t.Error("attempted a non-read request")
+		w.WriteHeader(http.StatusBadRequest)
 	case strings.Contains(q.Query, "fields(first:"):
+		if b.failPermissions {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
 		m := meta()
 		ops := []map[string]string{}
 		for _, id := range []string{"b", "w", "c", "a", "r", "u", "alt"} {
@@ -158,10 +114,6 @@ func (b *boardFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			values = append(values, x)
 		}
 		node(map[string]any{"items": page(values...)})
-	case strings.Contains(q.Query, "workflows(first:"):
-		m := meta()
-		m["workflows"] = page(map[string]any{"id": "W", "enabled": b.enabledWorkflow})
-		node(m)
 	case strings.Contains(q.Query, "issues(first:"):
 		name, _ := q.Variables["name"].(string)
 		if name == "ghron" && b.rateHits == 0 {
@@ -232,13 +184,13 @@ func (observerFixture) Issue(i Issue) Evidence {
 }
 func (observerFixture) Pull(rawPR, []Issue) Evidence { return Evidence{} }
 
-func TestProjectAPIReconciliation(t *testing.T) {
+func TestProjectAPIPlan(t *testing.T) {
 	ctx := context.Background()
 	c := mockConfig()
 	f := &boardFixture{t: t, items: map[string]fakeItem{
-		"K": {ID: "item_K", Status: "w", OwnerField: "mine"},
-		"M": {ID: "item_M", Status: "r", OwnerField: "manual unrelated"},
-		"C": {ID: "item_C", Status: "c", OwnerField: "completed history", Archived: true},
+		"K": {ID: "item_K", Status: "w"},
+		"M": {ID: "item_M", Status: "r"},
+		"C": {ID: "item_C", Status: "c", Archived: true},
 	}}
 	srv := httptest.NewServer(f)
 	defer srv.Close()
@@ -253,63 +205,63 @@ func TestProjectAPIReconciliation(t *testing.T) {
 		retries++
 		return nil
 	}
-	run := func() error { return Reconcile(ctx, c, gh, observerFixture{}, io.Discard, false) }
+	var out strings.Builder
+	run := func() error {
+		out.Reset()
+		return ReportPlan(ctx, c, gh, observerFixture{}, &out, true)
+	}
 	c.Enabled = false
-	if err := run(); err != nil || f.reads != 0 {
-		t.Fatalf("disabled accessed API: %v", err)
+	if err := run(); err != nil || f.reads != 0 || out.Len() != 0 {
+		t.Fatalf("disabled did not no-op: %v", err)
 	}
 	c.Enabled = true
+	c.DryRun = ptr(false)
+	if err := run(); err != errWriteIsolation || f.reads != 0 {
+		t.Fatalf("write attempt did not fail closed before API reads: %v", err)
+	}
+	if err := gh.g.read(ctx, "unexpected", `mutation{__typename}`, nil, nil); err == nil || f.reads != 0 {
+		t.Fatalf("non-read operation reached the API: %v", err)
+	}
+	c.DryRun = nil
 	f.failPermissions = true
-	if err := run(); err == nil || f.adds+f.updates != 0 {
-		t.Fatalf("credential should fail closed: %v", err)
+	if err := run(); err == nil || out.Len() != 0 {
+		t.Fatalf("insufficient read permission produced a plan: %v", err)
 	}
 	f.failPermissions = false
-	f.enabledWorkflow = true
-	if err := run(); err == nil || f.adds+f.updates != 0 {
-		t.Fatalf("enabled workflow should fail closed: %v", err)
-	}
-	f.enabledWorkflow = false
 	f.partial = true
-	if err := run(); err == nil || f.adds+f.updates != 0 || strings.Contains(err.Error(), "private details") {
+	if err := run(); err == nil || out.Len() != 0 || strings.Contains(err.Error(), "private details") {
 		t.Fatalf("partial snapshot: %v", err)
 	}
 	f.partial = false
-	c.DryRun = nil
-	if err := run(); err != nil || f.adds+f.updates != 0 || retries != 1 {
-		t.Fatalf("dry-run or retry: %v, %d", err, retries)
-	}
-	c.DryRun = ptr(false)
 	c.Options[Waiting] = "bad-option"
-	if err := run(); err == nil || f.adds+f.updates != 0 {
-		t.Fatalf("unrecognized option should fail closed: %v", err)
+	if err := run(); err == nil || out.Len() != 0 {
+		t.Fatalf("unrecognized option produced a plan: %v", err)
 	}
 	c.Options[Waiting] = "w"
-	f.loseAdd = true
-	if err := run(); err == nil || f.adds != 1 || f.updates != 0 {
-		t.Fatalf("uncertain add was retried or ignored: %v, %d, %d", err, f.adds, f.updates)
+	if err := run(); err != nil || retries != 1 {
+		t.Fatalf("dry-run or retry: %v, %d", err, retries)
 	}
-	if err := run(); err != nil {
-		t.Fatal(err)
-	}
-	for id, want := range map[string]string{"K": "b", "Parent": "w", "H": "w", "G": "u", "N": "r", "P": "r", "C": "c", "M": "r"} {
-		if f.items[id].Status != want {
-			t.Fatalf("%s: %s, want %s", id, f.items[id].Status, want)
+	first := out.String()
+	for _, want := range []string{"plan: update yDog-1/Kelpi Issue #7", "plan: add yDog-1/herdr-kt Issue #7", "plan: add yDog-1/nix-config PR #12", "Parent: https://github.com/yDog-1/Kelpi/issues/8", "6 card changes planned (read-only)"} {
+		if !strings.Contains(first, want) {
+			t.Fatalf("missing %q in %s", want, first)
 		}
 	}
-	if f.adds != 5 || f.items["M"].Details != "" || f.items["C"].Details != "" || f.items["K"].OwnerField != "mine" {
-		t.Fatalf("unexpected item changes: %+v", f.items)
+	if strings.Contains(first, "plan: update yDog-1/nix-config Issue #9") || strings.Contains(first, "not-managed") {
+		t.Fatal("planned a change to an archived or unrelated card")
 	}
-	if !strings.Contains(f.items["K"].Details, "Parent: https://github.com/yDog-1/Kelpi/issues/8") {
-		t.Fatal(f.items["K"].Details)
+	if err := run(); err != nil || out.String() != first {
+		t.Fatalf("same board snapshot did not produce the same plan: %v", err)
 	}
-	adds, updates := f.adds, f.updates
-	if err := run(); err != nil || f.adds != adds || f.updates != updates {
-		t.Fatalf("repeat poll did not converge: %v", err)
+	// Simulate a fresh read of a card added outside idd since the last plan.
+	f.items["H"] = fakeItem{ID: "item_H", Status: "w", Details: "waiting: unfinished prerequisite\nBlocked by: https://github.com/yDog-1/Kelpi/issues/7"}
+	if err := run(); err != nil || !strings.Contains(out.String(), "5 card changes planned (read-only)") {
+		t.Fatalf("did not re-read Project membership and values: %v\n%s", err, out.String())
 	}
 	c.Options[Waiting] = "alt"
 	c.Include = []State{Waiting}
-	if err := run(); err != nil || f.adds != adds || f.updates != updates+2 || f.items["H"].Status != "alt" || f.items["G"].Status != "u" {
-		t.Fatalf("mapping/filter did not affect only projected updates: %v", err)
+	if err := run(); err != nil || !strings.Contains(out.String(), "2 card changes planned (read-only)") || !strings.Contains(out.String(), "plan: update yDog-1/herdr-kt Issue #7") {
+		t.Fatalf("mapping/filter did not affect only the plan: %v\n%s", err, out.String())
 	}
 }
 

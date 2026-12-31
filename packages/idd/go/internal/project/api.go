@@ -36,7 +36,11 @@ func pause(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func (g *graphql) call(ctx context.Context, operation, query string, vars map[string]any, out any, write bool) error {
+// read accepts only the fixed query documents defined by this package.
+func (g *graphql) read(ctx context.Context, operation, query string, vars map[string]any, out any) error {
+	if !strings.HasPrefix(query, "query(") {
+		return errors.New("Project transport only supports read queries")
+	}
 	raw, err := json.Marshal(map[string]any{"query": query, "variables": vars})
 	if err != nil {
 		return errors.New("cannot encode Project API operation")
@@ -93,9 +97,6 @@ func (g *graphql) call(ctx context.Context, operation, query string, vars map[st
 					}
 				}
 			}
-		}
-		if write {
-			return fmt.Errorf("%s: Project write unconfirmed; re-read on next reconciliation", operation)
 		}
 		if !transient {
 			return fmt.Errorf("%s: GitHub data missing, invalid or not permitted", operation)

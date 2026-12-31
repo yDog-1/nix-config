@@ -35,6 +35,5 @@
     "abandoned": "ABANDONED_OPTION_ID",
     "unknown": "UNKNOWN_OPTION_ID"
   },
-  "details_field_id": "DETAILS_FIELD_NODE_ID",
-  "external_automation_disabled": false
+  "details_field_id": "DETAILS_FIELD_NODE_ID"
 }

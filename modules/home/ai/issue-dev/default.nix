@@ -9,7 +9,7 @@
   ghron = inputs.ghron.packages.${pkgs.stdenv.hostPlatform.system}.ghron;
   stateDir = "${config.xdg.stateHome}/issue-dev-managed";
   projectConfig = "${config.xdg.configHome}/issue-dev/project.json";
-  projectCredential = "${config.xdg.configHome}/issue-dev/project-token";
+  projectReadCredential = "${config.xdg.configHome}/issue-dev/project-read-token";
   repos = [
     "yDog-1/kelpi"
     "yDog-1/herdr-kt"
@@ -129,14 +129,15 @@ in {
       # change any dispatch gate or consume the execution poll's time budget.
       issue-dev-project = {
         Unit = {
-          Description = "Reconcile the optional idd ProjectV2 read model";
+          Description = "Plan the optional idd ProjectV2 read model";
           ConditionPathExists = projectConfig;
         };
         Service = {
           Type = "oneshot";
           ExecStart = "${lib.getExe runner} project-sync ${lib.escapeShellArg projectConfig}";
-          LoadCredential = "project-token:${projectCredential}";
-          UnsetEnvironment = "IDD_PROJECT_TOKEN_FILE";
+          # Workers share this UID. This credential must have no write scope.
+          LoadCredential = "project-read-token:${projectReadCredential}";
+          UnsetEnvironment = "IDD_PROJECT_READ_TOKEN_FILE";
           TimeoutStartSec = "4min";
           UMask = "0077";
         };

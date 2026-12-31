@@ -37,10 +37,6 @@ func projectSync(ctx context.Context, e controller.Engine, args []string) int {
 			return 1
 		}
 	}
-	if show {
-		dry := true
-		c.DryRun = &dry
-	}
 	managed, err := os.ReadFile(filepath.Join(e.Config, "repos"))
 	if err != nil {
 		e.Log("project-sync: idd repository allowlist unavailable")
@@ -52,26 +48,26 @@ func projectSync(ctx context.Context, e controller.Engine, args []string) int {
 		return 1
 	}
 	cred := os.Getenv("CREDENTIALS_DIRECTORY")
-	path := os.Getenv("IDD_PROJECT_TOKEN_FILE")
+	path := os.Getenv("IDD_PROJECT_READ_TOKEN_FILE")
 	if path == "" && filepath.IsAbs(cred) {
-		path = filepath.Join(cred, "project-token")
+		path = filepath.Join(cred, "project-read-token")
 	}
-	token, err := projectToken(path)
+	token, err := projectReadToken(path)
 	if err != nil {
 		e.Log("project-sync: %v", err)
 		return 1
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
-	if err = project.Reconcile(ctx, c, project.New(token), &project.Local{State: e.State, Repos: repos}, e.Stdout, show); err != nil {
+	if err = project.ReportPlan(ctx, c, project.New(token), &project.Local{State: e.State, Repos: repos}, e.Stdout, show); err != nil {
 		e.Log("project-sync: %v", err)
 		return 1
 	}
 	return 0
 }
 
-func projectToken(path string) (string, error) {
-	fail := errors.New("dedicated Project credential missing or unreadable")
+func projectReadToken(path string) (string, error) {
+	fail := errors.New("dedicated read-only Project credential missing or unreadable")
 	if !filepath.IsAbs(path) {
 		return "", fail
 	}

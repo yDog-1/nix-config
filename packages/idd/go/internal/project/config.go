@@ -37,26 +37,28 @@ func validState(s State) bool {
 }
 
 type Config struct {
-	Version              int              `json:"version"`
-	Enabled              bool             `json:"enabled"`
-	DryRun               *bool            `json:"dry_run"`
-	Owner                string           `json:"project_owner"`
-	ID                   string           `json:"project_id"`
-	Repos                []string         `json:"repositories"`
-	Include              []State          `json:"include"`
-	StatusField          string           `json:"status_field_id"`
-	Options              map[State]string `json:"status_options"`
-	DetailsField         string           `json:"details_field_id"`
-	NoExternalAutomation bool             `json:"external_automation_disabled"`
+	Version      int              `json:"version"`
+	Enabled      bool             `json:"enabled"`
+	DryRun       *bool            `json:"dry_run"`
+	Owner        string           `json:"project_owner"`
+	ID           string           `json:"project_id"`
+	Repos        []string         `json:"repositories"`
+	Include      []State          `json:"include"`
+	StatusField  string           `json:"status_field_id"`
+	Options      map[State]string `json:"status_options"`
+	DetailsField string           `json:"details_field_id"`
 }
 
 var loginPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,38}$`)
 var repoPattern = regexp.MustCompile(`(?i)^ydog-1/[a-z0-9_][a-z0-9_.-]{0,99}$`)
 var idPattern = regexp.MustCompile(`^[A-Za-z0-9_+/=-]{1,200}$`)
 
-func (c Config) Writes() bool { return c.Enabled && c.DryRun != nil && !*c.DryRun }
+var errWriteIsolation = errors.New("Project writes are unavailable: the installed worker account has no isolated Project writer; omit dry_run or set it to true")
 
 func (c Config) Validate() error {
+	if c.DryRun != nil && !*c.DryRun {
+		return errWriteIsolation
+	}
 	if c.Version != 1 || !loginPattern.MatchString(c.Owner) || !idPattern.MatchString(c.ID) || !idPattern.MatchString(c.StatusField) ||
 		(c.DetailsField != "" && (!idPattern.MatchString(c.DetailsField) || c.DetailsField == c.StatusField)) {
 		return errors.New("invalid version, Project owner/ID, or field ID")
@@ -89,9 +91,6 @@ func (c Config) Validate() error {
 		if !validState(s) || !idPattern.MatchString(id) {
 			return errors.New("invalid status mapping")
 		}
-	}
-	if c.Writes() && !c.NoExternalAutomation {
-		return errors.New("writes require confirming external automation is disabled")
 	}
 	return nil
 }

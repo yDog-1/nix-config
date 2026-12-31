@@ -126,7 +126,7 @@ in {
     assert configNames == ["issue-dev/prompts/implement.md" "issue-dev/prompts/review.md" "issue-dev/repos"];
     assert config.systemd.user.services.issue-dev-poll.Unit.ConditionPathExists == "${config.xdg.stateHome}/issue-dev-managed/enabled";
     assert config.systemd.user.services.issue-dev-project.Unit.ConditionPathExists == "${config.xdg.configHome}/issue-dev/project.json";
-    assert config.systemd.user.services.issue-dev-project.Service.LoadCredential == "project-token:${config.xdg.configHome}/issue-dev/project-token";
+    assert config.systemd.user.services.issue-dev-project.Service.LoadCredential == "project-read-token:${config.xdg.configHome}/issue-dev/project-read-token";
     assert !(config.systemd.user.services.issue-dev-poll.Service ? LoadCredential);
       pkgs.runCommand "issue-dev-home-manager-integration" {
         nativeBuildInputs = [pkgs.python3];

@@ -10,9 +10,6 @@ import (
 type API interface {
 	Board(context.Context, Config) (Board, error)
 	Snapshot(context.Context, Config, Board, Tracks) ([]Issue, map[string]rawPR, error)
-	Guard(context.Context, Config) error
-	Add(context.Context, string, string) (string, error)
-	Update(context.Context, string, string, string, map[string]string) error
 }
 
 type Observer interface {
@@ -78,10 +75,9 @@ func details(card Card) string {
 	return text
 }
 
-// Reconcile is one bounded observation and application pass, never a dispatch
-// hook. Any failed snapshot aborts before writes. A failed mutation aborts the
-// batch; the next invocation starts by re-reading Project membership/fields.
-func Reconcile(ctx context.Context, c Config, api API, local Observer, out io.Writer, showPlan bool) error {
+// ReportPlan takes a fresh, complete read-only snapshot and reports the
+// differences. Neither its API nor its observer can publish those changes.
+func ReportPlan(ctx context.Context, c Config, api API, local Observer, out io.Writer, showPlan bool) error {
 	if err := c.Validate(); err != nil {
 		return err
 	}
@@ -143,52 +139,17 @@ func Reconcile(ctx context.Context, c Config, api API, local Observer, out io.Wr
 			fmt.Fprintf(out, "%s %s %s %s\n", card.Repository.NameWithOwner, kind(card.Pull), fmt.Sprintf("#%d", card.Number), details(card))
 		}
 	}
-	fmt.Fprintf(out, "project-sync: observed %d Issues and %d PRs; %d unknown, %d blocked; %d card changes planned (dry-run=%t)\n", len(issues), len(pulls), unknown, blocked, len(changes), !c.Writes())
-	if !c.Writes() || len(changes) == 0 {
-		return nil
-	}
-	if err := api.Guard(ctx, c); err != nil {
-		return err
-	}
-	const maxWrites = 30
-	var writes int
-	for j, op := range changes {
-		needed := 0
-		if op.item == "" {
-			needed++
-		}
-		if op.status != "" {
-			needed++
-		}
-		if op.details != "" {
-			needed++
-		}
-		if writes+needed > maxWrites {
-			fmt.Fprintf(out, "project-sync: mutation budget reached; %d changes deferred\n", len(changes)-j)
-			break
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if op.item == "" {
-			op.item, err = api.Add(ctx, c.ID, op.card.ID)
-			if err != nil {
-				return err
+	if showPlan {
+		for _, op := range changes {
+			action := "update"
+			if op.item == "" {
+				action = "add"
 			}
+			fmt.Fprintf(out, "plan: %s %s %s #%d (status change=%t, details change=%t)\n",
+				action, op.card.Repository.NameWithOwner, kind(op.card.Pull), op.card.Number, op.status != "", op.details != "")
 		}
-		if op.status != "" {
-			if err = api.Update(ctx, c.ID, op.item, c.StatusField, map[string]string{"singleSelectOptionId": op.status}); err != nil {
-				return err
-			}
-		}
-		if op.details != "" {
-			if err = api.Update(ctx, c.ID, op.item, c.DetailsField, map[string]string{"text": op.details}); err != nil {
-				return err
-			}
-		}
-		writes += needed
 	}
-	fmt.Fprintf(out, "project-sync: %d confirmed Project mutations\n", writes)
+	fmt.Fprintf(out, "project-sync: observed %d Issues and %d PRs; %d unknown, %d blocked; %d card changes planned (read-only)\n", len(issues), len(pulls), unknown, blocked, len(changes))
 	return nil
 }
 
