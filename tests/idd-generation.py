@@ -1,5 +1,6 @@
 """Packaged generation handover, with synthetic GitHub, Pi, herdr and roots."""
 import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
 import json
 import os
@@ -7,9 +8,11 @@ from pathlib import Path
 import shlex
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
+from threading import Event, Thread
 
 spec = importlib.util.spec_from_file_location("fixture", Path(__file__).with_name("issue-dev-autopilot.py"))
 fixture = importlib.util.module_from_spec(spec)
@@ -24,12 +27,23 @@ def mock(tool, args):
     elif tool == "pi":
         prompt = Path(args[args.index("--append-system-prompt") + 1])
         fixture.log("prompt-snapshots", prompt.read_text().strip())
-        fixture.mock(tool, args)
-        if os.environ.get("DELAY_FINALIZATION"):
-            (root / "pi-exited").touch()
+        try:
+            fixture.mock(tool, args)
+        finally:
+            if os.environ.get("DELAY_FINALIZATION"):
+                (root / "pi-exited").touch()
     else:
+        fixture.log("gh-argv", args)
+        account = root / "account"
+        if args == ["api", "user", "--jq", ".login"] and account.exists():
+            login = account.read_text().strip()
+            if not login:
+                sys.exit(1)
+            print(login)
+            return
+        query = os.environ.get("DELAY_FINALIZATION_QUERY", "issue.graphql")
         if (os.environ.get("DELAY_FINALIZATION") and (root / "pi-exited").exists()
-                and any(arg.endswith("/issue.graphql") for arg in args)):
+                and any(arg.endswith("/" + query) for arg in args)):
             try:
                 (root / "delayed-read").mkdir()
             except FileExistsError:
@@ -42,13 +56,17 @@ def mock(tool, args):
         fixture.mock(tool, args)
 
 
-def test(root, a, b, poll):
-    os.environ["ISSUE_DEV_BIN"] = a
-    state, _, _ = fixture.setup(root)
+def install_mocks(root):
     for tool in ("pi", "gh", "nix-store"):
         exe = root / "bin" / tool
         exe.write_text(f'#!{shutil.which("bash")}\nexec {shlex.join([sys.executable, __file__, tool])} "$@"\n')
         exe.chmod(0o700)
+
+
+def test(root, a, b, poll):
+    os.environ["ISSUE_DEV_BIN"] = a
+    state, _, _ = fixture.setup(root)
+    install_mocks(root)
     # Legacy mutable XDG links can disappear or be repointed during activation.
     live = root / "config-home/issue-dev"
     for repo in (fixture.REPO, fixture.OTHER):
@@ -112,9 +130,139 @@ def test(root, a, b, poll):
     assert journal(fixture.OTHER, 1).read_text().split()[:2] == ["1", "done"]
 
 
+def test_ghron_hook(root, path, a, b, poll, hook_poll):
+    spec = importlib.util.spec_from_file_location("golden", Path(__file__).with_name("idd-golden.py"))
+    golden = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(golden)
+    case = golden.Case(root, a, path)
+    install_mocks(root)
+    case.seed_pr_branch()
+    case.issues(fixture.issue(fixture.REPO, 1))
+    pr = case.pr()
+    case.edit(lambda data: data.update(prs=[pr]))
+    fixture.write(fixture.model_file(fixture.OTHER), dict(
+        issues={"1": fixture.issue(fixture.OTHER, 1, labels=["agent:ready"])}, prs=[]))
+    (case.state / "enabled").unlink()
+
+    def run(*args, status=0):
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=20, env=os.environ | {"QUEUE_ONLY": "1"})
+        assert proc.returncode == status, (args, proc)
+        return proc
+
+    run(a, "enroll-generation")
+    (case.state / "enabled").touch()
+    gen = case.state / "generation"
+
+    # Run the unmodified, pinned ghron binary. The CONNECT endpoint accepts
+    # only the GitHub API authority and terminates TLS locally; it never
+    # opens an upstream connection. Only the test CA and token are used.
+    cert, key = root / "fixture.pem", root / "fixture.key"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                    "-subj", "/CN=api.github.com", "-addext", "subjectAltName=DNS:api.github.com",
+                    "-out", cert, "-keyout", key], check=True, capture_output=True, timeout=10)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(cert, key)
+    response = json.dumps({"data": {"repository": {"pullRequests": fixture.conn([pr])}}}).encode()
+
+    class API(BaseHTTPRequestHandler):
+        def do_POST(self):
+            assert self.path == "/graphql" and self.headers["Authorization"] == "Bearer fixture-ghron-token"
+            data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert "pullRequests" in data["query"]
+            assert (data["variables"]["owner"], data["variables"]["name"]) == ("yDog-1", "widget")
+            self.server.fetched.set()
+            assert self.server.release.wait(15), "fixture did not release the GraphQL response"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+    class Proxy(BaseHTTPRequestHandler):
+        def do_CONNECT(self):
+            assert self.path == "api.github.com:443"
+            self.send_response(200)
+            self.end_headers()
+            self.connection.settimeout(18)
+            with tls.wrap_socket(self.connection, server_side=True) as local_tls:
+                API(local_tls, self.client_address, self.server)
+
+    def ghron_cycle(login=None, concurrent=False):
+        with HTTPServer(("127.0.0.1", 0), Proxy) as proxy:
+            proxy.timeout = 20
+            proxy.fetched, proxy.release = Event(), Event()
+            thread = Thread(target=proxy.handle_request, daemon=True)
+            thread.start()
+            env = os.environ | {
+                "HTTPS_PROXY": f"http://127.0.0.1:{proxy.server_port}", "NO_PROXY": "",
+                "SSL_CERT_FILE": str(cert), "QUEUE_ONLY": "1", "TEST_SCHEDULE_AFTER": "1" if login is not None else "0",
+            }
+            with subprocess.Popen([a, "_poll", hook_poll], env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) as proc:
+                try:
+                    assert proxy.fetched.wait(15), "ghron did not reach the isolated GraphQL endpoint"
+                    if concurrent:
+                        assert "generation busy" in run(a, "_poll", hook_poll).stderr
+                        assert not case.logs("queued") and not list(gen.glob("root-*"))
+                    if login is not None:
+                        # Reconciliation has already passed its account check.
+                        # Both the subsequent hook and scheduler must stop
+                        # before any job/API effect uses the new credential.
+                        before = len(case.logs("gh-argv"))
+                        (root / "account").write_text(login)
+                finally:
+                    proxy.release.set()
+                out, err = proc.communicate(timeout=20)
+                assert proc.returncode == int(login is not None), (out, err)
+            thread.join(timeout=2)
+            assert not thread.is_alive()
+        if login is not None:
+            (root / "account").unlink()
+            assert "detect-pr requires the yDog-1 GitHub CLI account" in err, err
+            assert "schedule-initial requires the yDog-1 GitHub CLI account" in err, err
+            assert case.logs("gh-argv")[before:] == [["api", "user", "--jq", ".login"]] * 2
+            assert not case.logs("queued") and not case.logs("writes") and not list(gen.glob("root-*"))
+
+    ghron_cycle(login="other-user")
+    ghron_cycle(login="")  # gh API account lookup failed
+    ghron_cycle(concurrent=True)
+    [argv] = case.logs("queued")
+    assert argv[:2] == [a, "_worker"] and argv[3:7] == ["run", "pr", fixture.REPO, "87"], argv
+    [root_link] = gen.glob("root-*")
+    assert os.readlink(root_link) == str(Path(a).parent.parent)
+    assert "awaiting herdr handoff" in run(a, "_poll", hook_poll, status=1).stderr
+
+    with socket.socket(socket.AF_UNIX) as gate:
+        gate.settimeout(15)
+        gate.bind(str(root / "gate"))
+        gate.listen()
+        env = os.environ | {"DELAY_FINALIZATION": "1", "DELAY_FINALIZATION_QUERY": "pr.graphql",
+                            "PI_RESULT": f"REVIEW-RESULT {case.head} NO-FINDINGS"}
+        with subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as worker:
+            with gate.accept()[0] as waiting:
+                assert "generation busy" in run(b, "_poll", poll).stderr
+                assert root_link.is_symlink() and case.logs("queued") == [argv]
+                assert case.logs("prompt-snapshots") == ["immutable A"]
+                waiting.sendall(b"G")
+            out, err = worker.communicate(timeout=20)
+            assert worker.returncode == 0, (out, err)
+    [record] = (case.state / "jobs" / fixture.REPO / "pr-87").glob("*.event")
+    result = record.read_bytes()
+    assert result.split()[:3] == [b"1", b"done", b"result"], result
+    ghron_cycle()
+    assert record.read_bytes() == result and case.logs("queued") == [argv]
+    assert not root_link.is_symlink() and len(case.logs("starts")) == 1
+    for boundary in ("unexpected-gh", "unexpected-git", "unexpected-pi"):
+        assert not case.logs(boundary), (boundary, case.logs(boundary))
+
+
 if __name__ == "__main__":
     if sys.argv[1] in {"gh", "pi", "nix-store"}:
         mock(sys.argv[1], sys.argv[2:])
     else:
+        a, b, poll, hook_poll = sys.argv[1:]
+        path = os.environ["PATH"]
         with tempfile.TemporaryDirectory(prefix="idd-gen-", dir="/tmp") as directory:
-            test(Path(directory), *sys.argv[1:])
+            test(Path(directory), a, b, poll)
+        with tempfile.TemporaryDirectory(prefix="idd-ghron-", dir="/tmp") as directory:
+            test_ghron_hook(Path(directory), path, a, b, poll, hook_poll)

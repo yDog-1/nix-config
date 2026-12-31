@@ -77,16 +77,41 @@ in {
     poll = pkgs.writeShellScript "idd-fixture-poll" ''
       exec ${b} schedule-initial yDog-1/other
     '';
+    hookConfig = (pkgs.formats.toml {}).generate "idd-ghron-fixture.toml" {
+      interval = "5m";
+      jobs = [
+        {
+          command = [a "detect-pr" "yDog-1/widget"];
+          graphql = {
+            query_file = "${idd}/share/issue-dev/open-prs.graphql";
+            connection = "repository.pullRequests";
+            variables = {
+              owner = "yDog-1";
+              name = "widget";
+            };
+          };
+        }
+      ];
+    };
+    hookPoll = pkgs.writeShellScript "idd-ghron-fixture-poll" ''
+      rc=0
+      ${a} reconcile-issues yDog-1/widget || rc=1
+      GH_TOKEN=fixture-ghron-token ${pkgs.lib.getExe inputs.ghron.packages.${system}.ghron} --once --config ${hookConfig} || rc=1
+      if [[ ''${TEST_SCHEDULE_AFTER:-} == 1 ]]; then
+        ${a} schedule-initial yDog-1/other || rc=1
+      fi
+      exit "$rc"
+    '';
     src = pkgs.lib.fileset.toSource {
       root = ../tests;
-      fileset = pkgs.lib.fileset.unions [../tests/idd-generation.py ../tests/issue-dev-autopilot.py];
+      fileset = pkgs.lib.fileset.unions [../tests/idd-generation.py ../tests/idd-golden.py ../tests/issue-dev-autopilot.py];
     };
   in
     pkgs.runCommand "idd-generation-handover" {
       inherit src;
-      nativeBuildInputs = [pkgs.bash pkgs.git pkgs.python3];
+      nativeBuildInputs = [pkgs.bash pkgs.git pkgs.openssl pkgs.python3];
     } ''
-      python3 -B "$src/idd-generation.py" ${a} ${b} ${poll}
+      python3 -B "$src/idd-generation.py" ${a} ${b} ${poll} ${hookPoll}
       touch "$out"
     '';
 

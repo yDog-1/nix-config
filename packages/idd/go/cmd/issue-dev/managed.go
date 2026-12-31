@@ -147,7 +147,10 @@ func managed(ctx context.Context, e controller.Engine, args []string) int {
 	if !e.Enabled() {
 		return 0
 	}
-	if !inherited && !ownerAccount(ctx) {
+	// An inherited lock grants serialization, not authorization. Each
+	// hook uses the current gh credential, which may have changed since
+	// the poll started (or since the preceding hook).
+	if !ownerAccount(ctx) {
 		e.Log("%s requires the yDog-1 GitHub CLI account", action)
 		return 1
 	}
