@@ -95,6 +95,44 @@ func TestInspectLegacyCopyRejectsChangedEvidence(t *testing.T) {
 	}
 }
 
+func TestInspectLegacyCopyEmptyInventoryDoesNotProveAdmissionSafe(t *testing.T) {
+	for _, changedSwitch := range []string{"", "enabled", "merge-enabled"} {
+		name := "stable"
+		if changedSwitch != "" {
+			name = changedSwitch + " rewritten"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			putLegacyEvidence(t, root, "jobs/yDog-1/example/issue-12/"+journal.InitialName(), "1 started\n")
+			putLegacyEvidence(t, root, "herdr.json", `{"terminals":[]}`)
+			if changedSwitch != "" {
+				putLegacyEvidence(t, root, changedSwitch, "")
+			}
+			var out, stderr bytes.Buffer
+			reads := 0
+			code := inspectLegacy(&out, &stderr, []string{root, "yDog-1/example", "12"}, func(path string, entries map[string]bool) (map[string]evidence, error) {
+				reads++
+				if reads == 2 && changedSwitch != "" {
+					putLegacyEvidence(t, root, changedSwitch, "rewritten\n")
+				}
+				return captureLegacyCopy(path, entries)
+			})
+			if !strings.Contains(out.String(), "handoff: blocked") {
+				t.Fatalf("handoff was not blocked: %s", &out)
+			}
+			if changedSwitch == "" {
+				if code != 0 || !strings.Contains(out.String(), "capture lists no terminals") {
+					t.Fatalf("exit %d stdout:\n%s\nstderr:\n%s", code, &out, &stderr)
+				}
+				return
+			}
+			if code != 1 || !strings.Contains(out.String(), "evidence: changed or unreadable during inspection; discard this observation") || strings.Contains(out.String(), "attempt:") || strings.Contains(out.String(), "herdr:") {
+				t.Fatalf("exit %d stdout:\n%s\nstderr:\n%s", code, &out, &stderr)
+			}
+		})
+	}
+}
+
 func TestInspectLegacyCopyRejectsLinkedEvidence(t *testing.T) {
 	root := t.TempDir()
 	if err := os.Symlink("does-not-exist", filepath.Join(root, "herdr.json")); err != nil {

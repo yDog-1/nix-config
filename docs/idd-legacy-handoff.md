@@ -36,12 +36,13 @@ issue-dev.managed=true`. The diagnostic reports terminal entries in the capture
   diagnostic never calls `hc`. A separate collector must account for the fact
   that `hc` can autostart Core.
 - `pr.json`: the existing normalized `pr_snapshot` output for the requested
-  `PR` and repository. The diagnostic checks that the capture reports a
-  trusted merged PR with the expected number, linked issue, and head. It cannot
-  authenticate the capture or independently establish PR identity on GitHub.
-  A reviewer must verify the original remote evidence and its provenance.
-  Even a verified remote result applies to that target only. It does not prove
-  that any local worker started or exited, or that a prior handoff settled.
+  `PR` and repository. The diagnostic checks that the capture reports a trusted
+  merge and that its PR number and linked issue match the supplied numbers. It
+  checks only the syntax of the head OID. It cannot verify the expected repository
+  or revision, or authenticate the capture's provenance. A reviewer must verify
+  those against the original remote evidence. Even a verified remote result
+  applies only to that target. It never proves worker exit, worker start, or
+  settlement of an earlier handoff.
 
 The diagnostic reads selected entries twice and rejects differences it sees.
 Matching reads do not establish that the original state was stable, that the
@@ -73,10 +74,11 @@ status is suitable as scripted approval. The handoff report is always blocked.
   them. A matching `initial-start` or `repair-start` records a Pi start, not an
   exit. A missing or unbound receipt leaves uncertainty. Keep the historical
   record even if a later attempt or PR succeeded.
-- An old `N started` record without a known phase, a reused session name, an old
-  timestamp, an idle lock, or a missing process is not terminal proof. If a log,
-  journal, or capture is missing, contradictory, or unsupported, record the
-  limitation and stop. Do not fill a gap with a substitute receipt.
+- A legacy `N started` record with no phase means the attempt outcome is unknown.
+  Preserve the record. Do not synthesize a success receipt or retry the attempt.
+  A reused session name, an old timestamp, an idle lock, or a missing process
+  does not prove exit. If a log, journal, or capture is missing, contradictory,
+  or unsupported, record the limitation and stop.
 
 ## Why legacy quiescence cannot be certified here
 
