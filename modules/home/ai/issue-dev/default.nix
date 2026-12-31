@@ -7,7 +7,7 @@
   ...
 }: let
   ghron = inputs.ghron.packages.${pkgs.stdenv.hostPlatform.system}.ghron;
-  stateDir = "${config.xdg.stateHome}/issue-dev";
+  stateDir = "${config.xdg.stateHome}/issue-dev-managed";
   repos = [
     "yDog-1/kelpi"
     "yDog-1/herdr-kt"

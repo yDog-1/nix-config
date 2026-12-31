@@ -87,14 +87,27 @@ def install_mocks(root):
 
 def test(root, a, b, poll):
     os.environ["ISSUE_DEV_BIN"] = a
-    state, _, _ = fixture.setup(root)
+    legacy, _, git = fixture.setup(root)
+    state = legacy.with_name("issue-dev-managed")
+    (legacy / "merge-enabled").touch()
+    clone = root / "ghq/github.com" / fixture.REPO
+    tree = legacy / "worktrees" / fixture.REPO / "issue-104"
+    git("-C", clone, "worktree", "add", "-b", "issue-dev/issue-104", tree)
+    (tree / "local.txt").write_bytes(b"uncommitted legacy work\n")
+    record = legacy / "jobs" / fixture.REPO / "issue-104" / (hashlib.sha256(b"initial").hexdigest() + ".event")
+    record.parent.mkdir(parents=True)
+    record.write_bytes(b"1 started\n")
+
+    def legacy_snapshot():
+        return {p.relative_to(legacy): p.read_bytes() if p.is_file() else None for p in legacy.rglob("*")}
+
+    before = legacy_snapshot()
     install_mocks(root)
     # Legacy mutable XDG links can disappear or be repointed during activation.
     live = root / "config-home/issue-dev"
     for repo in (fixture.REPO, fixture.OTHER):
         fixture.write(fixture.model_file(repo), dict(issues={str(n): fixture.issue(repo, n, labels=["agent:ready"]) for n in (1, 2)}, prs=[]))
     enabled = state / "enabled"
-    enabled.unlink()
     gen = state / "generation"
 
     def run(exe, *args, status=0, **env):
@@ -110,10 +123,18 @@ def test(root, a, b, poll):
     def journal(repo, n):
         return state / "jobs" / repo / f"issue-{n}" / (hashlib.sha256(b"initial").hexdigest() + ".event")
 
+    run(a, "_poll", poll)
+    assert not state.exists(), state
     run(a, "enroll-generation")
+    run(a, "_poll", poll)
     run(a, "schedule-initial", fixture.REPO)
-    assert not logs("queued") and not (gen / "dispatch.lock").exists()
+    assert set(state.iterdir()) == {gen}
     assert "pending=0 running=0 settled=0" in run(a, "generation-status").stdout
+    for effect in ("gh-argv", "queued", "starts", "writes"):
+        assert not logs(effect), effect
+    assert legacy_snapshot() == before
+    worktrees = subprocess.check_output(["git", "-C", clone, "worktree", "list", "--porcelain"], text=True)
+    assert f"worktree {tree}" in worktrees.splitlines(), worktrees
     enabled.touch()
     # Stop automation while the mock nix-store command is still registering
     # the root. The intent must settle without even calling synthetic herdr.
@@ -233,9 +254,7 @@ def test_ghron_hook(root, path, a, b, poll, hook_poll, failed_review=False):
     case.edit(lambda data: data.update(prs=[pr]))
     fixture.write(fixture.model_file(fixture.OTHER), dict(
         issues={"1": fixture.issue(fixture.OTHER, 1, labels=["agent:ready"])}, prs=[]))
-    (case.state / "enabled").unlink()
-    if failed_review:
-        (case.state / "merge-enabled").touch()
+    case.state = case.state.with_name("issue-dev-managed")
 
     def run(*args, status=0, **env):
         proc = subprocess.run(args, capture_output=True, text=True, timeout=20,
@@ -244,6 +263,8 @@ def test_ghron_hook(root, path, a, b, poll, hook_poll, failed_review=False):
         return proc
 
     run(a, "enroll-generation")
+    if failed_review:
+        (case.state / "merge-enabled").touch()
     (case.state / "enabled").touch()
     gen = case.state / "generation"
 

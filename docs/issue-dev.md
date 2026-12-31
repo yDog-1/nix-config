@@ -7,19 +7,19 @@
 すでに旧配置で運用中の場合は、先に[旧配置からの切り替え](#旧配置からの切り替え)を参照してください。
 
 1. `home-manager switch --flake .#ydog-1` を実行します。ghronは上流の`main`が公開するNixパッケージを`flake.lock`で固定してインストールします。Home Managerはghronの設定、ユーザー用の起動ラッパー、`~/.config/issue-dev/prompts/`のPiプロンプトを配置します。実行コードとクエリは`idd`パッケージのNixストア内にあり、layatは不要です。
-2. 自動化が無効の状態で `issue-dev enroll-generation` を一度だけ実行します。旧版で稼働していた場合は、先に下記の移行手順でキューとワーカーを確認してください。
+2. 自動化が無効の状態で、Home Manager が配置した `issue-dev enroll-generation` を一度だけ実行します。Home Manager 版の状態は `${XDG_STATE_HOME:-$HOME/.local/state}/issue-dev-managed` に置きます。旧版で稼働していた場合は、先に[旧配置からの切り替え](#旧配置からの切り替え)を参照してください。
 3. `gh auth status --hostname github.com`で、`yDog-1`が現在のアカウントであることを確認します。`gh`の保存済み認証を使います。停止通知を投稿するため、対象リポジトリのIssueへの書き込み権限が必要です。サービスは検出時だけ`GH_TOKEN`をghronへ渡します。ghronはフックへ`GH_TOKEN`を渡しません。Piは既存のHome ManagerのラッパーとSOPSの設定を使います。
-4. `ghq list`で対象cloneを確認します。初期値は`yDog-1/kelpi`、`yDog-1/herdr-kt`、`yDog-1/ghron`です。cloneは`$(ghq root)/github.com/yDog-1/<repo>`に置き、`origin`を該当するGitHubリポジトリに向けます。非公開リポジトリの場合は、HTTPSで非対話fetchできるGit認証も確認します。
+4. `ghq list`で対象cloneを確認します。対象は `yDog-1/kelpi`、`yDog-1/herdr-kt`、`yDog-1/ghron`、`yDog-1/nix-config` です。cloneは`$(ghq root)/github.com/yDog-1/<repo>`に置き、`origin`を該当するGitHubリポジトリに向けます。非公開リポジトリの場合は、HTTPSで非対話fetchできるGit認証も確認します。
 5. `hc server status`でローカルCoreを確認します。Desktopは不要です。ログアウト中に動かす場合は、`loginctl show-user "$USER" -p Linger`でユーザーのsystemdが維持されることを確認します。
 
 対象を増減するには、[Home Managerモジュール](../modules/home/ai/issue-dev/default.nix)の`repos`リストを編集し、Home Managerを再適用します。同じリストから`~/.config/ghron/config.toml`と`~/.config/issue-dev/repos`が生成されます。リポジトリの変更にlayatの再適用は不要です。ラベルと保護ルールは自動作成・変更しません。
 
 ## 実行を開始・停止する
 
-既存の自動レビュー担当を止めてから開始します。最初は`merge-enabled`を作らず、検証用Issueだけに`agent:ready`を付けてください。開始すると実装Piによるコミット、push、PR作成と、レビューPiによるレビューコメントの投稿が可能になります。
+先に世代登録を済ませ、既存の自動レビュー担当を止めてから開始します。最初は`merge-enabled`を作らず、検証用Issueだけに`agent:ready`を付けてください。開始すると実装Piによるコミット、push、PR作成と、レビューPiによるレビューコメントの投稿が可能になります。
 
 ```bash
-state=${XDG_STATE_HOME:-$HOME/.local/state}/issue-dev
+state=${XDG_STATE_HOME:-$HOME/.local/state}/issue-dev-managed
 install -d -m 700 "$state"
 touch "$state/enabled"
 systemctl --user start issue-dev-poll.timer
@@ -29,7 +29,7 @@ systemctl --user start issue-dev-poll.service
 新規起動を止めるには次を実行します。すでに動いているPiは終了まで継続します。途中で止める場合は、`hc ls`で対象ターミナルを特定し、`hc kill <address>`を実行します。再開するには`enabled`を作り直し、timerを起動します。
 
 ```bash
-state=${XDG_STATE_HOME:-$HOME/.local/state}/issue-dev
+state=${XDG_STATE_HOME:-$HOME/.local/state}/issue-dev-managed
 rm -f "$state/enabled" "$state/merge-enabled"
 systemctl --user stop issue-dev-poll.timer issue-dev-poll.service
 ```
@@ -137,7 +137,7 @@ Conversationが100件を超える場合も、全ページを取得してからOw
 自動マージを使う前に、対象リポジトリで必要なCI、レビュー、スレッド解決をGitHubの保護ルールで強制し、使用する認証にバイパス権限がないことを確認します。既存ルールが同一アカウントによる承認を認めない場合は、人間または別の承認者が必要です。squash mergeを許可していないリポジトリや、マージキュー必須のリポジトリでは使わないでください。
 
 ```bash
-touch "${XDG_STATE_HOME:-$HOME/.local/state}/issue-dev/merge-enabled"
+touch "${XDG_STATE_HOME:-$HOME/.local/state}/issue-dev-managed/merge-enabled"
 ```
 
 これは全対象リポジトリに対するスイッチです。すでに自動マージ無効時にレビューしたPRを対象にする場合は、GitHubで`/agent re-review`を投稿します。自動マージだけを止めるには`merge-enabled`を削除します。
@@ -210,7 +210,7 @@ nix flake check --print-build-logs
 
 結合チェックはghronの生成設定・クエリ、実行時のリポジトリ一覧、タイマーのサービスが単体ビルドと同じパッケージを呼ぶことを検証します。Go移行に向けた振る舞いの基準と独立チェックは [idd golden contract](idd-golden.md) を参照してください。
 
-Home Managerを使わず運用する場合は、`idd`が提供する`issue-dev`コマンドに加えて`git`、`gh`、`ghq`、`hc`、`pi`を`PATH`に用意してください。許可するリポジトリを`${XDG_CONFIG_HOME:-$HOME/.config}/issue-dev/repos`に1行ずつ、Piプロンプトを同じディレクトリの`implement.md`と`review.md`に配置します。パッケージ単体には利用者固有の認証確認やタイマーは含まれません。
+Home Managerを使わず運用する場合は、`idd`が提供する`issue-dev`コマンドに加えて`git`、`gh`、`ghq`、`hc`、`pi`を`PATH`に用意してください。許可するリポジトリを`${XDG_CONFIG_HOME:-$HOME/.config}/issue-dev/repos`に1行ずつ、Piプロンプトを同じディレクトリの`implement.md`と`review.md`に配置します。パッケージ単体には利用者固有の認証確認やタイマーは含まれません。この構成の既定の状態パスは従来どおり `${XDG_STATE_HOME:-$HOME/.local/state}/issue-dev` です。旧状態を保存しているホストではそのパスで単体 CLI を起動しないでください。
 
 ## 世代の切り替えと状態確認
 
@@ -226,29 +226,12 @@ Home Managerを使わず運用する場合は、`idd`が提供する`issue-dev`�
 
 ## 旧配置からの切り替え
 
-旧キューの排出や試行の終了が不明な場合は、[オフライン診断と移行の判断基準](idd-legacy-handoff.md)を参照してください。診断の終了コードや登録コマンドの成功は、旧処理の終了を証明しません。世代プロトコルを持たない旧Bash版と旧Go版には、新方式の起動遮断がありません。旧ランチャーによる起動を継続的に遮断できない場合や、保留中の起動要求を確認できない場合は、以下の登録・再開手順を使いません。結果が不明な旧試行が残り、その対象の自動起動・再試行・結果採用を防ぐ仕組みを確認できない場合も同様です。
+ここでは、世代プロトコル未導入の旧版から、旧状態を引き継がずに初期化する場合だけを扱います。旧版は `issue-dev`、新しい Home Manager 版は `issue-dev-managed` を同じ XDG state home の下で使います。旧ディレクトリは既存の linked worktree の参照を保つため、停止したまま元の場所に保存します。旧ディレクトリを移動したり、新しいパスへコピー・リンクしたりしないでください。
 
-以下は世代プロトコルを持たない旧版からの一度限りの手順です。旧ワーカーはPiの終了後も旧配置のGraphQLファイルやプロンプトを参照する可能性があります。旧ワーカーが残る間にリンクを切り替えないでください。この変更の検証では実機に適用しません。
-
-1. 旧タイマーだけを止めて、新しい巡回を止めます。実行中のサービスやワーカーは強制終了せず、手動の巡回・検出・ワーカー起動も控えます。
-
-   ```bash
-   systemctl --user stop issue-dev-poll.timer
-   ```
-
-2. タイマーが停止し、旧 `issue-dev-poll.service` の巡回（ghronと検出フックを含む）が終了したことを確認します。サービスとは別にherdr Coreで稼働する実装・修正・レビューワーカーも、Piだけでなく結果照合と記録まで終了したことを確認します。手動で起動した旧プロセスがあればそれも対象です。サービスが非稼働というだけではワーカーの終了は確認できません。旧処理が残っている、または終了を確認できない間は切り替えません。
-
-   ```bash
-   systemctl --user show issue-dev-poll.timer issue-dev-poll.service -p Id -p ActiveState -p SubState
-   hc ls --table
-   ```
-
-3. 実行中だけでなく、herdrに残った旧版の起動要求がないことも確認します。旧処理がすべて終了してから、`enabled` と `merge-enabled` があったかを記録して取り除き、新しいチェックアウトで `home-manager switch --flake .#ydog-1` を実行します。独自のPiプロンプトは適用前にHome Manager側に反映します。同じ `$XDG_STATE_HOME` を使い、ロック、試行記録、停止記録・ログ、Pi履歴、worktreeはそのまま残します。
-4. 新ランチャーで `issue-dev enroll-generation` を一度だけ実行します。登録は旧処理の終了をオペレーターが独立に確認したことを前提とし、不明な旧実行を解決する操作ではありません。切り替え前に有効だったスイッチだけを、オーナーが再開を承認した場合に戻し、以前稼働していたタイマーを再開します。元から無効であれば無効のままにします。
-
-   ```bash
-   systemctl --user start issue-dev-poll.timer
-   ```
+1. 旧タイマーと手動の旧版起動を止めます。旧版の `enabled` と `merge-enabled` は新しいパスに持ち込まず、旧版の起動スイッチを無効のままにします。実行中の巡回とワーカーは強制終了せず、結果照合と最終書込みまで待ちます。旧ランチャーの起動を遮断できない場合や、受付済み要求と旧ワーカーの停止を確認できない場合は、切り替えません。[オフライン診断と移行の判断基準](idd-legacy-handoff.md)を参照してください。
+2. 旧パスに `generation/` がある場合は、この手順を使いません。初回適用前に新パスが存在しないことを確認します。シンボリックリンク、既存データ、または登録途中の記録があれば、削除せず停止します。レビュー済みのチェックアウトを事前ビルドし、Home Manager の通常手順で適用します。適用は IDD 専用ではないため、既存の管理設定との差分を先に確認してください。
+3. 新ランチャーで `issue-dev enroll-generation` を一度だけ実行します。`issue-dev generation-status` で新ランチャーの世代と `pending=0 running=0 settled=0` を確認します。新しい `enabled` と `merge-enabled` は作らないでください。旧状態と旧試行の結果は登録の対象外です。
+4. 再開前に、対象リポジトリの現行 Issue・PR と既存ブランチを照合します。終了済みの作業や既存 PR がある Issue の実装を再投入しません。対応先や結果が不明な対象は、通常の巡回から確実に外せるまで起動しません。新しい状態パス自体は、受付済み要求や過去の外部操作を止めず、未解決の対象を保留する機能でもありません。巡回は別途承認された場合だけ再開し、自動マージは無効のままにします。
 
 ### 世代プロトコルを持たない旧版に戻す
 
