@@ -23,6 +23,8 @@ import (
 // than treated as an execution failure.
 var ErrRepairChanged = errors.New("repair admission changed")
 
+var errRepairReservationUnknown = errors.New("repair reservation outcome unknown")
+
 type RepairReservation struct {
 	Timeout int64
 	At      int64
@@ -213,7 +215,7 @@ func (e *Engine) ReserveRepair(ctx context.Context, p PRPlan, signal string, pre
 	}
 	_, err = e.Legacy(ctx, string(input), "repair-policy", "reserve", p.Job, p.Number.String())
 	if err != nil {
-		return RepairReservation{}, err
+		return RepairReservation{}, fmt.Errorf("%w: %w", errRepairReservationUnknown, err)
 	}
 	return result, nil
 }

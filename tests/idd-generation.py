@@ -1,0 +1,451 @@
+"""Packaged generation handover, with synthetic GitHub, Pi, herdr and roots."""
+import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+from threading import Event, Thread
+
+spec = importlib.util.spec_from_file_location("fixture", Path(__file__).with_name("issue-dev-autopilot.py"))
+fixture = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fixture)
+
+
+def mock(tool, args):
+    root = Path(os.environ["MOCK_ROOT"])
+    if tool == "nix-store":
+        assert args[:3] == ["--store", "daemon", "--realise"] and args[4] == "--add-root" and args[6:] == ["--indirect"], args
+        Path(args[5]).symlink_to(args[3])
+        if os.environ.get("FAIL_PIN"):
+            sys.exit("fixture pin failure after creating the root link")
+        if os.environ.get("DELAY_PIN"):
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(15)
+                client.connect(str(root / "pin-gate"))
+                assert client.recv(1) == b"G"
+    elif tool == "git":
+        if os.environ.get("DELAY_REVIEW_CHECKOUT") and "--detach" in args and "worktree" in args and "add" in args:
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(15)
+                client.connect(str(root / "checkout-gate"))
+                assert client.recv(1) == b"G"
+        fixture.mock(tool, args)
+    elif tool == "pi":
+        prompt = Path(args[args.index("--append-system-prompt") + 1])
+        fixture.log("prompt-snapshots", prompt.read_text().strip())
+        try:
+            fixture.mock(tool, args)
+        finally:
+            if os.environ.get("DELAY_FINALIZATION"):
+                (root / "pi-exited").touch()
+    else:
+        fixture.log("gh-argv", args)
+        account = root / "account"
+        if args == ["api", "user", "--jq", ".login"] and account.exists():
+            login = account.read_text().strip()
+            if not login:
+                sys.exit(1)
+            print(login)
+            return
+        failed_snapshot, _, ordinal = os.environ.get("FAIL_WORKER_SNAPSHOT", "").partition(":")
+        if failed_snapshot and any(arg.endswith("/" + failed_snapshot) for arg in args):
+            counter = root / "snapshot-count"
+            count = int(counter.read_text()) + 1 if counter.exists() else 1
+            counter.write_text(str(count))
+            if count == int(ordinal or "1"):
+                fixture.log("failed-snapshots", failed_snapshot)
+                sys.exit(1)
+        query = os.environ.get("DELAY_FINALIZATION_QUERY", "issue.graphql")
+        if (os.environ.get("DELAY_FINALIZATION") and (root / "pi-exited").exists()
+                and any(arg.endswith("/" + query) for arg in args)):
+            try:
+                (root / "delayed-read").mkdir()
+            except FileExistsError:
+                pass
+            else:
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.settimeout(15)
+                    client.connect(str(root / "gate"))
+                    assert client.recv(1) == b"G"
+        fixture.mock(tool, args)
+
+
+def install_mocks(root):
+    for tool in ("pi", "gh", "git", "nix-store"):
+        exe = root / "bin" / tool
+        exe.write_text(f'#!{shutil.which("bash")}\nexec {shlex.join([sys.executable, __file__, tool])} "$@"\n')
+        exe.chmod(0o700)
+
+
+def test(root, a, b, poll):
+    os.environ["ISSUE_DEV_BIN"] = a
+    state, _, _ = fixture.setup(root)
+    install_mocks(root)
+    # Legacy mutable XDG links can disappear or be repointed during activation.
+    live = root / "config-home/issue-dev"
+    for repo in (fixture.REPO, fixture.OTHER):
+        fixture.write(fixture.model_file(repo), dict(issues={str(n): fixture.issue(repo, n, labels=["agent:ready"]) for n in (1, 2)}, prs=[]))
+    enabled = state / "enabled"
+    enabled.unlink()
+    gen = state / "generation"
+
+    def run(exe, *args, status=0, **env):
+        result = subprocess.run([exe, *args], capture_output=True, text=True, timeout=20,
+                                env=os.environ | {"QUEUE_ONLY": "1"} | env)
+        assert result.returncode == status, (args, result)
+        return result
+
+    def logs(name):
+        path = root / name
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def journal(repo, n):
+        return state / "jobs" / repo / f"issue-{n}" / (hashlib.sha256(b"initial").hexdigest() + ".event")
+
+    run(a, "enroll-generation")
+    run(a, "schedule-initial", fixture.REPO)
+    assert not logs("queued") and not (gen / "dispatch.lock").exists()
+    assert "pending=0 running=0 settled=0" in run(a, "generation-status").stdout
+    enabled.touch()
+    # Stop automation while the mock nix-store command is still registering
+    # the root. The intent must settle without even calling synthetic herdr.
+    with socket.socket(socket.AF_UNIX) as gate:
+        gate.settimeout(15)
+        gate.bind(str(root / "pin-gate"))
+        gate.listen()
+        with subprocess.Popen([a, "schedule-initial", fixture.REPO], text=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=os.environ | {"DELAY_PIN": "1", "QUEUE_ONLY": "1"}) as dispatch:
+            with gate.accept()[0] as pinning:
+                [cancelled_root] = gen.glob("root-*")
+                assert "pending=1" in run(a, "generation-status").stdout
+                enabled.unlink()
+                pinning.sendall(b"G")
+            out, err = dispatch.communicate(timeout=20)
+            assert dispatch.returncode == 0, (out, err)
+    assert not logs("queued") and not logs("starts") and not journal(fixture.REPO, 1).exists()
+    assert "pending=0 running=0 settled=1" in run(a, "generation-status").stdout
+    enabled.touch()
+    error = run(a, "schedule-initial", fixture.REPO, status=1, FAIL_PIN="1").stderr
+    assert "generation GC root not confirmed; no worker submitted" in error, error
+    assert not logs("queued") and not logs("starts") and not journal(fixture.REPO, 1).exists()
+    status = run(a, "generation-status").stdout
+    assert "pending=0 running=0 settled=1" in status, status
+    [failed_root] = gen.glob("root-*")
+    assert failed_root.is_symlink() and not cancelled_root.is_symlink()
+    # DEBUG fires on the first command in A's already-open script. Repoint
+    # the synthetic profile before the script sets its launcher identity.
+    profile, replacement, startup = (root / name for name in ("profile", "replacement", "startup.sh"))
+    profile.symlink_to(a)
+    replacement.symlink_to(b)
+    startup.write_text('trap \'trap - DEBUG; unset BASH_ENV; mv -T -- "$REPLACEMENT" "$PROFILE"\' DEBUG\n')
+    run(profile, "schedule-initial", fixture.REPO, BASH_ENV=str(startup), PROFILE=str(profile), REPLACEMENT=str(replacement))
+    assert os.readlink(profile) == b
+    [first_argv] = logs("queued")
+    assert first_argv[:2] == [a, "_worker"], first_argv
+    [first_root] = gen.glob("root-*")
+    assert os.readlink(first_root) == str(Path(a).parent.parent) and not failed_root.is_symlink()
+
+    run(*first_argv, status=1, FAIL_WORKER_SNAPSHOT="issue.graphql")
+    assert logs("failed-snapshots") == ["issue.graphql"] and not logs("starts")
+    assert not journal(fixture.REPO, 1).exists()
+    assert "pending=0 running=0 settled=1" in run(a, "generation-status").stdout
+    run(a, "schedule-initial", fixture.REPO)
+    _, fetch_argv = logs("queued")
+    assert fetch_argv[2] != first_argv[2] and fetch_argv[3:] == first_argv[3:]
+    assert not first_root.is_symlink()
+    [fetch_root] = gen.glob("root-*")
+    run(*fetch_argv, status=1, FAIL_FETCH="1")
+    attempt = journal(fixture.REPO, 1).read_bytes()
+    assert attempt.split()[:3] == [b"1", b"started", b"exited"], attempt
+    assert not logs("starts") and not logs("prompt-snapshots")
+    assert fetch_root.is_symlink() and "settled=1" in run(a, "generation-status").stdout
+    run(b, "reconcile-issues", fixture.OTHER)
+    assert str(Path(b).parent.parent) in run(b, "generation-status").stdout
+    assert not fetch_root.is_symlink() and journal(fixture.REPO, 1).read_bytes() == attempt
+    assert logs("queued") == [first_argv, fetch_argv]
+
+    for ordinal in (2, 3, 4):
+        run(a, "schedule-initial", fixture.REPO)
+        late_argv = logs("queued")[-1]
+        (root / "snapshot-count").unlink(missing_ok=True)
+        run(*late_argv, status=1, FAIL_WORKER_SNAPSHOT=f"issue.graphql:{ordinal}")
+        assert logs("failed-snapshots") == ["issue.graphql"] * ordinal
+        assert not logs("starts") and journal(fixture.REPO, 1).read_bytes() == attempt
+        status = run(a, "generation-status").stdout
+        assert "pending=0 running=0 settled=1" in status, (ordinal, status)
+    run(a, "schedule-initial", fixture.REPO)
+    queued = logs("queued")
+    assert len(queued) == 6
+    argv = queued[-1]
+    assert argv[:2] == [a, "_worker"] and argv != first_argv, argv
+    [a_root] = gen.glob("root-*")
+    assert os.readlink(a_root) == str(Path(a).parent.parent)
+    assert "awaiting herdr handoff" in run(b, "_poll", poll, status=1).stderr
+    (live / "repos").unlink()
+    (live / "implement.md").write_text("mutable activation config: never use")
+    with socket.socket(socket.AF_UNIX) as gate:
+        gate.settimeout(15)
+        gate.bind(str(root / "gate"))
+        gate.listen()
+        with subprocess.Popen(argv, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env=os.environ | {"DELAY_FINALIZATION": "1"}) as worker:
+            with gate.accept()[0] as waiting:
+                assert "generation busy" in run(b, "_poll", poll).stderr
+                assert a_root.is_symlink() and logs("queued") == queued
+                assert logs("prompt-snapshots") == ["immutable A"]
+                assert journal(fixture.REPO, 1).read_text().split()[:2] == ["2", "started"]
+                assert not journal(fixture.OTHER, 1).exists()
+                waiting.sendall(b"G")
+            out, err = worker.communicate(timeout=20)
+            assert worker.returncode == 0, (out, err)
+    final = journal(fixture.REPO, 1).read_bytes()
+    assert final.split()[:2] == [b"2", b"done"], final
+    run(b, "_poll", poll)
+    next_argv = logs("queued")[-1]
+    assert next_argv[:2] == [b, "_worker"] and fixture.OTHER in next_argv, next_argv
+    assert not a_root.is_symlink()
+    [b_root] = list(gen.glob("root-*"))
+    assert os.readlink(b_root) == str(Path(b).parent.parent)
+    run(*next_argv)
+    assert logs("prompt-snapshots") == ["immutable A", "immutable B"]
+    assert logs("queued") == [*queued, next_argv]
+    assert journal(fixture.REPO, 1).read_bytes() == final
+    assert journal(fixture.OTHER, 1).read_text().split()[:2] == ["1", "done"]
+
+
+def test_ghron_hook(root, path, a, b, poll, hook_poll, failed_review=False):
+    spec = importlib.util.spec_from_file_location("golden", Path(__file__).with_name("idd-golden.py"))
+    golden = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(golden)
+    case = golden.Case(root, a, path)
+    install_mocks(root)
+    case.seed_pr_branch()
+    case.issues(fixture.issue(fixture.REPO, 1))
+    pr = case.pr()
+    case.edit(lambda data: data.update(prs=[pr]))
+    fixture.write(fixture.model_file(fixture.OTHER), dict(
+        issues={"1": fixture.issue(fixture.OTHER, 1, labels=["agent:ready"])}, prs=[]))
+    (case.state / "enabled").unlink()
+    if failed_review:
+        (case.state / "merge-enabled").touch()
+
+    def run(*args, status=0, **env):
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=20,
+                              env=os.environ | {"QUEUE_ONLY": "1"} | env)
+        assert proc.returncode == status, (args, proc)
+        return proc
+
+    run(a, "enroll-generation")
+    (case.state / "enabled").touch()
+    gen = case.state / "generation"
+
+    # Run the unmodified, pinned ghron binary. The CONNECT endpoint accepts
+    # only the GitHub API authority and terminates TLS locally; it never
+    # opens an upstream connection. Only the test CA and token are used.
+    cert, key = root / "fixture.pem", root / "fixture.key"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                    "-subj", "/CN=api.github.com", "-addext", "subjectAltName=DNS:api.github.com",
+                    "-out", cert, "-keyout", key], check=True, capture_output=True, timeout=10)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(cert, key)
+    response = json.dumps({"data": {"repository": {"pullRequests": fixture.conn([pr])}}}).encode()
+
+    class API(BaseHTTPRequestHandler):
+        def do_POST(self):
+            assert self.path == "/graphql" and self.headers["Authorization"] == "Bearer fixture-ghron-token"
+            data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert "pullRequests" in data["query"]
+            assert (data["variables"]["owner"], data["variables"]["name"]) == ("yDog-1", "widget")
+            self.server.fetched.set()
+            assert self.server.release.wait(15), "fixture did not release the GraphQL response"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+    class Proxy(BaseHTTPRequestHandler):
+        def do_CONNECT(self):
+            assert self.path == "api.github.com:443"
+            self.send_response(200)
+            self.end_headers()
+            self.connection.settimeout(18)
+            with tls.wrap_socket(self.connection, server_side=True) as local_tls:
+                API(local_tls, self.client_address, self.server)
+
+    def ghron_cycle(login=None, concurrent=False):
+        with HTTPServer(("127.0.0.1", 0), Proxy) as proxy:
+            proxy.timeout = 20
+            proxy.fetched, proxy.release = Event(), Event()
+            thread = Thread(target=proxy.handle_request, daemon=True)
+            thread.start()
+            env = os.environ | {
+                "HTTPS_PROXY": f"http://127.0.0.1:{proxy.server_port}", "NO_PROXY": "",
+                "SSL_CERT_FILE": str(cert), "QUEUE_ONLY": "1", "TEST_SCHEDULE_AFTER": "1" if login is not None else "0",
+            }
+            with subprocess.Popen([a, "_poll", hook_poll], env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) as proc:
+                try:
+                    assert proxy.fetched.wait(15), "ghron did not reach the isolated GraphQL endpoint"
+                    if concurrent:
+                        assert "generation busy" in run(a, "_poll", hook_poll).stderr
+                        assert not case.logs("queued") and not list(gen.glob("root-*"))
+                    if login is not None:
+                        # Reconciliation has already passed its account check.
+                        # Both the subsequent hook and scheduler must stop
+                        # before any job/API effect uses the new credential.
+                        before = len(case.logs("gh-argv"))
+                        (root / "account").write_text(login)
+                finally:
+                    proxy.release.set()
+                out, err = proc.communicate(timeout=20)
+                assert proc.returncode == int(login is not None), (out, err)
+            thread.join(timeout=2)
+            assert not thread.is_alive()
+        if login is not None:
+            (root / "account").unlink()
+            assert "detect-pr requires the yDog-1 GitHub CLI account" in err, err
+            assert "schedule-initial requires the yDog-1 GitHub CLI account" in err, err
+            assert case.logs("gh-argv")[before:] == [["api", "user", "--jq", ".login"]] * 2
+            assert not case.logs("queued") and not case.logs("writes") and not list(gen.glob("root-*"))
+
+    ghron_cycle(login="other-user")
+    ghron_cycle(login="")  # gh API account lookup failed
+    ghron_cycle(concurrent=True)
+    [first_argv] = case.logs("queued")
+    assert first_argv[:2] == [a, "_worker"] and first_argv[3:7] == ["run", "pr", fixture.REPO, "87"], first_argv
+    [first_root] = gen.glob("root-*")
+    assert os.readlink(first_root) == str(Path(a).parent.parent)
+    assert "awaiting herdr handoff" in run(a, "_poll", hook_poll, status=1).stderr
+
+    if failed_review:
+        job = case.state / "jobs" / fixture.REPO / "pr-87"
+        run(*first_argv, status=1, PI_EXIT="1",
+            PI_RESULT=f"REVIEW-RESULT {case.head} NO-FINDINGS\nMERGE {case.head}")
+        [record] = job.glob("*.event")
+        first_attempt = record.read_bytes()
+        assert len(case.logs("starts")) == 1
+        assert not (job / "review-result.pending").exists()
+        assert not list(job.glob("*.merge")) and not case.logs("merge-requests")
+        assert not any("review-result:" in str(write) or "APPROVE" in str(write)
+                       for write in case.logs("writes"))
+        status = run(a, "generation-status").stdout
+        assert "pending=0 running=0 settled=1" in status, status
+        assert first_attempt.split()[:4] == [b"1", b"started", b"pi", case.head.encode()], first_attempt
+        ghron_cycle()
+        queued = case.logs("queued")
+        assert len(queued) == 2
+        retry = queued[-1]
+        assert retry[2] != first_argv[2] and retry[3:] == first_argv[3:]
+        assert record.read_bytes() == first_attempt
+        run(*retry, PI_RESULT=f"REVIEW-RESULT {case.head} NO-FINDINGS")
+        result = record.read_bytes()
+        assert result.split()[:3] == [b"2", b"done", b"result"], result
+        assert len(case.logs("starts")) == 2
+        assert "pending=0 running=0 settled=1" in run(a, "generation-status").stdout
+        ghron_cycle()
+        assert case.logs("queued") == queued and record.read_bytes() == result
+        return
+
+    run(*first_argv, status=1, FAIL_WORKER_SNAPSHOT="pr.graphql")
+    job = case.state / "jobs" / fixture.REPO / "pr-87"
+    assert case.logs("failed-snapshots") == ["pr.graphql"] and not case.logs("starts")
+    assert not list(job.glob("*.event"))
+    assert "pending=0 running=0 settled=1" in run(a, "generation-status").stdout
+    ghron_cycle()
+    _, late_argv = case.logs("queued")
+    assert late_argv[2] != first_argv[2] and late_argv[3:] == first_argv[3:]
+    assert not first_root.is_symlink()
+    (root / "snapshot-count").unlink()
+    writes = case.logs("writes")
+    run(*late_argv, status=1, FAIL_WORKER_SNAPSHOT="pr.graphql:2")
+    assert case.logs("failed-snapshots") == ["pr.graphql"] * 2
+    assert not case.logs("starts") and not list(job.glob("*.event"))
+    assert case.logs("writes") == writes
+    status = run(a, "generation-status").stdout
+    assert "pending=0 running=0 settled=1" in status, status
+    ghron_cycle()
+    stopped_argv = case.logs("queued")[-1]
+    enabled = case.state / "enabled"
+    writes = case.logs("writes")
+    with socket.socket(socket.AF_UNIX) as gate:
+        gate.settimeout(15)
+        gate.bind(str(root / "checkout-gate"))
+        gate.listen()
+        with subprocess.Popen(stopped_argv, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env=os.environ | {"DELAY_REVIEW_CHECKOUT": "1"}) as worker:
+            with gate.accept()[0] as checkout:
+                [record] = job.glob("*.event")
+                attempt = record.read_bytes()
+                assert attempt.split()[:3] == [b"1", b"started", b"prepare"], attempt
+                enabled.unlink()
+                checkout.sendall(b"G")
+            out, err = worker.communicate(timeout=20)
+            assert worker.returncode == 0, (out, err)
+    assert not case.logs("starts") and case.logs("writes") == writes
+    assert record.read_bytes() == attempt
+    assert "pending=0 running=0 settled=1" in run(a, "generation-status").stdout
+    enabled.touch()
+    ghron_cycle()
+    failed_exec_argv = case.logs("queued")[-1]
+    pi = root / "bin/pi"
+    pi_script = pi.read_bytes()
+    try:
+        pi.write_text(f"#!{root / 'missing-interpreter'}\n")
+        result = run(*failed_exec_argv, status=127)
+        assert "could not start Pi" in result.stdout + result.stderr, result
+    finally:
+        pi.write_bytes(pi_script)
+    assert not case.logs("starts") and case.logs("writes") == writes
+    assert record.read_bytes().split()[:3] == [b"2", b"started", b"prepare"]
+    assert "pending=0 running=0 settled=1" in run(a, "generation-status").stdout
+    ghron_cycle()
+    queued = case.logs("queued")
+    assert len(queued) == 5
+    argv = queued[-1]
+    [root_link] = gen.glob("root-*")
+
+    with socket.socket(socket.AF_UNIX) as gate:
+        gate.settimeout(15)
+        gate.bind(str(root / "gate"))
+        gate.listen()
+        env = os.environ | {"DELAY_FINALIZATION": "1", "DELAY_FINALIZATION_QUERY": "pr.graphql",
+                            "PI_RESULT": f"REVIEW-RESULT {case.head} NO-FINDINGS"}
+        with subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as worker:
+            with gate.accept()[0] as waiting:
+                assert "generation busy" in run(b, "_poll", poll).stderr
+                assert root_link.is_symlink() and case.logs("queued") == queued
+                assert case.logs("prompt-snapshots") == ["immutable A"]
+                waiting.sendall(b"G")
+            out, err = worker.communicate(timeout=20)
+            assert worker.returncode == 0, (out, err)
+    [record] = job.glob("*.event")
+    result = record.read_bytes()
+    assert result.split()[:3] == [b"3", b"done", b"result"], result
+    ghron_cycle()
+    assert record.read_bytes() == result and case.logs("queued") == queued
+    assert not root_link.is_symlink() and len(case.logs("starts")) == 1
+    for boundary in ("unexpected-gh", "unexpected-git", "unexpected-pi"):
+        assert not case.logs(boundary), (boundary, case.logs(boundary))
+
+
+if __name__ == "__main__":
+    if sys.argv[1] in {"gh", "git", "pi", "nix-store"}:
+        mock(sys.argv[1], sys.argv[2:])
+    else:
+        a, b, poll, hook_poll = sys.argv[1:]
+        path = os.environ["PATH"]
+        with tempfile.TemporaryDirectory(prefix="idd-gen-", dir="/tmp") as directory:
+            test(Path(directory), a, b, poll)
+        with tempfile.TemporaryDirectory(prefix="idd-failed-review-", dir="/tmp") as directory:
+            test_ghron_hook(Path(directory), path, a, b, poll, hook_poll, failed_review=True)
+        with tempfile.TemporaryDirectory(prefix="idd-ghron-", dir="/tmp") as directory:
+            test_ghron_hook(Path(directory), path, a, b, poll, hook_poll)

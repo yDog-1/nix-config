@@ -7,7 +7,6 @@
   ...
 }: let
   ghron = inputs.ghron.packages.${pkgs.stdenv.hostPlatform.system}.ghron;
-  configDir = "${config.xdg.configHome}/issue-dev";
   stateDir = "${config.xdg.stateHome}/issue-dev";
   repos = [
     "yDog-1/kelpi"
@@ -16,6 +15,14 @@
     "yDog-1/nix-config"
   ];
 
+  repoFile = pkgs.writeText "issue-dev-repos" (lib.concatLines repos);
+  snapshot = pkgs.runCommand "issue-dev-config" {} ''
+    mkdir -p "$out/prompts"
+    cp ${repoFile} "$out/repos"
+    cp ${./implement.md} "$out/prompts/implement.md"
+    cp ${./review.md} "$out/prompts/review.md"
+  '';
+
   runner = pkgs.writeShellScriptBin "issue-dev" ''
     export PATH=${lib.makeBinPath [
       config.programs.pi-coding-agent.package
@@ -23,37 +30,36 @@
       pkgs.gh
       pkgs.ghq
       pkgs.herdr-core
+      pkgs.nix
     ]}:"$PATH"
-    unset GH_TOKEN GITHUB_TOKEN GH_REPO GH_DEBUG
-    export ISSUE_DEV_CONFIG=${lib.escapeShellArg configDir}
-    export ISSUE_DEV_PROMPTS=${lib.escapeShellArg "${configDir}/prompts"}
+    unset GH_TOKEN GITHUB_TOKEN GH_REPO GH_DEBUG NIX_DAEMON_SOCKET_PATH
+    export ISSUE_DEV_CONFIG=${snapshot}
+    export ISSUE_DEV_PROMPTS=${snapshot}/prompts
     export ISSUE_DEV_STATE=${lib.escapeShellArg stateDir}
-    export ISSUE_DEV_LAUNCHER="$0"
-    if [[ ( ''${1:-} == run || ''${1:-} == retry-issue || ''${1:-} == reconcile-issues || ''${1:-} == schedule-initial ) && -f "$ISSUE_DEV_STATE/enabled" ]]; then
-      if [[ $(GH_HOST=github.com GH_PROMPT_DISABLED=1 gh api user --jq .login 2>/dev/null) != yDog-1 ]]; then
-        echo "issue-dev: $1 requires the yDog-1 GitHub CLI account" >&2
-        exit 1
-      fi
-    fi
-    exec ${lib.getExe issueDevPackage} "$@"
+    # Nix substitutes this script's own output path at build time. $0 may
+    # still name a profile link that activation repoints after Bash opens us.
+    export ISSUE_DEV_LAUNCHER=${builtins.placeholder "out"}/bin/issue-dev
+    exec ${lib.getExe issueDevPackage} _managed "$@"
   '';
 
-  poll = pkgs.writeShellScript "issue-dev-poll" ''
+  # Keep the runtime config in the store. The XDG links below are for
+  # inspection, not inputs to a poll or worker already in flight.
+  ghronConfig = (pkgs.formats.toml {}).generate "ghron-config.toml" {
+    interval = "5m";
+    jobs = map jobFor repos;
+  };
+  pollBody = pkgs.writeShellScript "issue-dev-poll-body" ''
     set -euo pipefail
     unset GH_TOKEN GITHUB_TOKEN GH_DEBUG
     export GH_HOST=github.com GH_PROMPT_DISABLED=1
     gh=${lib.getExe pkgs.gh}
-    if [[ $("$gh" api user --jq .login) != yDog-1 ]]; then
-      echo 'issue-dev: active GitHub CLI account must be yDog-1' >&2
-      exit 1
-    fi
     token=$("$gh" auth token --hostname github.com)
     rc=0
     for repo in ${lib.escapeShellArgs repos}; do
       ${lib.getExe runner} reconcile-issues "$repo" || rc=1
       ${lib.getExe runner} schedule-initial "$repo" || rc=1
     done
-    GH_TOKEN="$token" ${lib.getExe ghron} --once --config ${lib.escapeShellArg "${config.xdg.configHome}/ghron/config.toml"} || rc=1
+    GH_TOKEN="$token" ${lib.getExe ghron} --once --config ${ghronConfig} || rc=1
     unset token
     for repo in ${lib.escapeShellArgs repos}; do
       ${lib.getExe runner} reap "$repo" || rc=1
@@ -62,6 +68,9 @@
       ${lib.getExe runner} schedule-investigations "$repo" || rc=1
     done
     exit "$rc"
+  '';
+  poll = pkgs.writeShellScript "issue-dev-poll" ''
+    exec ${lib.getExe runner} _poll ${pollBody}
   '';
   openPRs = "${issueDevPackage}/share/issue-dev/open-prs.graphql";
   jobFor = repo: {
@@ -90,13 +99,10 @@ in {
   home.packages = [ghron runner];
 
   xdg.configFile = {
-    "ghron/config.toml".source = (pkgs.formats.toml {}).generate "ghron-config.toml" {
-      interval = "5m";
-      jobs = map jobFor repos;
-    };
-    "issue-dev/repos".text = lib.concatLines repos;
-    "issue-dev/prompts/implement.md".source = ./implement.md;
-    "issue-dev/prompts/review.md".source = ./review.md;
+    "ghron/config.toml".source = ghronConfig;
+    "issue-dev/repos".source = "${snapshot}/repos";
+    "issue-dev/prompts/implement.md".source = "${snapshot}/prompts/implement.md";
+    "issue-dev/prompts/review.md".source = "${snapshot}/prompts/review.md";
   };
 
   systemd.user.services.issue-dev-poll = {
@@ -106,6 +112,8 @@ in {
     };
     Service = {
       Type = "oneshot";
+      # The oneshot owns only the poll. Herdr launches workers outside
+      # this service; ordinary timer/service replacement never owns them.
       ExecStart = poll;
       TimeoutStartSec = "4min";
       UMask = "0077";
