@@ -66,7 +66,7 @@ in {
       '';
     in
       pkgs.writeShellScriptBin "issue-dev" ''
-        export ISSUE_DEV_LAUNCHER="$0"
+        export ISSUE_DEV_LAUNCHER=${builtins.placeholder "out"}/bin/issue-dev
         export ISSUE_DEV_STATE="$XDG_STATE_HOME/issue-dev"
         export ISSUE_DEV_CONFIG=${snapshot}
         export ISSUE_DEV_PROMPTS=${snapshot}/prompts
@@ -160,9 +160,9 @@ in {
         assert Path(runner).is_absolute() and Path(runner).name == "issue-dev", runner
         wrapper = Path(runner).read_text()
         assert f'exec {package_exe} _managed "$@"' in wrapper, runner
-        assert 'readlink -f -- "$0"' in wrapper, runner
         exports = dict(arg.split("=", 1) for line in wrapper.splitlines() if line.startswith("export ")
                        for arg in shlex.split(line)[1:] if "=" in arg)
+        assert exports["ISSUE_DEV_LAUNCHER"] == runner, runner
         snapshot = Path(exports["ISSUE_DEV_CONFIG"])
         assert snapshot.parent == Path("/nix/store"), snapshot
         assert snapshot / "repos" == Path(sys.argv[3]), snapshot

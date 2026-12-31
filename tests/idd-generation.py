@@ -75,8 +75,9 @@ def test(root, a, b, poll):
     enabled.unlink()
     gen = state / "generation"
 
-    def run(exe, *args, status=0):
-        result = subprocess.run([exe, *args], capture_output=True, text=True, timeout=20, env=os.environ | {"QUEUE_ONLY": "1"})
+    def run(exe, *args, status=0, **env):
+        result = subprocess.run([exe, *args], capture_output=True, text=True, timeout=20,
+                                env=os.environ | {"QUEUE_ONLY": "1"} | env)
         assert result.returncode == status, (args, result)
         return result
 
@@ -92,10 +93,33 @@ def test(root, a, b, poll):
     assert not logs("queued") and not (gen / "dispatch.lock").exists()
     assert "pending=0 running=0 settled=0" in run(a, "generation-status").stdout
     enabled.touch()
+    # DEBUG fires on the first command in A's already-open script. Repoint
+    # the synthetic profile before the script sets its launcher identity.
+    profile, replacement, startup = (root / name for name in ("profile", "replacement", "startup.sh"))
+    profile.symlink_to(a)
+    replacement.symlink_to(b)
+    startup.write_text('trap \'trap - DEBUG; unset BASH_ENV; mv -T -- "$REPLACEMENT" "$PROFILE"\' DEBUG\n')
+    run(profile, "schedule-initial", fixture.REPO, BASH_ENV=str(startup), PROFILE=str(profile), REPLACEMENT=str(replacement))
+    assert os.readlink(profile) == b
+    [first_argv] = logs("queued")
+    assert first_argv[:2] == [a, "_worker"], first_argv
+    [first_root] = gen.glob("root-*")
+    assert os.readlink(first_root) == str(Path(a).parent.parent)
+
+    run(*first_argv, status=1, FAIL_FETCH="1")
+    attempt = journal(fixture.REPO, 1).read_bytes()
+    assert attempt.split()[:3] == [b"1", b"started", b"exited"], attempt
+    assert not logs("starts") and not logs("prompt-snapshots")
+    assert first_root.is_symlink() and "settled=1" in run(a, "generation-status").stdout
+    run(b, "reconcile-issues", fixture.OTHER)
+    assert str(Path(b).parent.parent) in run(b, "generation-status").stdout
+    assert not first_root.is_symlink() and journal(fixture.REPO, 1).read_bytes() == attempt
+    assert logs("queued") == [first_argv]
+
     run(a, "schedule-initial", fixture.REPO)
-    [argv] = logs("queued")
-    assert argv[:2] == [a, "_worker"], argv
-    [a_root] = list(gen.glob("root-*"))
+    _, argv = logs("queued")
+    assert argv[:2] == [a, "_worker"] and argv != first_argv, argv
+    [a_root] = gen.glob("root-*")
     assert os.readlink(a_root) == str(Path(a).parent.parent)
     assert "awaiting herdr handoff" in run(b, "_poll", poll, status=1).stderr
     (live / "repos").unlink()
@@ -108,24 +132,24 @@ def test(root, a, b, poll):
                               env=os.environ | {"DELAY_FINALIZATION": "1"}) as worker:
             with gate.accept()[0] as waiting:
                 assert "generation busy" in run(b, "_poll", poll).stderr
-                assert a_root.is_symlink() and len(logs("queued")) == 1
+                assert a_root.is_symlink() and logs("queued") == [first_argv, argv]
                 assert logs("prompt-snapshots") == ["immutable A"]
-                assert journal(fixture.REPO, 1).read_text().split()[1] == "started"
+                assert journal(fixture.REPO, 1).read_text().split()[:2] == ["2", "started"]
                 assert not journal(fixture.OTHER, 1).exists()
                 waiting.sendall(b"G")
             out, err = worker.communicate(timeout=20)
             assert worker.returncode == 0, (out, err)
     final = journal(fixture.REPO, 1).read_bytes()
-    assert final.split()[:2] == [b"1", b"done"], final
+    assert final.split()[:2] == [b"2", b"done"], final
     run(b, "_poll", poll)
-    _, next_argv = logs("queued")
+    _, _, next_argv = logs("queued")
     assert next_argv[:2] == [b, "_worker"] and fixture.OTHER in next_argv, next_argv
     assert not a_root.is_symlink()
     [b_root] = list(gen.glob("root-*"))
     assert os.readlink(b_root) == str(Path(b).parent.parent)
     run(*next_argv)
     assert logs("prompt-snapshots") == ["immutable A", "immutable B"]
-    assert len(logs("queued")) == 2
+    assert logs("queued") == [first_argv, argv, next_argv]
     assert journal(fixture.REPO, 1).read_bytes() == final
     assert journal(fixture.OTHER, 1).read_text().split()[:2] == ["1", "done"]
 

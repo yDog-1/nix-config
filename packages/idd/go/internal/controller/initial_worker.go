@@ -120,6 +120,11 @@ func (e Engine) runInitial(ctx context.Context, n github.Number, role, id, dispa
 	if err := WriteInitial(job, state); err != nil {
 		return 1
 	}
+	if preflightErr != nil {
+		// The existing attempt record durably says Exited and this path
+		// cannot start Pi. Leave retry eligibility to the issue journal.
+		e.confirmExit()
+	}
 	e, log, err := e.attemptLog(p.Job, p.Event, state.Attempts)
 	if err != nil {
 		return 1
@@ -146,9 +151,7 @@ func (e Engine) runInitial(ctx context.Context, n github.Number, role, id, dispa
 		if err := WriteInitial(job, state); err != nil {
 			return 1
 		}
-		if e.ConfirmExit != nil {
-			e.ConfirmExit()
-		}
+		e.confirmExit()
 		return code
 	}
 	fresh, _ = e.Legacy(ctx, "", "issue_snapshot", n.String())

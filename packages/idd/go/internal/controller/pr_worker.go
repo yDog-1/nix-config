@@ -223,6 +223,10 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 	if err := write("started", phase); err != nil {
 		return 1
 	}
+	if preflightErr != nil {
+		// The prepare/prepare-failed record is durable and no Pi started.
+		e.confirmExit()
+	}
 	e, log, err := e.attemptLog(p.Job, p.Event, attempt)
 	if err != nil {
 		return 1
@@ -242,6 +246,7 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 		tree, err = e.PrepareTree(preflight, fetched)
 		cancel()
 		if err != nil {
+			e.confirmExit()
 			return processExit(err)
 		}
 	}
@@ -267,9 +272,7 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 			if write("started", "exited") != nil {
 				return 1
 			}
-			if e.ConfirmExit != nil {
-				e.ConfirmExit()
-			}
+			e.confirmExit()
 		}
 		return code
 	}

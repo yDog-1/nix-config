@@ -28,6 +28,14 @@ func (e Engine) Log(format string, args ...any) {
 
 func (e Engine) Enabled() bool { return enabled(e.State) }
 
+// confirmExit settles the generation claim, not the attempt. Call only after
+// a known no-start or confirmed exit with the existing journal write complete.
+func (e Engine) confirmExit() {
+	if e.ConfirmExit != nil {
+		e.ConfirmExit()
+	}
+}
+
 func eventDigest(value string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(value))) }
 
 // Legacy is the adapter for the existing normalization and CLI protocol.

@@ -36,7 +36,9 @@
     export ISSUE_DEV_CONFIG=${snapshot}
     export ISSUE_DEV_PROMPTS=${snapshot}/prompts
     export ISSUE_DEV_STATE=${lib.escapeShellArg stateDir}
-    export ISSUE_DEV_LAUNCHER="$(${lib.getExe' pkgs.coreutils "readlink"} -f -- "$0")"
+    # Nix substitutes this script's own output path at build time. $0 may
+    # still name a profile link that activation repoints after Bash opens us.
+    export ISSUE_DEV_LAUNCHER=${builtins.placeholder "out"}/bin/issue-dev
     exec ${lib.getExe issueDevPackage} _managed "$@"
   '';
 
