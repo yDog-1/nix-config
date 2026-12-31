@@ -24,6 +24,11 @@ def mock(tool, args):
     if tool == "nix-store":
         assert args[:3] == ["--store", "daemon", "--realise"] and args[4] == "--add-root" and args[6:] == ["--indirect"], args
         Path(args[5]).symlink_to(args[3])
+        if os.environ.get("DELAY_PIN"):
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(15)
+                client.connect(str(root / "pin-gate"))
+                assert client.recv(1) == b"G"
     elif tool == "pi":
         prompt = Path(args[args.index("--append-system-prompt") + 1])
         fixture.log("prompt-snapshots", prompt.read_text().strip())
@@ -41,6 +46,10 @@ def mock(tool, args):
                 sys.exit(1)
             print(login)
             return
+        failed_snapshot = os.environ.get("FAIL_WORKER_SNAPSHOT")
+        if failed_snapshot and any(arg.endswith("/" + failed_snapshot) for arg in args):
+            fixture.log("failed-snapshots", failed_snapshot)
+            sys.exit(1)
         query = os.environ.get("DELAY_FINALIZATION_QUERY", "issue.graphql")
         if (os.environ.get("DELAY_FINALIZATION") and (root / "pi-exited").exists()
                 and any(arg.endswith("/" + query) for arg in args)):
@@ -93,6 +102,24 @@ def test(root, a, b, poll):
     assert not logs("queued") and not (gen / "dispatch.lock").exists()
     assert "pending=0 running=0 settled=0" in run(a, "generation-status").stdout
     enabled.touch()
+    # Stop automation while the mock nix-store command is still registering
+    # the root. The intent must settle without even calling synthetic herdr.
+    with socket.socket(socket.AF_UNIX) as gate:
+        gate.settimeout(15)
+        gate.bind(str(root / "pin-gate"))
+        gate.listen()
+        with subprocess.Popen([a, "schedule-initial", fixture.REPO], text=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=os.environ | {"DELAY_PIN": "1", "QUEUE_ONLY": "1"}) as dispatch:
+            with gate.accept()[0] as pinning:
+                [cancelled_root] = gen.glob("root-*")
+                assert "pending=1" in run(a, "generation-status").stdout
+                enabled.unlink()
+                pinning.sendall(b"G")
+            out, err = dispatch.communicate(timeout=20)
+            assert dispatch.returncode == 0, (out, err)
+    assert not logs("queued") and not logs("starts") and not journal(fixture.REPO, 1).exists()
+    assert "pending=0 running=0 settled=1" in run(a, "generation-status").stdout
+    enabled.touch()
     # DEBUG fires on the first command in A's already-open script. Repoint
     # the synthetic profile before the script sets its launcher identity.
     profile, replacement, startup = (root / name for name in ("profile", "replacement", "startup.sh"))
@@ -104,20 +131,29 @@ def test(root, a, b, poll):
     [first_argv] = logs("queued")
     assert first_argv[:2] == [a, "_worker"], first_argv
     [first_root] = gen.glob("root-*")
-    assert os.readlink(first_root) == str(Path(a).parent.parent)
+    assert os.readlink(first_root) == str(Path(a).parent.parent) and not cancelled_root.is_symlink()
 
-    run(*first_argv, status=1, FAIL_FETCH="1")
+    run(*first_argv, status=1, FAIL_WORKER_SNAPSHOT="issue.graphql")
+    assert logs("failed-snapshots") == ["issue.graphql"] and not logs("starts")
+    assert not journal(fixture.REPO, 1).exists()
+    assert "pending=0 running=0 settled=1" in run(a, "generation-status").stdout
+    run(a, "schedule-initial", fixture.REPO)
+    _, fetch_argv = logs("queued")
+    assert fetch_argv[2] != first_argv[2] and fetch_argv[3:] == first_argv[3:]
+    assert not first_root.is_symlink()
+    [fetch_root] = gen.glob("root-*")
+    run(*fetch_argv, status=1, FAIL_FETCH="1")
     attempt = journal(fixture.REPO, 1).read_bytes()
     assert attempt.split()[:3] == [b"1", b"started", b"exited"], attempt
     assert not logs("starts") and not logs("prompt-snapshots")
-    assert first_root.is_symlink() and "settled=1" in run(a, "generation-status").stdout
+    assert fetch_root.is_symlink() and "settled=1" in run(a, "generation-status").stdout
     run(b, "reconcile-issues", fixture.OTHER)
     assert str(Path(b).parent.parent) in run(b, "generation-status").stdout
-    assert not first_root.is_symlink() and journal(fixture.REPO, 1).read_bytes() == attempt
-    assert logs("queued") == [first_argv]
+    assert not fetch_root.is_symlink() and journal(fixture.REPO, 1).read_bytes() == attempt
+    assert logs("queued") == [first_argv, fetch_argv]
 
     run(a, "schedule-initial", fixture.REPO)
-    _, argv = logs("queued")
+    _, _, argv = logs("queued")
     assert argv[:2] == [a, "_worker"] and argv != first_argv, argv
     [a_root] = gen.glob("root-*")
     assert os.readlink(a_root) == str(Path(a).parent.parent)
@@ -132,7 +168,7 @@ def test(root, a, b, poll):
                               env=os.environ | {"DELAY_FINALIZATION": "1"}) as worker:
             with gate.accept()[0] as waiting:
                 assert "generation busy" in run(b, "_poll", poll).stderr
-                assert a_root.is_symlink() and logs("queued") == [first_argv, argv]
+                assert a_root.is_symlink() and logs("queued") == [first_argv, fetch_argv, argv]
                 assert logs("prompt-snapshots") == ["immutable A"]
                 assert journal(fixture.REPO, 1).read_text().split()[:2] == ["2", "started"]
                 assert not journal(fixture.OTHER, 1).exists()
@@ -142,14 +178,14 @@ def test(root, a, b, poll):
     final = journal(fixture.REPO, 1).read_bytes()
     assert final.split()[:2] == [b"2", b"done"], final
     run(b, "_poll", poll)
-    _, _, next_argv = logs("queued")
+    _, _, _, next_argv = logs("queued")
     assert next_argv[:2] == [b, "_worker"] and fixture.OTHER in next_argv, next_argv
     assert not a_root.is_symlink()
     [b_root] = list(gen.glob("root-*"))
     assert os.readlink(b_root) == str(Path(b).parent.parent)
     run(*next_argv)
     assert logs("prompt-snapshots") == ["immutable A", "immutable B"]
-    assert logs("queued") == [first_argv, argv, next_argv]
+    assert logs("queued") == [first_argv, fetch_argv, argv, next_argv]
     assert journal(fixture.REPO, 1).read_bytes() == final
     assert journal(fixture.OTHER, 1).read_text().split()[:2] == ["1", "done"]
 
@@ -168,8 +204,9 @@ def test_ghron_hook(root, path, a, b, poll, hook_poll):
         issues={"1": fixture.issue(fixture.OTHER, 1, labels=["agent:ready"])}, prs=[]))
     (case.state / "enabled").unlink()
 
-    def run(*args, status=0):
-        proc = subprocess.run(args, capture_output=True, text=True, timeout=20, env=os.environ | {"QUEUE_ONLY": "1"})
+    def run(*args, status=0, **env):
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=20,
+                              env=os.environ | {"QUEUE_ONLY": "1"} | env)
         assert proc.returncode == status, (args, proc)
         return proc
 
@@ -250,11 +287,22 @@ def test_ghron_hook(root, path, a, b, poll, hook_poll):
     ghron_cycle(login="other-user")
     ghron_cycle(login="")  # gh API account lookup failed
     ghron_cycle(concurrent=True)
-    [argv] = case.logs("queued")
-    assert argv[:2] == [a, "_worker"] and argv[3:7] == ["run", "pr", fixture.REPO, "87"], argv
-    [root_link] = gen.glob("root-*")
-    assert os.readlink(root_link) == str(Path(a).parent.parent)
+    [first_argv] = case.logs("queued")
+    assert first_argv[:2] == [a, "_worker"] and first_argv[3:7] == ["run", "pr", fixture.REPO, "87"], first_argv
+    [first_root] = gen.glob("root-*")
+    assert os.readlink(first_root) == str(Path(a).parent.parent)
     assert "awaiting herdr handoff" in run(a, "_poll", hook_poll, status=1).stderr
+
+    run(*first_argv, status=1, FAIL_WORKER_SNAPSHOT="pr.graphql")
+    job = case.state / "jobs" / fixture.REPO / "pr-87"
+    assert case.logs("failed-snapshots") == ["pr.graphql"] and not case.logs("starts")
+    assert not list(job.glob("*.event"))
+    assert "pending=0 running=0 settled=1" in run(a, "generation-status").stdout
+    ghron_cycle()
+    _, argv = case.logs("queued")
+    assert argv[2] != first_argv[2] and argv[3:] == first_argv[3:]
+    assert not first_root.is_symlink()
+    [root_link] = gen.glob("root-*")
 
     with socket.socket(socket.AF_UNIX) as gate:
         gate.settimeout(15)
@@ -265,16 +313,16 @@ def test_ghron_hook(root, path, a, b, poll, hook_poll):
         with subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as worker:
             with gate.accept()[0] as waiting:
                 assert "generation busy" in run(b, "_poll", poll).stderr
-                assert root_link.is_symlink() and case.logs("queued") == [argv]
+                assert root_link.is_symlink() and case.logs("queued") == [first_argv, argv]
                 assert case.logs("prompt-snapshots") == ["immutable A"]
                 waiting.sendall(b"G")
             out, err = worker.communicate(timeout=20)
             assert worker.returncode == 0, (out, err)
-    [record] = (case.state / "jobs" / fixture.REPO / "pr-87").glob("*.event")
+    [record] = job.glob("*.event")
     result = record.read_bytes()
     assert result.split()[:3] == [b"1", b"done", b"result"], result
     ghron_cycle()
-    assert record.read_bytes() == result and case.logs("queued") == [argv]
+    assert record.read_bytes() == result and case.logs("queued") == [first_argv, argv]
     assert not root_link.is_symlink() and len(case.logs("starts")) == 1
     for boundary in ("unexpected-gh", "unexpected-git", "unexpected-pi"):
         assert not case.logs(boundary), (boundary, case.logs(boundary))

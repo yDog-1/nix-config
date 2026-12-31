@@ -15,6 +15,9 @@ import (
 func (e Engine) runInitial(ctx context.Context, n github.Number, role, id, dispatch string, parent github.Number) (code int) {
 	first, result := e.PlanInitial(ctx, n, parent)
 	if result != 0 {
+		// Planning is read-only: a failed first snapshot has not opened
+		// the job for writes, charged an attempt, or started Pi.
+		e.confirmExit()
 		return selectedExit(result)
 	}
 	if role != "" && (role != "issue" || id != n.String() || dispatch != first.Dispatch) {

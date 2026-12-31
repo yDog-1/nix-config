@@ -171,11 +171,12 @@ func managed(ctx context.Context, e controller.Engine, args []string) int {
 		}
 		return 0
 	}
+	permitted := func() bool { return e.Enabled() && ctx.Err() == nil }
 	e.SubmitWorker = func(key string, request []string, launch func(string) error) error {
-		if !e.Enabled() || ctx.Err() != nil {
+		if !permitted() {
 			return errors.New("dispatch stopped before worker admission")
 		}
-		err := d.Queue(key, request, launch)
+		err := d.Queue(key, request, permitted, launch)
 		if err != nil {
 			e.Log("worker handoff: %v", err)
 		}

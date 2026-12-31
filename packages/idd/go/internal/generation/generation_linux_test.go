@@ -17,6 +17,8 @@ const (
 
 var request = []string{"run", "issue", "yDog-1/widget", "5"}
 
+func permit() bool { return true }
+
 func deployments(t *testing.T) (Deployment, Deployment) {
 	t.Helper()
 	state := t.TempDir()
@@ -60,7 +62,7 @@ func TestHandoverAndRollback(t *testing.T) {
 		if err := d.Prepare(true); err != nil {
 			return err
 		}
-		return d.Queue(key, request, func(token string) error { *capture = token; starts++; return nil })
+		return d.Queue(key, request, permit, func(token string) error { *capture = token; starts++; return nil })
 	}
 	check(t, poll(a, "first", &aToken))
 	if err := poll(b, "second", &bToken); err == nil || !strings.Contains(err.Error(), "awaiting herdr") {
@@ -127,7 +129,7 @@ func TestAmbiguousAndIncompatibleState(t *testing.T) {
 			if scenario == "failed pin" {
 				a.Pin = func(string) error { return errors.New("pin interrupted") }
 			}
-			queueErr := a.Queue("key", request, func(id string) error {
+			queueErr := a.Queue("key", request, permit, func(id string) error {
 				token = id
 				if !a.pinned(token, rootA) {
 					t.Fatal("submission before pin")
@@ -169,7 +171,7 @@ func TestAmbiguousAndIncompatibleState(t *testing.T) {
 			if err := b.Prepare(true); err == nil || errors.Is(err, ErrBusy) {
 				t.Fatalf("unsafe adoption: %v", err)
 			}
-			if err := a.Queue("other", request, func(string) error { t.Fatal("ambiguous work was bypassed"); return nil }); err == nil {
+			if err := a.Queue("other", request, permit, func(string) error { t.Fatal("ambiguous work was bypassed"); return nil }); err == nil {
 				t.Fatal("ambiguous work allowed another admission")
 			}
 		})

@@ -113,6 +113,11 @@ func (s workerPRSnapshot) linkage() string {
 func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispatch string) (code int) {
 	first, selection := e.selectPR(ctx, number, "")
 	if selection != 0 {
+		if selection == 2 {
+			// Only read-only planning failed. No attempt or Pi start
+			// needs reconciliation, and no merged-PR cleanup ran.
+			e.confirmExit()
+		}
 		return selectedExit(selection)
 	}
 	if role != "" && (role != first.Role || id != first.ID.String() || dispatch != first.Dispatch) {

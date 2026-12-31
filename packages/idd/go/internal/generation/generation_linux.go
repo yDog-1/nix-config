@@ -277,13 +277,37 @@ func (d Deployment) Prepare(adopt bool) error {
 }
 
 // Queue persists an intent and pins the exact launcher closure before invoking
-// herdr. A crash or a failed submission never licenses a second submission.
-func (d Deployment) Queue(key string, args []string, submit func(string) error) error {
+// herdr. The dispatcher holds its dispatch slot throughout. Recheck permission
+// after pinning; a crash or an attempted submission never licenses a retry.
+func (d Deployment) Queue(key string, args []string, permitted func() bool, submit func(string) error) error {
 	token, err := d.reserve(key, args)
 	if err != nil {
 		return err
 	}
+	if !permitted() {
+		return d.cancelUnsubmitted(token)
+	}
 	return submit(token)
+}
+
+// Only Queue can settle an intent without a worker, and only when it knows
+// submit was never called. Preserve the receipt until ordinary reconciliation.
+func (d Deployment) cancelUnsubmitted(token string) error {
+	l, err := statedir.Lock(d.dir(), "lifecycle.lock")
+	if err != nil {
+		return err
+	}
+	defer l.Close()
+	prior, err := current(l)
+	if err != nil || prior != d.Root {
+		return errSchema
+	}
+	c, err := readClaim(l, token)
+	if err != nil || c.root != prior || c.phase != "pending" {
+		return errClaim
+	}
+	c.phase = "settled"
+	return l.Replace("claim-"+token, c.encode())
 }
 
 func (d Deployment) reserve(key string, args []string) (string, error) {
