@@ -12,6 +12,7 @@ import (
 
 	"idd/internal/command"
 	"idd/internal/github"
+	"idd/internal/workerprofile"
 )
 
 type Engine struct {
@@ -20,6 +21,7 @@ type Engine struct {
 	Stdout, Stderr                                  io.Writer
 	SubmitWorker                                    func(string, []string, func(string) error) error
 	ConfirmExit                                     func()
+	WorkerProfiles                                  workerprofile.Profiles // nil for standalone invocations
 }
 
 func (e Engine) Log(format string, args ...any) {

@@ -17,6 +17,7 @@ import (
 
 	"idd/internal/command"
 	"idd/internal/github"
+	"idd/internal/workerprofile"
 )
 
 type piWork struct {
@@ -101,6 +102,41 @@ const (
 	piAcknowledged
 )
 
+func (e Engine) piCommand(w piWork) (workerprofile.Command, error) {
+	if e.WorkerProfiles == nil {
+		pi, err := exec.LookPath("pi")
+		if err != nil {
+			return workerprofile.Command{}, err
+		}
+		pi, err = filepath.Abs(pi)
+		return workerprofile.Command{Executable: pi}, err
+	}
+	var role workerprofile.Role
+	switch {
+	case w.Kind == "issue" && w.Role == "issue":
+		role = workerprofile.Implementation
+	case w.Kind == "pr" && w.Role == "issue":
+		role = workerprofile.Repair
+	case w.Kind == "pr" && w.Role == "pr":
+		role = workerprofile.Review
+	}
+	if profile, ok := e.WorkerProfiles[role]; role != "" && ok {
+		return profile, nil
+	}
+	return workerprofile.Command{}, errors.New("missing managed worker role profile")
+}
+
+func (e Engine) piArgv(w piWork, sessions string, profile workerprofile.Command) []string {
+	rolePrompt, prompt := w.prompt(e.Repo)
+	session := strings.ReplaceAll(e.Repo, "/", "-") + "-" + w.Role + "-" + w.ID.String()
+	argv := []string{profile.Executable,
+		"-p", "--no-approve", "--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files",
+		"--session-dir", sessions, "--session-id", session, "--name", e.Repo + "/" + w.Role + "#" + w.ID.String(),
+		"--append-system-prompt", filepath.Join(e.Prompts, rolePrompt)}
+	argv = append(argv, profile.Options...)
+	return append(argv, "--", prompt)
+}
+
 // runPi uses the existing exec handshake and GNU timeout exit protocol. A
 // flock descriptor is close-on-exec; only the start notification pipe is
 // inherited by the helper, and the helper closes it on exec of Pi.
@@ -112,11 +148,7 @@ func (e Engine) runPi(ctx context.Context, w piWork, duration string, prReceipt 
 	if err := os.MkdirAll(sessions, 0700); err != nil {
 		return 1, piNotLaunched
 	}
-	pi, err := exec.LookPath("pi")
-	if err != nil {
-		return 127, piNotLaunched
-	}
-	pi, err = filepath.Abs(pi)
+	profile, err := e.piCommand(w)
 	if err != nil {
 		return 127, piNotLaunched
 	}
@@ -130,12 +162,8 @@ func (e Engine) runPi(ctx context.Context, w piWork, duration string, prReceipt 
 		return 1, piNotLaunched
 	}
 	defer ackReader.Close()
-	rolePrompt, prompt := w.prompt(e.Repo)
-	session := strings.ReplaceAll(e.Repo, "/", "-") + "-" + w.Role + "-" + w.ID.String()
-	cmd := command.Process(ctx, "timeout", "--kill-after=20s", "--", duration, "python3", filepath.Join(e.Runtime, "start-pi.py"), pi,
-		"-p", "--no-approve", "--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files",
-		"--session-dir", sessions, "--session-id", session, "--name", e.Repo+"/"+w.Role+"#"+w.ID.String(),
-		"--append-system-prompt", filepath.Join(e.Prompts, rolePrompt), "--", prompt)
+	argv := []string{"--kill-after=20s", "--", duration, "python3", filepath.Join(e.Runtime, "start-pi.py")}
+	cmd := command.Process(ctx, "timeout", append(argv, e.piArgv(w, sessions, profile)...)...)
 	cmd.Dir, cmd.ExtraFiles = w.Tree, []*os.File{ackWriter}
 	cmd.Stdout, cmd.Stderr = io.MultiWriter(lastLog, e.Stdout), e.Stderr
 	if !e.Enabled() {

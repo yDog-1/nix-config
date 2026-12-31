@@ -57,25 +57,65 @@ in {
     '';
 
   idd-generation = let
-    fixture = label: repos: legacy: let
+    mockPi = pkgs.writeShellScript "idd-fixture-pi" ''
+      exec "$MOCK_ROOT/bin/pi" "$@"
+    '';
+    brokenPi = pkgs.writeScript "idd-fixture-broken-pi" "#!/nonexistent-idd-fixture-interpreter\n";
+    mockSkill = pkgs.writeText "SKILL.md" "synthetic skill fixture";
+    mockExtension = pkgs.writeText "idd-fixture-extension.ts" "// synthetic extension fixture";
+    mkManifest = import ../packages/idd/managed-manifest.nix {inherit pkgs;};
+    defaultProfile = {
+      driver = "pi";
+      executable = "${mockPi}";
+      args = [];
+      skills = [];
+      extensions = [];
+    };
+    configFor = repos: profile: {
+      version = 1;
+      inherit repos;
+      profiles = {
+        implementation = profile;
+        repair = profile;
+        review = profile;
+        investigation = "status-only";
+      };
+    };
+    fixture = label: repos: legacy: profile: let
+      manifest = mkManifest (configFor repos profile);
       snapshot = pkgs.runCommand "idd-fixture-config-${label}" {} ''
         mkdir -p "$out/prompts"
         printf '%s\n' ${pkgs.lib.escapeShellArgs repos} > "$out/repos"
         printf 'immutable %s\n' ${label} > "$out/prompts/implement.md"
         cp "$out/prompts/implement.md" "$out/prompts/review.md"
+        cp ${manifest} "$out/managed.json"
       '';
     in
-      pkgs.writeShellScriptBin "issue-dev" ''
+      (pkgs.writeShellScriptBin "issue-dev" ''
         export ISSUE_DEV_LAUNCHER=${builtins.placeholder "out"}/bin/issue-dev
         export ISSUE_DEV_STATE="$XDG_STATE_HOME/issue-dev${pkgs.lib.optionalString (!legacy) "-managed"}"
         ${pkgs.lib.optionalString (!legacy) ''export ISSUE_DEV_LEGACY_STATE="$XDG_STATE_HOME/issue-dev"''}
         export ISSUE_DEV_CONFIG=${snapshot}
         export ISSUE_DEV_PROMPTS=${snapshot}/prompts
         exec ${pkgs.lib.getExe idd} _managed "$@"
-      '';
-    a = pkgs.lib.getExe (fixture "A" ["yDog-1/widget" "yDog-1/other"] false);
-    b = pkgs.lib.getExe (fixture "B" ["yDog-1/other"] false);
-    old = pkgs.lib.getExe (fixture "old" ["yDog-1/widget"] true);
+      '').overrideAttrs (old: {
+        checkPhase = old.checkPhase + ''ln -s ${snapshot} "$out/config"'';
+      });
+    aRepos = ["yDog-1/widget" "yDog-1/other"];
+    a = pkgs.lib.getExe (fixture "A" aRepos false defaultProfile);
+    bLauncher = fixture "B" ["yDog-1/other"] false (defaultProfile
+      // {
+        args = ["--model" "model with spaces; $(false)" "--thinking" "high"];
+        skills = ["${mockSkill}"];
+        extensions = ["${mockExtension}"];
+      });
+    b = pkgs.lib.getExe bLauncher;
+    bClosure = pkgs.closureInfo {rootPaths = [bLauncher];};
+    old = pkgs.lib.getExe (fixture "old" ["yDog-1/widget"] true defaultProfile);
+    invalid = pkgs.lib.getExe (fixture "A" aRepos false (defaultProfile // {args = ["--session-dir" "/tmp"];}));
+    broken = pkgs.lib.getExe (fixture "A" aRepos false (defaultProfile // {executable = "${brokenPi}";}));
+    rejectsContextless = override:
+      !(builtins.tryEval (mkManifest (configFor aRepos (defaultProfile // override))).drvPath).success;
     poll = pkgs.writeShellScript "idd-fixture-poll" ''
       exec ${b} schedule-initial yDog-1/other
     '';
@@ -109,13 +149,19 @@ in {
       fileset = pkgs.lib.fileset.unions [../tests/idd-generation.py ../tests/idd-golden.py ../tests/issue-dev-autopilot.py];
     };
   in
-    pkgs.runCommand "idd-generation-handover" {
-      inherit src;
-      nativeBuildInputs = [pkgs.bash pkgs.git pkgs.openssl pkgs.python3];
-    } ''
-      python3 -B "$src/idd-generation.py" ${a} ${b} ${poll} ${hookPoll} ${old}
-      touch "$out"
-    '';
+    assert rejectsContextless {executable = builtins.unsafeDiscardStringContext "${mockPi}";};
+    assert rejectsContextless {skills = [(builtins.unsafeDiscardStringContext "${mockSkill}")];};
+    assert rejectsContextless {extensions = [(builtins.unsafeDiscardStringContext "${mockExtension}")];};
+      pkgs.runCommand "idd-generation-handover" {
+        inherit src;
+        nativeBuildInputs = [pkgs.bash pkgs.git pkgs.openssl pkgs.python3];
+      } ''
+        grep -Fxq -- ${mockPi} ${bClosure}/store-paths
+        grep -Fxq -- ${mockSkill} ${bClosure}/store-paths
+        grep -Fxq -- ${mockExtension} ${bClosure}/store-paths
+        python3 -B "$src/idd-generation.py" ${a} ${b} ${poll} ${hookPoll} ${old} ${invalid} ${broken}
+        touch "$out"
+      '';
 
   issue-dev = let
     inherit (self.homeConfigurations.ydog-1) config;
@@ -123,7 +169,7 @@ in {
     package = self.packages.${system}.idd;
     configNames = builtins.filter (pkgs.lib.hasPrefix "issue-dev/") (builtins.attrNames configFile);
   in
-    assert configNames == ["issue-dev/prompts/implement.md" "issue-dev/prompts/review.md" "issue-dev/repos"];
+    assert configNames == ["issue-dev/managed.json" "issue-dev/prompts/implement.md" "issue-dev/prompts/review.md" "issue-dev/repos"];
     assert config.systemd.user.services.issue-dev-poll.Unit.ConditionPathExists == "${config.xdg.stateHome}/issue-dev-managed/enabled";
     assert config.systemd.user.services.issue-dev-project.Unit.ConditionPathExists == "${config.xdg.configHome}/issue-dev/project.json";
     assert config.systemd.user.services.issue-dev-project.Service.LoadCredential == "project-read-token:${config.xdg.configHome}/issue-dev/project-read-token";
@@ -132,9 +178,11 @@ in {
         nativeBuildInputs = [pkgs.python3];
       } ''
         GH_TOKEN= python3 - "${package}/share/issue-dev" "${configFile."ghron/config.toml".source}" "${configFile."issue-dev/repos".source}" <<'PY'
+        import json
         import shlex
         import subprocess
         import sys
+        import tempfile
         import tomllib
         from pathlib import Path
 
@@ -172,7 +220,19 @@ in {
         snapshot = Path(exports["ISSUE_DEV_CONFIG"])
         assert snapshot.parent == Path("/nix/store"), snapshot
         assert snapshot / "repos" == Path(sys.argv[3]), snapshot
+        assert Path(runner).parent.parent.joinpath("config").readlink() == snapshot, runner
+        managed = json.loads((snapshot / "managed.json").read_text())
+        assert managed["version"] == 1 and managed["repos"] == repos, managed
+        assert managed["profiles"]["investigation"] == "status-only", managed
         assert exports["ISSUE_DEV_PROMPTS"] == str(snapshot / "prompts"), runner
+        # Validate the installed snapshot with the real parser, but give the
+        # binary a disposable disabled state and no credentials or tool PATH.
+        with tempfile.TemporaryDirectory() as disabled:
+            env = {key: exports[key] for key in ("ISSUE_DEV_CONFIG", "ISSUE_DEV_PROMPTS", "ISSUE_DEV_LAUNCHER")}
+            env.update(ISSUE_DEV_STATE=disabled, HOME=disabled, PATH="")
+            validation = subprocess.run([package_exe, "_managed", "schedule-initial", repos[0]],
+                                        capture_output=True, text=True, env=env, timeout=10)
+            assert validation.returncode == 0 and not list(Path(disabled).iterdir()), validation
         for role in ("implement", "review"):
             prompt = snapshot / "prompts" / f"{role}.md"
             assert prompt.is_file() and not prompt.is_symlink(), prompt
