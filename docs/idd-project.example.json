@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "enabled": false,
+  "dry_run": true,
+  "project_owner": "yDog-1",
+  "project_id": "PROJECT_NODE_ID",
+  "repositories": [
+    "yDog-1/Kelpi",
+    "yDog-1/herdr-kt",
+    "yDog-1/ghron",
+    "yDog-1/nix-config"
+  ],
+  "include": [
+    "backlog",
+    "waiting",
+    "implementing",
+    "investigating",
+    "review_pending",
+    "repairing",
+    "blocked",
+    "completed",
+    "abandoned",
+    "unknown"
+  ],
+  "status_field_id": "STATUS_FIELD_NODE_ID",
+  "status_options": {
+    "backlog": "BACKLOG_OPTION_ID",
+    "waiting": "WAITING_OPTION_ID",
+    "implementing": "IMPLEMENTING_OPTION_ID",
+    "investigating": "INVESTIGATING_OPTION_ID",
+    "review_pending": "REVIEW_OPTION_ID",
+    "repairing": "REPAIR_OPTION_ID",
+    "blocked": "BLOCKED_OPTION_ID",
+    "completed": "COMPLETED_OPTION_ID",
+    "abandoned": "ABANDONED_OPTION_ID",
+    "unknown": "UNKNOWN_OPTION_ID"
+  },
+  "details_field_id": "DETAILS_FIELD_NODE_ID"
+}

@@ -125,6 +125,9 @@ in {
   in
     assert configNames == ["issue-dev/prompts/implement.md" "issue-dev/prompts/review.md" "issue-dev/repos"];
     assert config.systemd.user.services.issue-dev-poll.Unit.ConditionPathExists == "${config.xdg.stateHome}/issue-dev-managed/enabled";
+    assert config.systemd.user.services.issue-dev-project.Unit.ConditionPathExists == "${config.xdg.configHome}/issue-dev/project.json";
+    assert config.systemd.user.services.issue-dev-project.Service.LoadCredential == "project-read-token:${config.xdg.configHome}/issue-dev/project-read-token";
+    assert !(config.systemd.user.services.issue-dev-poll.Service ? LoadCredential);
       pkgs.runCommand "issue-dev-home-manager-integration" {
         nativeBuildInputs = [pkgs.python3];
       } ''
@@ -179,6 +182,8 @@ in {
         assert start[:3] == ["exec", runner, "_poll"] and len(start) == 4, start
         poll = Path(start[3]).read_text()
         assert f"--once --config {config_path}" in poll, poll
+        assert "project-sync" not in poll, poll
+        assert shlex.split("${pkgs.lib.head config.systemd.user.services.issue-dev-project.Service.ExecStart}") == [runner, "project-sync", "${config.xdg.configHome}/issue-dev/project.json"]
         for action in ("reconcile-issues", "schedule-initial", "reap", "schedule-investigations"):
             assert f'{runner} {action} "$repo"' in poll, poll
         for repo, pr in zip(repos, jobs, strict=True):
