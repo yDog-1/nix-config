@@ -19,23 +19,18 @@ func manifest(implement, repair, review string) string {
 	return fmt.Sprintf(`{"version":1,"repos":["yDog-1/widget"],"profiles":{"implementation":%s,"repair":%s,"review":%s,"investigation":"status-only"}}`, implement, repair, review)
 }
 
-func fixtureFiles(path string, executable bool) bool {
-	if executable {
-		return path == storeRoot+"/bin/pi" || path == storeRoot+"/bin/review-pi"
-	}
-	return path == storeRoot+"/SKILL.md" || path == storeRoot+"/extension.ts"
+func fixtureExecutable(path string) bool {
+	return path == storeRoot+"/bin/pi" || path == storeRoot+"/bin/review-pi"
 }
 
 func TestParseRoleProfiles(t *testing.T) {
 	repair := strings.Replace(defaultPi, `"args":[]`, `"args":["--model","name with spaces; $(false)","--thinking","high"]`, 1)
-	review := strings.NewReplacer("/bin/pi", "/bin/review-pi",
-		`"skills":[]`, `"skills":["`+storeRoot+`/SKILL.md"]`,
-		`"extensions":[]`, `"extensions":["`+storeRoot+`/extension.ts"]`).Replace(defaultPi)
-	got, err := parse([]byte(manifest(defaultPi, repair, review)), projection, fixtureFiles)
+	review := strings.Replace(defaultPi, "/bin/pi", "/bin/review-pi", 1)
+	got, err := parse([]byte(manifest(defaultPi, repair, review)), projection, fixtureExecutable)
 	want := Profiles{
 		Implementation: {Executable: storeRoot + "/bin/pi", Options: []string{}},
 		Repair:         {Executable: storeRoot + "/bin/pi", Options: []string{"--model", "name with spaces; $(false)", "--thinking", "high"}},
-		Review:         {Executable: storeRoot + "/bin/review-pi", Options: []string{"--skill", storeRoot + "/SKILL.md", "--extension", storeRoot + "/extension.ts"}},
+		Review:         {Executable: storeRoot + "/bin/review-pi", Options: []string{}},
 	}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("profiles = %#v, %v; want %#v", got, err, want)
@@ -66,16 +61,32 @@ func TestParseRejectsInvalidManifest(t *testing.T) {
 		{"NUL", `"args":[]`, `"args":["--model","foo\u0000bar"]`},
 		{"repeat flag", `"args":[]`, `"args":["--model","a","--model","b"]`},
 		{"bad thinking level", `"args":[]`, `"args":["--thinking","max"]`},
-		{"mutable skill", `"skills":[]`, `"skills":["./SKILL.md"]`},
-		{"non-path extension", `"extensions":[]`, `"extensions":["npm:example"]`},
+		{"null skills", `"skills":[]`, `"skills":null`},
+		{"non-array extensions", `"extensions":[]`, `"extensions":"npm:example"`},
 		{"trailing document", good, good + "{}"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			bad := strings.Replace(good, tt.old, tt.new, 1)
-			if got, err := parse([]byte(bad), projection, fixtureFiles); got != nil || err == nil {
+			if got, err := parse([]byte(bad), projection, fixtureExecutable); got != nil || err == nil {
 				t.Fatalf("accepted invalid configuration: %#v, %v", got, err)
 			}
 		})
+	}
+}
+
+func TestParseRejectsImmutableButUnapprovedResources(t *testing.T) {
+	for _, field := range []string{"skills", "extensions"} {
+		for i, role := range []Role{Implementation, Repair, Review} {
+			t.Run(string(role)+"/"+field, func(t *testing.T) {
+				profiles := []string{defaultPi, defaultPi, defaultPi}
+				key := fmt.Sprintf(`%q:`, field)
+				profiles[i] = strings.Replace(defaultPi, key+`[]`, key+fmt.Sprintf(`[%q]`, storeRoot+"/resource"), 1)
+				got, err := parse([]byte(manifest(profiles[0], profiles[1], profiles[2])), projection, fixtureExecutable)
+				if got != nil || err == nil || !strings.Contains(err.Error(), string(role)+" profile: "+field+": no managed Pi bundles are approved") {
+					t.Fatalf("unapproved resource: %#v, %v", got, err)
+				}
+			})
+		}
 	}
 }
 
