@@ -85,6 +85,58 @@ def install_mocks(root):
         exe.chmod(0o700)
 
 
+def test_enrolled_legacy(root, old, new, poll):
+    os.environ["ISSUE_DEV_BIN"] = old
+    legacy, _, _ = fixture.setup(root)
+    state = legacy.with_name("issue-dev-managed")
+    install_mocks(root)
+    env = os.environ | {"QUEUE_ONLY": "1"}
+    env.pop("ISSUE_DEV_LEGACY_STATE", None)
+
+    def run(exe, *args, status=0):
+        result = subprocess.run([exe, *args], capture_output=True, text=True, timeout=20, env=env)
+        assert result.returncode == status, (args, result)
+        return result
+
+    def snapshot(directory):
+        return {p.relative_to(directory): os.readlink(p) if p.is_symlink() else p.read_bytes() if p.is_file() else None
+                for p in directory.rglob("*")}
+
+    def blocked(*args):
+        result = run(new, *args, status=1)
+        assert f"legacy generation exists at {legacy / 'generation'}" in result.stderr, result
+        assert not result.stdout, result
+
+    enabled = legacy / "enabled"
+    enabled.unlink()
+    run(old, "enroll-generation")
+    enabled.touch()
+    fixture.write(fixture.model_file(fixture.REPO), dict(
+        issues={"1": fixture.issue(fixture.REPO, 1, labels=["agent:ready"])}, prs=[]))
+    run(old, "schedule-initial", fixture.REPO)
+    assert "pending=1 running=0 settled=0" in run(old, "generation-status").stdout
+    [queued] = (root / "queued").read_text().splitlines()
+    old_before = snapshot(legacy)
+    effects = {name: (root / name).read_bytes() for name in ("gh-argv", "queued")}
+
+    blocked("enroll-generation")
+    assert not state.exists(), state
+    state.mkdir()
+    (state / "enabled").touch()
+    new_before = snapshot(state)
+    blocked("generation-status")
+    blocked("_poll", poll)
+    blocked("schedule-initial", fixture.REPO)
+    blocked(*json.loads(queued)[1:])
+    export = root / "offline-copy"
+    export.mkdir(mode=0o700)
+    assert "journal missing" in run(new, "inspect-legacy-copy", export, fixture.REPO, "1").stdout
+    assert snapshot(legacy) == old_before
+    assert snapshot(state) == new_before
+    assert all((root / name).read_bytes() == value for name, value in effects.items())
+    assert not (root / "starts").exists() and not (root / "writes").exists()
+
+
 def test(root, a, b, poll):
     os.environ["ISSUE_DEV_BIN"] = a
     legacy, _, git = fixture.setup(root)
@@ -462,8 +514,11 @@ if __name__ == "__main__":
     if sys.argv[1] in {"gh", "git", "pi", "nix-store"}:
         mock(sys.argv[1], sys.argv[2:])
     else:
-        a, b, poll, hook_poll = sys.argv[1:]
+        a, b, poll, hook_poll, old = sys.argv[1:]
         path = os.environ["PATH"]
+        with tempfile.TemporaryDirectory(prefix="idd-enrolled-", dir="/tmp") as directory:
+            test_enrolled_legacy(Path(directory), old, a, poll)
+        os.environ["PATH"] = path
         with tempfile.TemporaryDirectory(prefix="idd-gen-", dir="/tmp") as directory:
             test(Path(directory), a, b, poll)
         with tempfile.TemporaryDirectory(prefix="idd-failed-review-", dir="/tmp") as directory:

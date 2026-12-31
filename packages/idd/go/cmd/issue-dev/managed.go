@@ -86,6 +86,18 @@ func managed(ctx context.Context, e controller.Engine, args []string) int {
 	if action == "inspect-legacy-copy" {
 		return inspectLegacyCopy(e.Stdout, e.Stderr, args[1:])
 	}
+	if legacy := os.Getenv("ISSUE_DEV_LEGACY_STATE"); legacy != "" {
+		path := generation.Dir(legacy)
+		_, err := os.Lstat(path)
+		switch {
+		case err == nil:
+			e.Log("legacy generation exists at %s; preserve both state directories and use a compatible launcher for the enrolled deployment", path)
+			return 1
+		case !errors.Is(err, os.ErrNotExist):
+			e.Log("cannot check legacy generation at %s: %v; resolve access before using managed state", path, err)
+			return 1
+		}
+	}
 	if action == "generation-status" {
 		return generationStatus(e, args[1:])
 	}
