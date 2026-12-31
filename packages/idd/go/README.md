@@ -17,6 +17,81 @@ left untouched and does not authorize a merge. If you encounter one, keep it
 in place and verify the PR's state on GitHub before deciding how to proceed;
 do not delete it to retry an uncertain merge.
 
+## Verified normal-session completion
+
+Go can recognize that an issue with a stopped IDD initial attempt was completed
+by a separate session. This path does not admit a managed PR, resume the old
+worker, mark the journal `complete` or abandoned, or authorize dispatch.
+
+Go requires GitHub to show that the issue is closed as completed and that the
+PR named by the latest closure is an owner-authored PR from the same repository.
+The PR must have merged into the default branch and be linked to that exact
+issue for closure. The closure timeline and the linked and managed-branch PR
+inventories must be complete and consistent. Go also checks for competing
+work, live or unverified workers, and unsettled local handoffs or receipts.
+
+As a historical example, a read-only GitHub query for
+[issue #104](https://github.com/yDog-1/nix-config/issues/104) returned a latest
+`ClosedEvent` with [PR #114](https://github.com/yDog-1/nix-config/pull/114) as the
+closer. The issue's `closedByPullRequestsReferences(includeClosedPrs: true)`
+included PR #114, and the PR's `closingIssuesReferences` listed issue #104.
+The plain cross-reference from PR #114 had `willCloseTarget: false`. A plain
+cross-reference or a mention in the PR text does not prove closure. The GitHub
+query establishes historical closure, not settlement on the host.
+
+### Journal compatibility
+
+Go adds an `initial-normal-completion` record beside the initial journal under
+the existing repository, issue, and related PR locks. The record binds the
+GitHub evidence to a digest of the exact old journal bytes. Go leaves the
+journal, lock files, worktree, and historical receipts in place. Repeating
+reconciliation with the same evidence does not rewrite the record.
+
+Go checks the record against the current journal, GitHub evidence, and local
+settlement before treating the reservation as settled. Missing, incomplete,
+or conflicting evidence leaves the reservation in place. Check the controller
+log for the reported blocker. Do not delete or edit the journal or the evidence
+record to clear a blocker. The old Bash controller ignores
+`initial-normal-completion`. On rollback, ordinary scheduling still sees the
+old reservation. Bash retains its original explicit-retry rules and does not
+verify normal-session completion.
+
+### Validate a future authorized host activation without dispatching #105
+
+Use the offline checks below for implementation work. Do not activate Home
+Manager or run `issue-dev` against real host state as part of that work.
+
+1. After the change is merged and the keeper explicitly authorizes host
+   activation and reconciliation, have the keeper pause `issue-dev-poll.timer`
+   before activation. Wait for any running `issue-dev-poll.service` to finish.
+   Confirm that polling stays paused after activation. The poll runs
+   `schedule-initial` immediately after `reconcile-issues`, even if
+   reconciliation fails.
+2. Record the journal bytes and inventory the worktree and receipts for #104.
+   Find the journal under `jobs/yDog-1/nix-config/issue-104` in the IDD state
+   directory. Record the baseline job files and worker activity for #105 without
+   invoking the scheduler.
+3. Only within the authorized maintenance window, run
+   `issue-dev reconcile-issues yDog-1/nix-config` with the activated Go runner.
+   This command is not a dry run and is not scoped to #104. It runs the
+   repository's existing issue reconciliation, which can publish status or act
+   on authorized retries. It may also reconcile PR receipts. If those effects
+   are outside the authorization, stop before running it.
+4. Check for the `verified normal-session completion by PR #114` log and the
+   `initial-normal-completion` record for #104. Confirm that the record matches
+   the saved journal bytes and that the historical journal, worktree, and
+   receipts remain intact. If the controller defers reconciliation, keep the
+   reservation and report the blocker. A zero exit status alone does not prove
+   that reconciliation ran or that #104 settled.
+5. Compare the job files and worker activity for #105 against the baseline.
+   Do not run `schedule-initial` to test the slot. The offline
+   `TestNormalCompletionReleasesQueuedReservation` test checks that #105 no
+   longer sees #104 as a blocker after verified settlement, without dispatching
+   a worker. Keep polling paused until the keeper separately authorizes
+   scheduling.
+
+## Offline checks
+
 Run these checks without activating Home Manager:
 
 ```sh

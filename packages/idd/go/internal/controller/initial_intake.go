@@ -443,8 +443,15 @@ func (e Engine) InitialSlot(ctx context.Context, candidate, held github.Number, 
 
 func (e Engine) initialSlotItem(ctx context.Context, candidate, item github.Number, job, session string, hasJob, explicit bool) (github.Number, int) {
 	if hasJob {
-		_, err := os.Lstat(filepath.Join(job, "initial-abandoned"))
+		normal, err := initialExists(filepath.Join(job, journal.NormalCompletionName))
+		if err != nil {
+			return 0, 2
+		}
+		_, err = os.Lstat(filepath.Join(job, "initial-abandoned"))
 		if err == nil {
+			if normal {
+				return 0, 2
+			}
 			abandoned, err := e.InitialAbandonment(ctx, item)
 			if err != nil || !abandoned {
 				return 0, 2
@@ -479,6 +486,13 @@ func (e Engine) initialSlotItem(ctx context.Context, candidate, item github.Numb
 			if record.State == journal.Complete || item == candidate {
 				return 0, 0
 			}
+			if normal {
+				if err := e.confirmNormalCompletion(ctx, item, job); err != nil {
+					e.Log("%s Issue #%s: normal-session completion unverifiable: %v", e.Repo, item, err)
+					return item, 1
+				}
+				return 0, 0
+			}
 			if explicit && record.State == journal.Blocked && record.ClosedPRs == nil && record.Retry == journal.Ordinary && (record.Reason == journal.NoAssociatedPR || record.Reason == journal.PRClosed) && record.Nonce != "" {
 				_, err := root.Lstat("initial-start")
 				if errors.Is(err, os.ErrNotExist) {
@@ -489,10 +503,15 @@ func (e Engine) initialSlotItem(ctx context.Context, candidate, item github.Numb
 					var fresh struct {
 						Owned          *bool  `json:"owned"`
 						HasPR          *bool  `json:"hasPR"`
+						Open           *bool  `json:"open"`
+						StateReason    string `json:"stateReason"`
 						Implementation string `json:"implementation"`
 					}
-					if json.Unmarshal([]byte(raw), &fresh) != nil || fresh.Owned == nil || fresh.HasPR == nil {
+					if json.Unmarshal([]byte(raw), &fresh) != nil || fresh.Owned == nil || fresh.HasPR == nil || fresh.Open == nil {
 						return 0, 2
+					}
+					if !*fresh.Open && fresh.StateReason == "COMPLETED" {
+						return item, 1
 					}
 					if *fresh.Owned && !*fresh.HasPR && (fresh.Implementation == "none" || fresh.Implementation == "closed") {
 						return 0, 0
@@ -503,7 +522,7 @@ func (e Engine) initialSlotItem(ctx context.Context, candidate, item github.Numb
 			}
 			return item, 1
 		}
-		if !errors.Is(err, os.ErrNotExist) {
+		if !errors.Is(err, os.ErrNotExist) || normal {
 			return 0, 2
 		}
 	}

@@ -46,7 +46,7 @@ func (e Engine) ReconcileInitial(ctx context.Context) int {
 			continue
 		}
 		if err := e.reconcileOneInitial(ctx, n); err != nil {
-			e.Log("%s Issue #%s: GitHub retry reconciliation deferred", e.Repo, n)
+			e.Log("%s Issue #%s: reconciliation deferred: %v", e.Repo, n, err)
 			failed = 1
 		}
 	}
@@ -78,7 +78,14 @@ func (e Engine) reconcileOneInitial(ctx context.Context, n github.Number) error 
 	if err != nil {
 		return err
 	}
+	normal, err := initialExists(filepath.Join(dir, journal.NormalCompletionName))
+	if err != nil {
+		return err
+	}
 	if abandoned {
+		if normal {
+			return errors.New("conflicting abandonment and normal completion records")
+		}
 		return e.PublishAbandoned(ctx, n, job)
 	}
 	rec, err := job.ReadInitial()
@@ -90,6 +97,9 @@ func (e Engine) reconcileOneInitial(ctx context.Context, n github.Number) error 
 	if r.State != journal.Complete {
 		_, s, snapshotErr := e.initialSnapshot(ctx, n)
 		if snapshotErr != nil {
+			if normal {
+				return fmt.Errorf("normal-session completion: %w", snapshotErr)
+			}
 			if r.State != journal.Blocked {
 				if r.Attempts > 0 {
 					if err := e.publishStatus(ctx, n, "initial", "**自動初回実装: GitHubで実行結果の確認待ち**", "", statusCreate, "", false); err != nil {
@@ -104,6 +114,13 @@ func (e Engine) reconcileOneInitial(ctx context.Context, n github.Number) error 
 		} else {
 			if !*s.Owned {
 				return errors.New("issue owner not verified")
+			}
+			if !*s.Open && s.StateReason != nil && *s.StateReason == "COMPLETED" &&
+				(s.Implementation == "none" || s.Implementation == "closed") {
+				if err := e.reconcileNormalCompletion(ctx, n, job); err != nil {
+					return fmt.Errorf("normal-session completion: %w", err)
+				}
+				return nil
 			}
 			if !*s.Open && (s.Implementation == "closed" || (s.StateReason != nil && *s.StateReason == "NOT_PLANNED")) {
 				if s.StateReason != nil && *s.StateReason == "NOT_PLANNED" {
