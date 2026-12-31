@@ -298,8 +298,9 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 		return code
 	}
 	if code != 0 {
-		if code < 124 && p.Role == "issue" {
-			if write("started", "exited") != nil {
+		if code < 124 {
+			// Review retries use the existing attempt record. Repair admission also requires an exit phase.
+			if p.Role == "issue" && write("started", "exited") != nil {
 				return 1
 			}
 			e.confirmExit(ctx)

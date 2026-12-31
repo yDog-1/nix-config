@@ -221,7 +221,7 @@ def test(root, a, b, poll):
     assert journal(fixture.OTHER, 1).read_text().split()[:2] == ["1", "done"]
 
 
-def test_ghron_hook(root, path, a, b, poll, hook_poll):
+def test_ghron_hook(root, path, a, b, poll, hook_poll, failed_review=False):
     spec = importlib.util.spec_from_file_location("golden", Path(__file__).with_name("idd-golden.py"))
     golden = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(golden)
@@ -234,6 +234,8 @@ def test_ghron_hook(root, path, a, b, poll, hook_poll):
     fixture.write(fixture.model_file(fixture.OTHER), dict(
         issues={"1": fixture.issue(fixture.OTHER, 1, labels=["agent:ready"])}, prs=[]))
     (case.state / "enabled").unlink()
+    if failed_review:
+        (case.state / "merge-enabled").touch()
 
     def run(*args, status=0, **env):
         proc = subprocess.run(args, capture_output=True, text=True, timeout=20,
@@ -323,6 +325,35 @@ def test_ghron_hook(root, path, a, b, poll, hook_poll):
     [first_root] = gen.glob("root-*")
     assert os.readlink(first_root) == str(Path(a).parent.parent)
     assert "awaiting herdr handoff" in run(a, "_poll", hook_poll, status=1).stderr
+
+    if failed_review:
+        job = case.state / "jobs" / fixture.REPO / "pr-87"
+        run(*first_argv, status=1, PI_EXIT="1",
+            PI_RESULT=f"REVIEW-RESULT {case.head} NO-FINDINGS\nMERGE {case.head}")
+        [record] = job.glob("*.event")
+        first_attempt = record.read_bytes()
+        assert len(case.logs("starts")) == 1
+        assert not (job / "review-result.pending").exists()
+        assert not list(job.glob("*.merge")) and not case.logs("merge-requests")
+        assert not any("review-result:" in str(write) or "APPROVE" in str(write)
+                       for write in case.logs("writes"))
+        status = run(a, "generation-status").stdout
+        assert "pending=0 running=0 settled=1" in status, status
+        assert first_attempt.split()[:4] == [b"1", b"started", b"pi", case.head.encode()], first_attempt
+        ghron_cycle()
+        queued = case.logs("queued")
+        assert len(queued) == 2
+        retry = queued[-1]
+        assert retry[2] != first_argv[2] and retry[3:] == first_argv[3:]
+        assert record.read_bytes() == first_attempt
+        run(*retry, PI_RESULT=f"REVIEW-RESULT {case.head} NO-FINDINGS")
+        result = record.read_bytes()
+        assert result.split()[:3] == [b"2", b"done", b"result"], result
+        assert len(case.logs("starts")) == 2
+        assert "pending=0 running=0 settled=1" in run(a, "generation-status").stdout
+        ghron_cycle()
+        assert case.logs("queued") == queued and record.read_bytes() == result
+        return
 
     run(*first_argv, status=1, FAIL_WORKER_SNAPSHOT="pr.graphql")
     job = case.state / "jobs" / fixture.REPO / "pr-87"
@@ -414,5 +445,7 @@ if __name__ == "__main__":
         path = os.environ["PATH"]
         with tempfile.TemporaryDirectory(prefix="idd-gen-", dir="/tmp") as directory:
             test(Path(directory), a, b, poll)
+        with tempfile.TemporaryDirectory(prefix="idd-failed-review-", dir="/tmp") as directory:
+            test_ghron_hook(Path(directory), path, a, b, poll, hook_poll, failed_review=True)
         with tempfile.TemporaryDirectory(prefix="idd-ghron-", dir="/tmp") as directory:
             test_ghron_hook(Path(directory), path, a, b, poll, hook_poll)
