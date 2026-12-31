@@ -41,6 +41,7 @@ def mock(tool, args):
     elif tool == "pi":
         prompt = Path(args[args.index("--append-system-prompt") + 1])
         fixture.log("prompt-snapshots", prompt.read_text().strip())
+        fixture.log("pi-argv", args)
         try:
             fixture.mock(tool, args)
         finally:
@@ -137,7 +138,7 @@ def test_enrolled_legacy(root, old, new, poll):
     assert not (root / "starts").exists() and not (root / "writes").exists()
 
 
-def test(root, a, b, poll):
+def test(root, a, b, poll, invalid):
     os.environ["ISSUE_DEV_BIN"] = a
     legacy, _, git = fixture.setup(root)
     state = legacy.with_name("issue-dev-managed")
@@ -180,6 +181,9 @@ def test(root, a, b, poll):
     run(a, "enroll-generation")
     run(a, "_poll", poll)
     run(a, "schedule-initial", fixture.REPO)
+    for mode in ("_poll", "schedule-initial"):
+        target = poll if mode == "_poll" else fixture.REPO
+        assert "unsupported profile argument" in run(invalid, mode, target, status=1).stderr
     assert set(state.iterdir()) == {gen}
     assert "pending=0 running=0 settled=0" in run(a, "generation-status").stdout
     for effect in ("gh-argv", "queued", "starts", "writes"):
@@ -188,6 +192,9 @@ def test(root, a, b, poll):
     worktrees = subprocess.check_output(["git", "-C", clone, "worktree", "list", "--porcelain"], text=True)
     assert f"worktree {tree}" in worktrees.splitlines(), worktrees
     enabled.touch()
+    assert "unsupported profile argument" in run(invalid, "schedule-initial", fixture.REPO, status=1).stderr
+    assert not logs("gh-argv") and not logs("queued")
+    assert str(Path(a).parent.parent) in run(a, "generation-status").stdout
     # Stop automation while the mock nix-store command is still registering
     # the root. The intent must settle without even calling synthetic herdr.
     with socket.socket(socket.AF_UNIX) as gate:
@@ -264,6 +271,7 @@ def test(root, a, b, poll):
     assert "awaiting herdr handoff" in run(b, "_poll", poll, status=1).stderr
     (live / "repos").unlink()
     (live / "implement.md").write_text("mutable activation config: never use")
+    (live / "managed.json").write_text("mutable activation config: never use")
     with socket.socket(socket.AF_UNIX) as gate:
         gate.settimeout(15)
         gate.bind(str(root / "gate"))
@@ -289,12 +297,18 @@ def test(root, a, b, poll):
     assert os.readlink(b_root) == str(Path(b).parent.parent)
     run(*next_argv)
     assert logs("prompt-snapshots") == ["immutable A", "immutable B"]
+    old_args, new_args = logs("pi-argv")
+    isolation = ["-p", "--no-approve", "--no-extensions", "--no-mcp", "--no-skills",
+                 "--no-prompt-templates", "--no-themes", "--no-context-files"]
+    for args, options in ((old_args, []), (new_args, ["--model", "model with spaces; $(false)", "--thinking", "high"])):
+        assert args[:8] == isolation and args[-2] == "--", args
+        assert args[16:-2] == options and args[-1].startswith("Work on yDog-1/"), args
     assert logs("queued") == [*queued, next_argv]
     assert journal(fixture.REPO, 1).read_bytes() == final
     assert journal(fixture.OTHER, 1).read_text().split()[:2] == ["1", "done"]
 
 
-def test_ghron_hook(root, path, a, b, poll, hook_poll, failed_review=False):
+def test_ghron_hook(root, path, a, b, poll, hook_poll, broken, failed_review=False):
     spec = importlib.util.spec_from_file_location("golden", Path(__file__).with_name("idd-golden.py"))
     golden = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(golden)
@@ -467,16 +481,14 @@ def test_ghron_hook(root, path, a, b, poll, hook_poll, failed_review=False):
     assert record.read_bytes() == attempt
     assert "pending=0 running=0 settled=1" in run(a, "generation-status").stdout
     enabled.touch()
-    ghron_cycle()
+    # Same prompts and repositories as A; changing just the configured Pi
+    # executable creates a separate generation with its own immutable root.
+    run(broken, "detect", "pr", fixture.REPO, "87", ISSUE_DEV_BIN=broken)
     failed_exec_argv = case.logs("queued")[-1]
-    pi = root / "bin/pi"
-    pi_script = pi.read_bytes()
-    try:
-        pi.write_text(f"#!{root / 'missing-interpreter'}\n")
-        result = run(*failed_exec_argv, status=127)
-        assert "could not start Pi" in result.stdout + result.stderr, result
-    finally:
-        pi.write_bytes(pi_script)
+    assert failed_exec_argv[:2] == [broken, "_worker"], failed_exec_argv
+    assert str(Path(broken).parent.parent) in run(a, "generation-status").stdout
+    result = run(*failed_exec_argv, status=127)
+    assert "could not start Pi" in result.stdout + result.stderr, result
     assert not case.logs("starts") and case.logs("writes") == writes
     assert record.read_bytes().split()[:3] == [b"2", b"started", b"prepare"]
     assert "pending=0 running=0 settled=1" in run(a, "generation-status").stdout
@@ -514,14 +526,14 @@ if __name__ == "__main__":
     if sys.argv[1] in {"gh", "git", "pi", "nix-store"}:
         mock(sys.argv[1], sys.argv[2:])
     else:
-        a, b, poll, hook_poll, old = sys.argv[1:]
+        a, b, poll, hook_poll, old, invalid, broken = sys.argv[1:]
         path = os.environ["PATH"]
         with tempfile.TemporaryDirectory(prefix="idd-enrolled-", dir="/tmp") as directory:
             test_enrolled_legacy(Path(directory), old, a, poll)
         os.environ["PATH"] = path
         with tempfile.TemporaryDirectory(prefix="idd-gen-", dir="/tmp") as directory:
-            test(Path(directory), a, b, poll)
+            test(Path(directory), a, b, poll, invalid)
         with tempfile.TemporaryDirectory(prefix="idd-failed-review-", dir="/tmp") as directory:
-            test_ghron_hook(Path(directory), path, a, b, poll, hook_poll, failed_review=True)
+            test_ghron_hook(Path(directory), path, a, b, poll, hook_poll, broken, failed_review=True)
         with tempfile.TemporaryDirectory(prefix="idd-ghron-", dir="/tmp") as directory:
-            test_ghron_hook(Path(directory), path, a, b, poll, hook_poll)
+            test_ghron_hook(Path(directory), path, a, b, poll, hook_poll, broken)

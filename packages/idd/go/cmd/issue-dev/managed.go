@@ -15,6 +15,7 @@ import (
 	"idd/internal/generation"
 	"idd/internal/github"
 	"idd/internal/statedir"
+	"idd/internal/workerprofile"
 )
 
 func generationStatus(e controller.Engine, args []string) int {
@@ -113,6 +114,12 @@ func managed(ctx context.Context, e controller.Engine, args []string) int {
 		e.Log("invalid immutable generation launcher or configuration")
 		return 1
 	}
+	profiles, err := workerprofile.Load(root, e.Config)
+	if err != nil {
+		e.Log("invalid managed worker configuration: %v", err)
+		return 1
+	}
+	e.WorkerProfiles = profiles
 	d := generation.Deployment{State: e.State, Root: root, Pin: func(path string) error {
 		pin, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
