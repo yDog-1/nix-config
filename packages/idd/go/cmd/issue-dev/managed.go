@@ -86,6 +86,13 @@ func managed(ctx context.Context, e controller.Engine, args []string) int {
 	if action == "inspect-legacy-copy" {
 		return inspectLegacyCopy(e.Stdout, e.Stderr, args[1:])
 	}
+	if action == "project-sync" {
+		if !immutableConfig(e) || !filepath.IsAbs(e.State) {
+			e.Log("project-sync: invalid managed configuration")
+			return 1
+		}
+		return projectSync(ctx, e, args[1:])
+	}
 	if legacy := os.Getenv("ISSUE_DEV_LEGACY_STATE"); legacy != "" {
 		path := generation.Dir(legacy)
 		_, err := os.Lstat(path)

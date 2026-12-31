@@ -8,6 +8,8 @@
 }: let
   ghron = inputs.ghron.packages.${pkgs.stdenv.hostPlatform.system}.ghron;
   stateDir = "${config.xdg.stateHome}/issue-dev-managed";
+  projectConfig = "${config.xdg.configHome}/issue-dev/project.json";
+  projectCredential = "${config.xdg.configHome}/issue-dev/project-token";
   repos = [
     "yDog-1/kelpi"
     "yDog-1/herdr-kt"
@@ -106,27 +108,59 @@ in {
     "issue-dev/prompts/review.md".source = "${snapshot}/prompts/review.md";
   };
 
-  systemd.user.services.issue-dev-poll = {
-    Unit = {
-      Description = "Detect Issue-driven Pi work with ghron";
-      ConditionPathExists = "${stateDir}/enabled";
-    };
-    Service = {
-      Type = "oneshot";
-      # The oneshot owns only the poll. Herdr launches workers outside
-      # this service; ordinary timer/service replacement never owns them.
-      ExecStart = poll;
-      TimeoutStartSec = "4min";
-      UMask = "0077";
-    };
-  };
+  systemd.user = {
+    services = {
+      issue-dev-poll = {
+        Unit = {
+          Description = "Detect Issue-driven Pi work with ghron";
+          ConditionPathExists = "${stateDir}/enabled";
+        };
+        Service = {
+          Type = "oneshot";
+          # The oneshot owns only the poll. Herdr launches workers outside
+          # this service; ordinary timer/service replacement never owns them.
+          ExecStart = poll;
+          TimeoutStartSec = "4min";
+          UMask = "0077";
+        };
+      };
 
-  systemd.user.timers.issue-dev-poll = {
-    Unit.Description = "Check GitHub for Issue-driven Pi work every five minutes";
-    Timer = {
-      OnStartupSec = "1min";
-      OnUnitInactiveSec = "5min";
+      # Separate schedule, credentials, and exit status: a board outage cannot
+      # change any dispatch gate or consume the execution poll's time budget.
+      issue-dev-project = {
+        Unit = {
+          Description = "Reconcile the optional idd ProjectV2 read model";
+          ConditionPathExists = projectConfig;
+        };
+        Service = {
+          Type = "oneshot";
+          ExecStart = "${lib.getExe runner} project-sync ${lib.escapeShellArg projectConfig}";
+          LoadCredential = "project-token:${projectCredential}";
+          UnsetEnvironment = "IDD_PROJECT_TOKEN_FILE";
+          TimeoutStartSec = "4min";
+          UMask = "0077";
+        };
+      };
     };
-    Install.WantedBy = ["timers.target"];
+
+    timers = {
+      issue-dev-project = {
+        Unit.Description = "Refresh the optional idd ProjectV2 read model";
+        Timer = {
+          OnStartupSec = "2min";
+          OnUnitInactiveSec = "5min";
+        };
+        Install.WantedBy = ["timers.target"];
+      };
+
+      issue-dev-poll = {
+        Unit.Description = "Check GitHub for Issue-driven Pi work every five minutes";
+        Timer = {
+          OnStartupSec = "1min";
+          OnUnitInactiveSec = "5min";
+        };
+        Install.WantedBy = ["timers.target"];
+      };
+    };
   };
 }
