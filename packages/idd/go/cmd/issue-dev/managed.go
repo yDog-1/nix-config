@@ -83,6 +83,9 @@ func managed(ctx context.Context, e controller.Engine, args []string) int {
 		return 2
 	}
 	action := args[0]
+	if action == "inspect-legacy-copy" {
+		return inspectLegacyCopy(e.Stdout, e.Stderr, args[1:])
+	}
 	if action == "generation-status" {
 		return generationStatus(e, args[1:])
 	}

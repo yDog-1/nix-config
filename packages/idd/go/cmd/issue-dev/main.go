@@ -34,6 +34,9 @@ func allowlisted(config, repo string) bool {
 }
 
 func run(ctx context.Context, args []string) int {
+	if len(args) > 0 && args[0] == "inspect-legacy-copy" {
+		return inspectLegacyCopy(os.Stdout, os.Stderr, args[1:])
+	}
 	home := os.Getenv("HOME")
 	config := setting("ISSUE_DEV_CONFIG", filepath.Join(setting("XDG_CONFIG_HOME", home+"/.config"), "issue-dev"))
 	e := controller.Engine{
