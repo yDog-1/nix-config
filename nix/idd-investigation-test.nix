@@ -43,6 +43,52 @@
     check ${fixtures}/worker.test TestWorkerResourceLimits
     ${pkgs.lib.getExe pkgs.python3} ${../tests/idd-verification-cli.py} ${pkgs.lib.getExe idd} issue
     ${pkgs.lib.getExe pkgs.python3} ${../tests/idd-verification-cli.py} ${pkgs.lib.getExe idd} pr
+
+    ${pkgs.lib.getExe pkgs.python3} -I - "$IDD_TEST_WORKER" <<'PY'
+    from pathlib import Path
+    import subprocess
+    import sys
+    import time
+
+    limit_bytes = 1 << 30
+    limit_kib = limit_bytes // 1024
+    with subprocess.Popen(
+        [sys.argv[1]],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd="/",
+        env={"GOMAXPROCS": "1", "GOMEMLIMIT": "32MiB"},
+    ) as worker:
+        try:
+            proc = Path(f"/proc/{worker.pid}")
+            expected_limits = [str(limit_bytes)] * 2
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                if worker.poll() is not None:
+                    _, stderr = worker.communicate(timeout=15)
+                    raise AssertionError(f"Worker exited before setting RLIMIT_AS: {worker.returncode}, {stderr!r}")
+                limits = (proc / "limits").read_text().splitlines()
+                actual_limits = next(line.split()[3:5] for line in limits if line.startswith("Max address space"))
+                if actual_limits == expected_limits:
+                    break
+                time.sleep(0.01)
+            else:
+                raise AssertionError("Worker did not set both RLIMIT_AS limits to 1 GiB before the deadline")
+
+            status = (proc / "status").read_text().splitlines()
+            peak_kib = next(int(line.split()[1]) for line in status if line.startswith("VmPeak:"))
+            measurement = f"Packaged worker VmPeak: {peak_kib:,} KiB; RLIMIT_AS: {limit_kib:,} KiB"
+            assert peak_kib <= limit_kib, measurement
+
+            stdout, stderr = worker.communicate(b"startup probe", timeout=15)
+            assert worker.returncode == 0, (worker.returncode, stderr.decode(errors="replace"))
+            assert stdout == b"synthetic model: startup probe", stdout
+            print(measurement)
+        finally:
+            if worker.poll() is None:
+                worker.kill()
+    PY
   '';
 in
   pkgs.testers.runNixOSTest {
