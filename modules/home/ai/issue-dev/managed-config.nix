@@ -3,9 +3,8 @@
 {
   pi,
   pstackExtension,
+  enablePstackRouting,
 }: let
-  # Leave off until the owner separately confirms an implementation-only rollout.
-  enablePstackRouting = false;
   defaultPi = {
     driver = "pi";
     executable = pi;

@@ -38,7 +38,9 @@ The Nix bundle is checked with the Pi 1.11.0 executable behind the managed wrapp
 
 The matched task was to update a two-file limit validator and its caller. With the same task, role prompt, synthetic provider and canned patch, both profiles passed the same checks for an unchanged default, valid input, and invalid input with a diagnostic. Only the selected profile added explicit caller/callee and regression-check guidance. This measures prompt selection and rubric parity, not model behavior. Missed checks, review findings and repair passes for model-generated changes were not measured. Less rework is a hypothesis, not a result.
 
-`enablePstackRouting` in `modules/home/ai/issue-dev/managed-config.nix` ships `false`. Actual opt-in requires separate owner confirmation; start with implementation only, merge disabled, and a disposable target through normal generation handover. Do not install upstream pstack on the host. To roll back, stop fresh dispatch, settle old jobs, then adopt a compatible generation with the switch off. Preserve journals, sessions and GC roots until normal handover reconciles them. No rollout or live provider validation was performed.
+The Home Manager integration check runs the installed launcher against both an isolated default-off snapshot and an opt-in snapshot. It also checks rejection of missing or mismatched approval links, without dispatching work.
+
+`enablePstackRouting` in `modules/home/ai/issue-dev/default.nix` ships `false`. Actual opt-in requires separate owner confirmation; start with implementation only, merge disabled, and a disposable target through normal generation handover. Do not install upstream pstack on the host. To roll back, stop fresh dispatch, settle old jobs, then adopt a compatible generation with the switch off. Preserve journals, sessions and GC roots until normal handover reconciles them. No rollout or live provider validation was performed.
 
 ## Reservation diagnosis (#149)
 
