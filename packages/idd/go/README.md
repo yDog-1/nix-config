@@ -362,6 +362,13 @@ Nothing here
 changes the source, pushes a branch, opens a PR, dispatches CI, satisfies a
 required check, lifts a hold, or changes review or merge authorization.
 
+The `investigation-isolation` CI job logs `TestPackagedVerificationCLI/issue`
+and `TestPackagedVerificationCLI/pr` at the tested revision. Both cases use the
+packaged `issue-dev verify-evidence`, a synthetic Git repository, and mock
+GitHub in the offline guest. They verify that delivery succeeds only after a
+separate read finds the report, even when the POST response is lost, and that a
+repeat invocation leaves the durable receipt unchanged.
+
 ## Offline checks
 
 Run these checks without activating Home Manager:

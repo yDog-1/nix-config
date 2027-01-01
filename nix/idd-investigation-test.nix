@@ -35,6 +35,8 @@
     check ${fixtures}/controller.test TestIsolatedPRInvestigationReportDelivery
     check ${fixtures}/controller.test TestIsolatedVerificationDelivery
     check ${fixtures}/worker.test TestWorkerResourceLimits
+    ${pkgs.lib.getExe pkgs.python3} ${../tests/idd-verification-cli.py} ${pkgs.lib.getExe idd} issue
+    ${pkgs.lib.getExe pkgs.python3} ${../tests/idd-verification-cli.py} ${pkgs.lib.getExe idd} pr
   '';
 in
   pkgs.testers.runNixOSTest {
