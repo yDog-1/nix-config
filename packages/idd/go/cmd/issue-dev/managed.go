@@ -146,13 +146,18 @@ func managed(ctx context.Context, e controller.Engine, args []string) int {
 		if len(args) != 2 || !generation.StorePath(args[1]) || os.Getenv(generation.PollFD) != "" {
 			return 2
 		}
+	case "verify-evidence":
+		if os.Getenv(generation.PollFD) != "" {
+			e.Log("verify-evidence is a manual action, not a poll hook")
+			return 1
+		}
 	case "retry-issue", "detect", "detect-issue", "detect-pr", "reconcile-issues", "reap", "schedule-initial", "schedule-investigations":
 	default:
 		e.Log("use the generation launcher to poll or dispatch; workers require an admitted request")
 		return 2
 	}
 	if !e.Enabled() {
-		if action == "retry-issue" {
+		if action == "retry-issue" || action == "verify-evidence" {
 			return runAction(ctx, e, args)
 		}
 		return 0
@@ -160,10 +165,22 @@ func managed(ctx context.Context, e controller.Engine, args []string) int {
 	inherited := os.Getenv(generation.PollFD) != ""
 	file, closeLock, err := d.Dispatch(inherited)
 	if err != nil {
+		if action == "verify-evidence" && errors.Is(err, generation.ErrBusy) {
+			e.Log("verification deferred: another managed action is active")
+			return 1
+		}
 		return generationExit(e, err)
 	}
 	defer closeLock()
 	os.Unsetenv(generation.PollFD)
+	if action == "verify-evidence" {
+		// Verification shares deployment serialization, not worker claims,
+		// generation adoption, or the implementation reservation.
+		if err := d.RequireCurrent(); err != nil {
+			return generationExit(e, err)
+		}
+		return runAction(ctx, e, args)
+	}
 	if action != "_poll" {
 		// Poll hooks share the poll's flock, not each other's action slot.
 		// Serialize mutations even if a poll engine invokes hooks in parallel.

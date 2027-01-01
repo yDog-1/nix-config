@@ -49,7 +49,7 @@ func deliverPRInvestigationReport(ctx context.Context, api PRInvestigationReport
 			return reportIdentity{ID: r.PRID, canPost: count < github.PRInvestigationCommentLimit}, nil
 		},
 		prefix:      reportMarkerPrefix + "-pr:" + r.Head,
-		prHead:      r.Head,
+		revision:    r.Head,
 		fingerprint: eventDigest(string(encoded)),
 		body: renderProjectionReport(fmt.Sprintf("PR #%s · HEAD `%s` · base `%s` · scope `%s` · request `%s`",
 			r.Number, r.Head, r.Base, r.Scope, r.RequestID), pin, investigator.ProjectionReport(snapshot)),

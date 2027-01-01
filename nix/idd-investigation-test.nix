@@ -14,7 +14,7 @@
   '';
   test = pkgs.writeShellScript "test-idd-investigation" ''
     set -euo pipefail
-    export PATH=${pkgs.lib.makeBinPath [pkgs.bash pkgs.coreutils pkgs.gnugrep]}
+    export PATH=${pkgs.lib.makeBinPath [pkgs.bash pkgs.coreutils pkgs.git pkgs.gnugrep]}
     export IDD_TEST_BWRAP=${pkgs.lib.getExe pkgs.bubblewrap}
     export IDD_TEST_WORKER=${idd}/libexec/idd-investigator-worker
     export IDD_TEST_PROBE=${fixtures}/probe
@@ -33,7 +33,10 @@
     check ${fixtures}/controller.test TestAdmittedIsolatedInvestigation
     check ${fixtures}/controller.test TestIsolatedInvestigationReportDelivery
     check ${fixtures}/controller.test TestIsolatedPRInvestigationReportDelivery
+    check ${fixtures}/controller.test TestIsolatedVerificationDelivery
     check ${fixtures}/worker.test TestWorkerResourceLimits
+    ${pkgs.lib.getExe pkgs.python3} ${../tests/idd-verification-cli.py} ${pkgs.lib.getExe idd} issue
+    ${pkgs.lib.getExe pkgs.python3} ${../tests/idd-verification-cli.py} ${pkgs.lib.getExe idd} pr
   '';
 in
   pkgs.testers.runNixOSTest {

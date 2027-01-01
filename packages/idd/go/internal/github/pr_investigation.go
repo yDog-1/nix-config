@@ -88,6 +88,10 @@ func (c Client) VerifyPRInvestigation(ctx context.Context, r PRInvestigationRequ
 }
 
 func verifyPRInvestigation(r PRInvestigationRequest, raw string) (int, error) {
+	return verifyPRRequest(r, raw, r.comment())
+}
+
+func verifyPRRequest(r PRInvestigationRequest, raw, command string) (int, error) {
 	var response struct {
 		Errors json.RawMessage
 		Data   struct {
@@ -110,14 +114,8 @@ func verifyPRInvestigation(r PRInvestigationRequest, raw string) (int, error) {
 			}
 		}
 	}
-	if json.Unmarshal([]byte(raw), &response) != nil {
+	if json.Unmarshal([]byte(raw), &response) != nil || !noGraphQLErrors(response.Errors) {
 		return 0, errPRInvestigation
-	}
-	if len(response.Errors) != 0 {
-		var errs []json.RawMessage
-		if json.Unmarshal(response.Errors, &errs) != nil || errs == nil || len(errs) != 0 {
-			return 0, errPRInvestigation
-		}
 	}
 	repo := response.Data.Repository
 	p, owner, viewer := repo.PullRequest, repo.Owner, response.Data.Viewer
@@ -125,21 +123,32 @@ func verifyPRInvestigation(r PRInvestigationRequest, raw string) (int, error) {
 		owner.Login != "yDog-1" || viewer.Login != owner.Login || viewer.ID != owner.ID || p.Author != owner ||
 		p.Number != r.Number || p.ID != r.PRID || p.State != "OPEN" || p.IsCrossRepository == nil || *p.IsCrossRepository ||
 		p.HeadRepository != repo.completionRepoKey || p.HeadRefOID != r.Head || p.BaseRefName != r.BaseRef ||
-		p.BaseRefOID != r.Base || repo.DefaultBranchRef.Name != r.BaseRef || repo.DefaultBranchRef.Target.OID != r.Base ||
-		!p.Comments.complete() || len(p.Comments.Nodes) > PRInvestigationCommentLimit {
+		p.BaseRefOID != r.Base || repo.DefaultBranchRef.Name != r.BaseRef || repo.DefaultBranchRef.Target.OID != r.Base {
+		return 0, errPRInvestigation
+	}
+	return verifyOriginalRequest(p.Comments, owner, r.RequestID, command)
+}
+
+func noGraphQLErrors(raw json.RawMessage) bool {
+	var errs []json.RawMessage
+	return len(raw) == 0 || (json.Unmarshal(raw, &errs) == nil && errs != nil && len(errs) == 0)
+}
+
+func verifyOriginalRequest(comments completionConnection[prInvestigationComment], owner completionActor, requestID, command string) (int, error) {
+	if !comments.complete() || len(comments.Nodes) > PRInvestigationCommentLimit {
 		return 0, errPRInvestigation
 	}
 	seen := make(map[string]bool)
-	command, found := r.comment(), false
-	for _, comment := range p.Comments.Nodes {
+	found := false
+	for _, comment := range comments.Nodes {
 		if !investigationNodeID.MatchString(comment.ID) || comment.Body == nil || seen[comment.ID] {
 			return 0, errPRInvestigation
 		}
 		seen[comment.ID] = true
-		if comment.ID != r.RequestID && (comment.Author != owner || *comment.Body != command) {
+		if comment.ID != requestID && (comment.Author != owner || *comment.Body != command) {
 			continue
 		}
-		if comment.ID != r.RequestID || comment.Author != owner || *comment.Body != command || comment.CreatedAt.IsZero() ||
+		if comment.ID != requestID || comment.Author != owner || *comment.Body != command || comment.CreatedAt.IsZero() ||
 			comment.IsMinimized == nil || *comment.IsMinimized || comment.IncludesCreatedEdit == nil || *comment.IncludesCreatedEdit ||
 			string(comment.LastEditedAt) != "null" {
 			return 0, errPRInvestigation
@@ -149,5 +158,5 @@ func verifyPRInvestigation(r PRInvestigationRequest, raw string) (int, error) {
 	if !found {
 		return 0, errPRInvestigation
 	}
-	return len(p.Comments.Nodes), nil
+	return len(comments.Nodes), nil
 }
