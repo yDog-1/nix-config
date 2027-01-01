@@ -142,8 +142,8 @@ packaged static worker and synthetic fixtures as a non-root user in a disposable
 Linux guest without a network interface. Its build log identifies the revision
 and records each required test: controller admission and snapshot identity,
 denied access and bounded output, cancellation during namespace setup with
-observed cleanup, hard resource limits, and one validated report from the packaged
-worker to a mocked GitHub Issue. Missing or skipped tests fail the
+observed cleanup, hard resource limits, and validated reports from the packaged worker to a
+mocked GitHub Issue and PR. Missing or skipped tests fail the
 VM check. To reproduce from a clean checkout of the same revision:
 
 ```sh
@@ -200,6 +200,56 @@ For an unresolved delivery:
 3. A missing comment, timeout, or lost HTTP response is not proof of absence. If
    the result still cannot be verified, leave it unresolved and escalate to the
    owner. Do not delete receipts, synthesize success, or resend by hand.
+
+## Synthetic PR investigation intake
+
+On an existing PR, post this exact single-line conversation comment as `yDog-1`
+(no Markdown wrapper, extra lines, or edit):
+
+```text
+/agent investigate-pr OWNER/REPO #PR HEAD_SHA BASE_SHA synthetic-projection-v1
+```
+
+`OWNER/REPO` must match the approved spelling, `#PR` is the decimal PR number
+(e.g. `#81`), and both SHAs are full lowercase 40-digit commit IDs. The only
+scope is the first-line predicate on the approved synthetic projection, not a
+checkout or an arbitrary instruction. No comments other than the exact
+request are interpreted as investigation commands.
+
+Posting a comment is not enough. An explicit trusted caller must use
+`controller.DeliverPRInvestigationReport` with an enabled synthetic report
+configuration, repository allowlist, and independent pins for the PR number
+and GitHub node ID, request comment node ID, HEAD, default base ref and commit,
+scope, and projection bytes (via the existing approval digest). In this entry
+point, `Approval.Issue` carries the PR number for the shared executor; it does
+not select a linked Issue. The PR must be open, owner-authored, and same-repository,
+with the current default branch as its base. Its base OID and the live default
+branch tip must both equal the pin. A bounded GitHub read verifies the authenticated
+owner and the original, unedited, visible owner comment on that PR. A duplicate
+matching owner request, mismatched identity, or incomplete reply (including a
+conversation over 100 comments) blocks admission. Issue intake is unchanged.
+
+The PR path shares the isolated worker, canonical report validation, and durable
+POST/receipt handling. It uses a separate PR journal per HEAD under
+`STATE/investigation-reports/`, with a lock shared by all HEADs of the PR. The
+journal binds the exact authorization and projection. A same-HEAD repeat does
+not rerun or repost, and a new comment or base alone cannot replace that HEAD's
+journal. A changed HEAD needs a new request and approval; it never replays or
+settles the previous HEAD's intent. A conflicting or missing delivery receipt
+never authorizes automatic reposting. Use the same recovery rules as for Issues,
+with the original, still-current PR request and journal. If the target changed
+and delivery cannot be reconciled, leave the old intent unresolved.
+
+The controller rechecks admission before launch, before the single comment POST,
+and when reading back the receipt. Launch and POST require fewer than 100
+conversation comments so the report itself fits in the bounded read. Read-only
+admission and reconciliation still accept a complete page of 100 comments,
+including a report that filled the last slot. GitHub does not make the comment
+POST conditional on HEAD or comment count: a concurrent revision change or a
+conversation growing beyond the read limit can still leave delivery uncertain.
+The fixed report names the approved PR, HEAD, base, scope, and request. There
+is no new scheduler, live provider, CLI, implementation, repair, review,
+merge, or status-change path.
 
 ## Offline checks
 
