@@ -95,6 +95,60 @@ Manager or run `issue-dev` against real host state as part of that work.
    a worker. Keep polling paused until the keeper separately authorizes
    scheduling.
 
+## Synthetic investigation executor
+
+The Go executor is opt-in through the internal `controller.ExecuteInvestigation`
+entry point. No scheduler, CLI, service, or model provider calls it. The existing
+`schedule-investigations` path continues to report `sandbox-unavailable`; it
+never falls back to Pi or reserves an implementation slot.
+
+The trusted caller must supply a repository allowlist, a separate backend and
+model selection, and out-of-band approval for one repository, Issue, full source
+commit ID, and SHA-256 digest of the exact snapshot bytes. The executor hashes a
+single bounded byte projection supplied by the caller. It does not fetch a commit,
+read a checkout, unpack an archive, or establish the provenance of the projection;
+the approver is responsible for verifying the projection against that commit.
+Admission uses the existing owner, open Issue, label, associated-PR and dependency
+checks and re-reads the Issue before launch. GitHub metadata stays in the controller.
+
+The only supported adapter, `synthetic-echo-v1`, is compiled into the static
+`libexec/idd-investigator-worker`. It treats bytes as data and returns a bounded
+echo; there is no tool or provider interface exposed to the input. Each run has
+its own namespaces and random investigation job ID. The sandbox sees only its
+read-only executable, a minimal runtime environment, and the approved bytes on
+stdin. It gets no checkout, writable mount, `/proc`, tools, credentials, other
+job state, or controller authentication. Stderr is discarded. Network namespace
+isolation and seccomp deny socket creation and `io_uring`. The worker is limited
+to 64 KiB of input, 4 KiB of output, one CPU second, 1 GiB of virtual address space,
+16 file descriptors and 16 Go threads. The launcher also enforces a two-second
+wall deadline and cancels the dedicated launch process group, including during
+Bubblewrap setup. The sandbox cannot leave that group; Bubblewrap also uses
+parent-death and PID namespace cleanup. Partial output is discarded on failure.
+
+This requires non-root x86-64 Linux with Bubblewrap, unprivileged user namespaces,
+PID/network/IPC/UTS/cgroup and mount namespaces, nested user namespace disabling,
+and seccomp. Both executable paths must be absolute and come from a trusted,
+immutable deployment (e.g. the Nix store). Unsupported configuration fails
+closed. The boundary shares the Linux kernel; it is not a VM and is not designed
+to run user-supplied native code or plugins. Real snapshot acquisition, aggregate
+scheduling limits, result validation, journaling and delivery are not enabled.
+Any real model/provider path needs a separately approved design, credentials
+and network policy that do not reuse the controller's authority.
+
+The ordinary Go suite does not exercise kernel isolation. The separate
+`investigation-isolation` PR job checks out the exact PR head and runs the
+packaged static worker and synthetic fixtures as a non-root user in a disposable
+Linux guest without a network interface. Its build log identifies the revision
+and records each required test: controller admission and snapshot identity,
+denied access and bounded output, cancellation during namespace setup with
+observed cleanup, and hard resource limits. Missing or skipped tests fail the
+VM check. To reproduce from a clean checkout of the same revision:
+
+```sh
+result=$(nix build --no-link --print-out-paths .#lib.iddInvestigationCheck)
+nix log "$result"
+```
+
 ## Offline checks
 
 Run these checks without activating Home Manager:

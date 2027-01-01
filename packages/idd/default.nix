@@ -21,7 +21,11 @@ buildGoModule {
     IDD_TEST_RUNTIME=${./runtime} go test ./...
     runHook postCheck
   '';
+  postBuild = ''
+    CGO_ENABLED=0 go build -trimpath -o idd-investigator-worker ./cmd/idd-investigator-worker
+  '';
   postInstall = ''
+    install -Dm755 idd-investigator-worker "$out/libexec/idd-investigator-worker"
     data="$out/share/issue-dev"
     mkdir -p "$data"
     cp --no-preserve=mode ${./runtime}/*.graphql \

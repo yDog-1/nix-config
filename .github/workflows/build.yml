@@ -21,6 +21,28 @@ jobs:
       ref: ${{ github.sha }}
       push-cache: false
 
+  investigation-isolation:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+
+      - name: Test the exact PR head in a disposable Linux guest
+        env:
+          EXPECTED_REVISION: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
+          printf 'Testing PR head %s\n' "$EXPECTED_REVISION"
+          result=$(nix build --accept-flake-config --no-link --print-build-logs --print-out-paths .#lib.iddInvestigationCheck)
+          nix log "$result"
+
   push:
     if: github.event_name == 'push'
     uses: ./.github/workflows/check.yml

@@ -52,7 +52,7 @@ systemctl --user stop issue-dev-poll.timer issue-dev-poll.service
 
 許可済みリポジトリで、`yDog-1` 本人が作成したOpen Issueに `agent:investigate` を付けると、調査専用の事前確認を行います。たとえば「設定がどこで決まるか、既定ブランチを読んで選択肢を比較する」は調査です。「設定を変更し、テストを追加してPRを出す」は別の実装Issueにし、`agent:ready` を付けます。`agent:investigate` は実装、PR作成、マージの許可ではありません。`agent:ready` や `agent:autopilot` と併用すると新規着手を停止します。親から子への実装承認も、`agent:investigate` の付いたIssueを実装対象にしません。既存PRの処理は変わりません。
 
-現時点のPiはホスト上のSOPS管理のOpenRouter認証情報を使います。調査用の隔離環境とモデル経路は未実装のため、対応PRがなく前提Issueが完了していても、`sandbox-unavailable` と表示して停止します。Pi、worktree、調査結果、実装予約は作成せず、Issueもクローズしません。状態は同じIssueの調査専用コメント1件で示し、変更がなければ再投稿しません。
+現時点のPiはホスト上のSOPS管理のOpenRouter認証情報を使います。定期実行から利用できる調査環境と実モデル経路は有効になっていないため、対応PRがなく前提Issueが完了していても、`sandbox-unavailable` と表示して停止します。Pi、worktree、調査結果、実装予約は作成せず、Issueもクローズしません。状態は同じIssueの調査専用コメント1件で示し、変更がなければ再投稿しません。
 
 調査の事前確認は1巡回・1リポジトリにつき約24秒、最大8候補・書き込み1試行に制限し、次の巡回では前回確認した番号の次から確認します。状態コメントの作成結果を確認できない場合、`schedule-investigations` は非ゼロで終了し、サービスログに配信を確認できていない旨を記録します。後続の巡回で同じIssueの既存コメントを照合します。作成済みのコメントが見つかれば引き継ぎますが、見つからなくても自動再送はしません。停止操作によりPOSTを呼ぶ前に中止したことが確実な場合は、再開後に通常どおり作成できます。
 
@@ -60,7 +60,7 @@ systemctl --user stop issue-dev-poll.timer issue-dev-poll.service
 2. 元のリクエストでコメントが作成されなかったと別の根拠で確認できた場合に限り、`yDog-1` として同じIssueに仮の状態コメントを1件作成し、本文の最終行に `<!-- issue-dev:status:investigation -->` を置きます。コメントが見当たらないだけでは未作成の証拠にはなりません。不明なままなら追加投稿せず、ローカルの記録も削除・編集しません。
 3. 対象Issueが引き続き調査の事前確認対象なら、次の巡回で既存コメントを更新します。これは状態通知の復旧であり、調査の起動・完了ではありません。
 
-[PR #108](https://github.com/yDog-1/nix-config/pull/108) はこの事前確認のみを追加し、調査機能の完成を意味しません。残りはGo版（[#105](https://github.com/yDog-1/nix-config/issues/105)、[#106](https://github.com/yDog-1/nix-config/issues/106) の後）で進めます。[#109](https://github.com/yDog-1/nix-config/issues/109) では、コミットを固定した読み取り専用スナップショットと、ホスト・認証・外部書き込みから隔離されたモデル経路を用意し、時間・CPU・メモリ・入出力の制限を合成データで検証します。[#110](https://github.com/yDog-1/nix-config/issues/110) では、別の調査実行記録と結果検証を実装します。コントローラが対象コミット、根拠付きの事実、不確実性、選択肢、次の手順を含むサイズ制限付きの報告を検証し、同じIssueへの配信を確認した場合だけ完了にします。終了コードだけでは完了とせず、生ログやホスト情報は報告しません。報告から実装を自動で起動せず、Issueのクローズは人が行います。
+[PR #108](https://github.com/yDog-1/nix-config/pull/108) はこの事前確認のみを追加し、調査機能の完成を意味しません。Go版の [#109](https://github.com/yDog-1/nix-config/issues/109) は、コミットと内容を固定したスナップショットを、[隔離実行環境](../packages/idd/go/README.md#synthetic-investigation-executor)で合成モデルに渡します。この実行経路はテスト用で、定期実行やPiには接続しません。[#110](https://github.com/yDog-1/nix-config/issues/110) では、別の調査実行記録と結果検証を実装します。コントローラが対象コミット、根拠付きの事実、不確実性、選択肢、次の手順を含むサイズ制限付きの報告を検証し、同じIssueへの配信を確認した場合だけ完了にします。終了コードだけでは完了とせず、生ログやホスト情報は報告しません。報告から実装を自動で起動せず、Issueのクローズは人が行います。
 
 ### 親Issueから子Issueを1件ずつ着手する（オプトイン）
 

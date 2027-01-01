@@ -31,6 +31,8 @@ func New(repo, runtime, state, config string) (Client, error) {
 	return Client{repo: repo, runtime: runtime, state: state, config: config}, nil
 }
 
+func (c Client) Repository() string { return c.repo }
+
 type Number int64
 
 func (n Number) Valid() bool    { return 1 <= n && n <= 9999999999 }
