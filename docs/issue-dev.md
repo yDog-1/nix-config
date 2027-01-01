@@ -247,7 +247,7 @@ Home Managerを使わず運用する場合は、`idd`が提供する`issue-dev`�
 
 実行する3つのプロファイルには `driver = "pi"`、`executable`、`args`、`skills`、`extensions` がすべて必要です。既定は従来と同じ Pi ラッパーで、3つのリストは空です。変更例は `repair = defaultPi // { args = [ "--thinking" "high" ]; };` です。`args` は `--provider`、`--model`、`--thinking` と値の組で、それぞれ1回まで指定できます。`--thinking` の値は `off`、`minimal`、`low`、`medium`、`high`、`xhigh` です。空の値や `-` で始まる値は受け付けません。各要素を一つの引数として渡し、シェル展開は行いません。セッション、プロンプト、実行モード、停止・結果記録などの必須入力は変更できません。
 
-`executable` は Pi の CLI 契約を守る実行可能ファイルで、シンボリックリンクではない絶対 Nix ストアパスを指定します。`skills` と `extensions` は空のままにしてください。現在承認済みの管理用バンドルはなく、Nix ストアに固定されたファイルでも、空でない指定はディスパッチ前に拒否します。自動探索は従来どおり無効です。通常の Pi 設定は変更しません。候補ごとの制約と再検証の条件は [managed Pi resource assessment](idd-pi-resources.md) を参照してください。
+`executable` は Pi の CLI 契約を守る実行可能ファイルで、シンボリックリンクではない絶対 Nix ストアパスを指定します。`skills` と `extensions` は既定で空です。[`default.nix`](../modules/home/ai/issue-dev/default.nix) の `enablePstackRouting` は初回実装専用のローカルなルーティングフックを選択する既定オフの設定で、実際の有効化にはオーナーの別途承認が必要です。これ以外の空でないリソース指定は Nix ストア上のファイルでもディスパッチ前に拒否します。自動探索は従来どおり無効です。通常の Pi 設定は変更しません。候補ごとの制約と再検証の条件は [managed Pi resource assessment](idd-pi-resources.md) を参照してください。
 
 `nix build --no-link .#checks.x86_64-linux.issue-dev` で適用前に検証できます。未知のバージョンや項目、欠けた項目、未対応の引数、不正なパスは管理ディスパッチを拒否します。設定を修正して再ビルドしてください。
 

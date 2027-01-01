@@ -168,10 +168,33 @@ in {
       touch "$out"
     '';
 
+  idd-pstack-routing = import ../packages/idd/pstack-routing.nix {
+    inherit pkgs;
+    pi = pkgs.llm-agents.pi;
+  };
+
   issue-dev = let
     inherit (self.homeConfigurations.ydog-1) config;
     inherit (config.xdg) configFile;
     package = self.packages.${system}.idd;
+    launcherFor = args:
+      import ../modules/home/ai/issue-dev/launcher.nix ({
+          inherit pkgs;
+          issueDevPackage = package;
+          piPackage = config.programs.pi-coding-agent.package;
+          stateDir = "${builtins.placeholder "out"}/fixture-state";
+          legacyStateDir = "${builtins.placeholder "out"}/fixture-legacy";
+        }
+        // args);
+    disabled = launcherFor {};
+    selected = launcherFor {enablePstackRouting = true;};
+    corrupt = command:
+      selected.mkRunner (selected.snapshot.overrideAttrs (old: {
+        buildCommand = old.buildCommand + "\n" + command;
+      }));
+    missingHook = corrupt ''rm "$out/pstack-routing.mjs"'';
+    wrongHook = corrupt ''ln -sfn ${pkgs.writeText "wrong-routing.mjs" "// not the selected hook"} "$out/pstack-routing.mjs"'';
+    wrongPi = corrupt ''ln -sfn ${pkgs.lib.getExe pkgs.llm-agents.pi} "$out/pstack-pi"'';
     configNames = builtins.filter (pkgs.lib.hasPrefix "issue-dev/") (builtins.attrNames configFile);
   in
     assert configNames == ["issue-dev/managed.json" "issue-dev/prompts/implement.md" "issue-dev/prompts/review.md" "issue-dev/repos"];
@@ -229,6 +252,27 @@ in {
         managed = json.loads((snapshot / "managed.json").read_text())
         assert managed["version"] == 1 and managed["repos"] == repos, managed
         assert managed["profiles"]["investigation"] == "status-only", managed
+
+        # Check the configured resources without requiring the owner setting
+        # to stay off forever. Exercise both modes independently below.
+        approved_hook = Path("${selected.pstackExtension}")
+        approved_pi = Path("${selected.pi}")
+
+        def check_resources(snapshot, profiles, enabled):
+            for role in ("implementation", "repair", "review"):
+                profile = profiles[role]
+                expected = [str(approved_hook)] if enabled and role == "implementation" else []
+                assert profile["skills"] == [] and profile["extensions"] == expected, profile
+            hook_link, pi_link = (snapshot / name for name in ("pstack-routing.mjs", "pstack-pi"))
+            if enabled:
+                assert hook_link.readlink() == approved_hook and approved_hook.is_file(), hook_link
+                assert pi_link.readlink() == approved_pi, pi_link
+                assert profiles["implementation"]["executable"] == str(approved_pi), profiles
+            else:
+                assert not hook_link.is_symlink() and not pi_link.is_symlink(), snapshot
+
+        profiles = managed["profiles"]
+        check_resources(snapshot, profiles, bool(profiles["implementation"]["extensions"]))
         assert exports["ISSUE_DEV_PROMPTS"] == str(snapshot / "prompts"), runner
         # Validate the installed snapshot with the real parser, but give the
         # binary a disposable disabled state and no credentials or tool PATH.
@@ -238,6 +282,31 @@ in {
             validation = subprocess.run([package_exe, "_managed", "schedule-initial", repos[0]],
                                         capture_output=True, text=True, env=env, timeout=10)
             assert validation.returncode == 0 and not list(Path(disabled).iterdir()), validation
+        # Launch the same packaged wrapper with synthetic disabled state. It
+        # parses the snapshot before checking enabled and never reaches GitHub or Pi.
+        for exe, enabled, rejected in (
+            ("${pkgs.lib.getExe disabled.runner}", False, False),
+            ("${pkgs.lib.getExe selected.runner}", True, False),
+            ("${pkgs.lib.getExe missingHook}", True, True),
+            ("${pkgs.lib.getExe wrongHook}", True, True),
+            ("${pkgs.lib.getExe wrongPi}", True, True),
+        ):
+            root = Path(exe).parent.parent
+            fixture = (root / "config").readlink()
+            fixture_profiles = json.loads((fixture / "managed.json").read_text())["profiles"]
+            if not rejected:
+                check_resources(fixture, fixture_profiles, enabled)
+            with tempfile.TemporaryDirectory() as home:
+                validation = subprocess.run([exe, "schedule-initial", repos[0]],
+                                            capture_output=True, text=True, env={"HOME": home, "PATH": ""}, timeout=10)
+                assert not validation.stdout and not list(Path(home).iterdir()), validation
+            assert not (root / "fixture-state").exists(), root
+            if rejected:
+                assert validation.returncode == 1, validation
+                assert "implementation profile: extensions: no managed Pi bundles are approved" in validation.stderr, validation
+            else:
+                assert validation.returncode == 0 and not validation.stderr, validation
+
         for role in ("implement", "review"):
             prompt = snapshot / "prompts" / f"{role}.md"
             assert prompt.is_file() and not prompt.is_symlink(), prompt

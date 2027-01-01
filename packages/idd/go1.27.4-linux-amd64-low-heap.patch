@@ -1,0 +1,107 @@
+--- a/src/runtime/malloc.go
++++ b/src/runtime/malloc.go
+@@ -149,23 +149,21 @@
+ 	//   plan9            | 4KB        | 3
+ 	_NumStackOrders = 4 - goarch.PtrSize/4*goos.IsWindows - 1*goos.IsPlan9
+ 
+-	// heapAddrBits is the number of bits in a heap address. On
+-	// amd64, addresses are sign-extended beyond heapAddrBits. On
+-	// other arches, they are zero-extended.
++	// linuxAMD64LowHeap is 1 where the heap uses only the low 47-bit
++	// Linux/AMD64 mmap window.
++	linuxAMD64LowHeap = goos.IsLinux * goarch.IsAmd64
++
++	// heapAddrBits is the number of bits in the heap arena address space.
+ 	//
+ 	// On most 64-bit platforms, we limit this to 48 bits based on a
+ 	// combination of hardware and OS limitations.
+ 	//
+-	// amd64 hardware limits addresses to 48 bits, sign-extended
+-	// to 64 bits. Addresses where the top 16 bits are not either
+-	// all 0 or all 1 are "non-canonical" and invalid. Because of
+-	// these "negative" addresses, we offset addresses by 1<<47
+-	// (arenaBaseOffset) on amd64 before computing indexes into
+-	// the heap arenas index. In 2017, amd64 hardware added
+-	// support for 57 bit addresses; however, currently only Linux
+-	// supports this extension and the kernel will never choose an
+-	// address above 1<<47 unless mmap is called with a hint
+-	// address above 1<<47 (which we never do).
++	// On Linux/AMD64 the heap only uses the low 47-bit mmap window,
++	// even on systems with 57-bit virtual addressing. Linux uses
++	// that window by default, including for unhinted mappings, and
++	// the runtime's heap hints do not opt in to wider addresses.
++	// Other amd64 ports retain the 48-bit sign-extended layout and
++	// use arenaBaseOffset when indexing heap arenas.
+ 	//
+ 	// arm64 hardware (as of ARMv8) limits user addresses to 48
+ 	// bits, in the range [0, 1<<48).
+@@ -210,7 +208,8 @@
+ 	// to a 48-bit address space like every other arm64 platform.
+ 	//
+ 	// WebAssembly currently has a limit of 4GB linear memory.
+-	heapAddrBits = (_64bit*(1-goarch.IsWasm)*(1-goos.IsIos*goarch.IsArm64))*48 + (1-_64bit+goarch.IsWasm)*(32-(goarch.IsMips+goarch.IsMipsle)) + 40*goos.IsIos*goarch.IsArm64
++	heapAddrBits        = defaultHeapAddrBits - linuxAMD64LowHeap
++	defaultHeapAddrBits = (_64bit*(1-goarch.IsWasm)*(1-goos.IsIos*goarch.IsArm64))*48 + (1-_64bit+goarch.IsWasm)*(32-(goarch.IsMips+goarch.IsMipsle)) + 40*goos.IsIos*goarch.IsArm64
+ 
+ 	// maxAlloc is the maximum size of an allocation. On 64-bit,
+ 	// it's theoretically possible to allocate 1<<heapAddrBits bytes. On
+@@ -228,6 +227,7 @@
+ 	//
+ 	//       Platform  Addr bits  Arena size  L1 entries   L2 entries
+ 	// --------------  ---------  ----------  ----------  -----------
++	//   linux/amd64         47        64MB           1    2M (16MB)
+ 	//       */64-bit         48        64MB           1    4M (32MB)
+ 	// windows/64-bit         48         4MB          64    1M  (8MB)
+ 	//      ios/arm64         40         4MB           1  256K  (2MB)
+@@ -299,7 +299,7 @@
+ 	// arenaBaseOffset is the pointer value that corresponds to
+ 	// index 0 in the heap arena map.
+ 	//
+-	// On amd64, the address space is 48 bits, sign extended to 64
++	// On non-Linux amd64, the address space is 48 bits, sign extended to 64
+ 	// bits. This offset lets us handle "negative" addresses (or
+ 	// high addresses if viewed as unsigned).
+ 	//
+@@ -311,7 +311,7 @@
+ 	//
+ 	// On other platforms, the user address space is contiguous
+ 	// and starts at 0, so no offset is necessary.
+-	arenaBaseOffset = 0xffff800000000000*goarch.IsAmd64 + 0x0a00000000000000*goos.IsAix
++	arenaBaseOffset = 0xffff800000000000*goarch.IsAmd64*(1-linuxAMD64LowHeap) + 0x0a00000000000000*goos.IsAix
+ 	// A typed version of this constant that will make it into DWARF (for viewcore).
+ 	arenaBaseOffsetUintptr = uintptr(arenaBaseOffset)
+ 
+@@ -354,9 +354,9 @@
+ 	// See comment in mallocinit for how the randomization is performed.
+ 	randomizeHeapBase = goexperiment.RandomizedHeapBase64 && goarch.PtrSize == 8 && !isSbrkPlatform && !raceenabled && !msanenabled && !asanenabled
+ 
+-	// randHeapBasePrefixMask is used to extract the top byte of the randomized
+-	// heap base address.
+-	randHeapBasePrefixMask = ^uintptr(0xff << (heapAddrBits - 8))
++	// Keep heap hint generation independent of the low heap index width.
++	randHeapAddrBits       = defaultHeapAddrBits - 1 - goarch.IsAmd64
++	randHeapBasePrefixMask = ^uintptr(0xff << (defaultHeapAddrBits - 8))
+ )
+ 
+ // physPageSize is the size in bytes of the OS's physical pages.
+@@ -562,18 +562,13 @@
+ 		//
+ 		// Our final randomized "heap base address" becomes the first byte of
+ 		// the first available page returned by the page allocator. This results
+-		// in an address with at least heapAddrBits-gc.PageShift-2-(1*goarch.IsAmd64)
++		// in an address with at least randHeapAddrBits-gc.PageShift-1
+ 		// bits of entropy.
+ 
+ 		var randHeapBase uintptr
+ 		var randHeapBasePrefix byte
+-		// heapAddrBits is 48 on most platforms, but we only use 47 of those
+-		// bits in order to provide a good amount of room for the heap to grow
+-		// contiguously. On amd64, there are 48 bits, but the top bit is sign
+-		// extended, so we throw away another bit, just to be safe.
+-		randHeapAddrBits := heapAddrBits - 1 - (goarch.IsAmd64 * 1)
+ 		if randomizeHeapBase {
+-			// Generate a random value, and take the bottom heapAddrBits-logHeapArenaBytes
++			// Generate a random value, and take the bottom randHeapAddrBits-logHeapArenaBytes
+ 			// bits, using them as the top bits for randHeapBase.
+ 			heapRandSeed, heapRandSeedBitsRemaining = uintptr(bootstrapRand()), 64
+ 

@@ -9,6 +9,7 @@
   python3,
   util-linux,
   git,
+  gnupatch,
 }:
 buildGoModule {
   pname = "idd";
@@ -23,7 +24,22 @@ buildGoModule {
     runHook postCheck
   '';
   postBuild = ''
-    CGO_ENABLED=0 go build -trimpath -o idd-investigator-worker ./cmd/idd-investigator-worker
+    # Reduce the worker's heap address reservation before main sets RLIMIT_AS.
+    version=$(go env GOVERSION)
+    if [ "$version" != go1.27.4 ]; then
+      echo "idd worker runtime patch requires go1.27.4, found $version" >&2
+      exit 1
+    fi
+
+    runtime=src/runtime/malloc.go
+    goroot=$(go env GOROOT)
+    overlay="$PWD/.worker-runtime"
+    install -Dm644 "$goroot/$runtime" "$overlay/$runtime"
+    ${lib.getExe' gnupatch "patch"} --directory="$overlay" --strip=1 --batch --forward --fuzz=0 --no-backup-if-mismatch \
+      < ${./go1.27.4-linux-amd64-low-heap.patch}
+    ${lib.getExe jq} -n --arg source "$goroot/$runtime" --arg patched "$overlay/$runtime" \
+      '{Replace: {($source): $patched}}' > "$overlay/overlay.json"
+    CGO_ENABLED=0 go build -trimpath -overlay="$overlay/overlay.json" -o idd-investigator-worker ./cmd/idd-investigator-worker
   '';
   postInstall = ''
     install -Dm755 idd-investigator-worker "$out/libexec/idd-investigator-worker"
