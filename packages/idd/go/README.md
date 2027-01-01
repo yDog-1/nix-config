@@ -111,9 +111,10 @@ the approver is responsible for verifying the projection against that commit.
 Admission uses the existing owner, open Issue, label, associated-PR and dependency
 checks and re-reads the Issue before launch. GitHub metadata stays in the controller.
 
-The only supported adapter, `synthetic-echo-v1`, is compiled into the static
-`libexec/idd-investigator-worker`. It treats bytes as data and returns a bounded
-echo; there is no tool or provider interface exposed to the input. Each run has
+The `synthetic-echo-v1` and `synthetic-report-v1` adapters are compiled into the
+static `libexec/idd-investigator-worker`. They treat bytes as data, returning a
+bounded echo or structured synthetic report. Neither exposes tools or providers
+to the input. Each run has
 its own namespaces and random investigation job ID. The sandbox sees only its
 read-only executable, a minimal runtime environment, and the approved bytes on
 stdin. It gets no checkout, writable mount, `/proc`, tools, credentials, other
@@ -130,10 +131,10 @@ PID/network/IPC/UTS/cgroup and mount namespaces, nested user namespace disabling
 and seccomp. Both executable paths must be absolute and come from a trusted,
 immutable deployment (e.g. the Nix store). Unsupported configuration fails
 closed. The boundary shares the Linux kernel; it is not a VM and is not designed
-to run user-supplied native code or plugins. Real snapshot acquisition, aggregate
-scheduling limits, result validation, journaling and delivery are not enabled.
-Any real model/provider path needs a separately approved design, credentials
-and network policy that do not reuse the controller's authority.
+to run user-supplied native code or plugins. Real snapshot acquisition, scheduled
+execution and live provider access are not enabled. A real model/provider path
+needs a separately approved design, credentials and network policy that do not
+reuse the controller's authority.
 
 The ordinary Go suite does not exercise kernel isolation. The separate
 `investigation-isolation` PR job checks out the exact PR head and runs the
@@ -141,13 +142,61 @@ packaged static worker and synthetic fixtures as a non-root user in a disposable
 Linux guest without a network interface. Its build log identifies the revision
 and records each required test: controller admission and snapshot identity,
 denied access and bounded output, cancellation during namespace setup with
-observed cleanup, and hard resource limits. Missing or skipped tests fail the
+observed cleanup, hard resource limits, and one validated report from the packaged
+worker to a mocked GitHub Issue. Missing or skipped tests fail the
 VM check. To reproduce from a clean checkout of the same revision:
 
 ```sh
 result=$(nix build --no-link --print-out-paths .#lib.iddInvestigationCheck)
 nix log "$result"
 ```
+
+## Synthetic report delivery and recovery
+
+`controller.DeliverInvestigationReport` is an internal opt-in entry point only.
+There is no new CLI, Home Manager switch, or scheduler wiring. The managed
+`investigation = "status-only"` setting is unchanged. A trusted test or caller
+must set `InvestigationReportConfig.Enabled`, supply the allowlist and approval
+above, and select `synthetic-report-v1` with the packaged Bubblewrap and worker
+paths. Use only the verified #109 isolation configuration. If the sandbox cannot
+run successfully, no report is delivered. The GitHub adapter stays in the
+controller; the isolation check uses a mock and needs no GitHub credentials.
+
+V1 accepts only canonical, closed-vocabulary JSON. The controller verifies evidence
+against the pinned projection and binds the result to the approved repository,
+Issue, source commit and projection SHA-256. The fixture checks only its opening
+line; it is not a real model's analysis of a repository. Published text is rendered
+from fixed phrases and the pin. No worker text, raw logs, snapshot excerpts, or local
+paths are published or journaled. The controller rechecks admission before POSTing
+only to the originating Issue. It does not close the Issue or act on the report.
+
+The private state journal is under `STATE/investigation-reports/`, separate from
+preflight receipts, implementation reservations, and review. Its JSON records the
+pin, GitHub Issue ID, run start and attempt times, validation verdict, POST intent
+sequence (`post_attempts`), known absences (`confirmed_absent_through`), and the
+confirmed `comment_id`, if any. `confirmed-no-delivery` is not success; invalid,
+failed, and interrupted attempts never publish or silently rerun. Only an exact
+owner-authored body read from that Issue returns `delivered`. A crash or lost
+response after a durable POST intent can leave `delivery-uncertain`, even when
+GitHub did not get the request.
+
+For an unresolved delivery:
+
+1. Keep the original journal and pin. Reinvoke the same internal entry point with
+   `ConfirmAbsentAttempt` unset. It reads the exact Issue and adopts one matching
+   owner comment. An absent, conflicting, or duplicate receipt does not authorize
+   a retry. Do not remove or edit the journal or add a marker to unrelated text.
+2. If authoritative request evidence independently proves that the current POST
+   attempt did **not** create a comment, a trusted operator may call with
+   `ConfirmAbsentAttempt` set to that exact journal's `post_attempts` value. The
+   controller checks the Issue and comments again, records confirmed absence,
+   rechecks admission, and claims a new intent before one possible POST. A stale
+   attempt number cannot authorize a retry. If the call stops after recording
+   absence but before claiming the new intent, the ordinary entry point can
+   resume without another attestation.
+3. A missing comment, timeout, or lost HTTP response is not proof of absence. If
+   the result still cannot be verified, leave it unresolved and escalate to the
+   owner. Do not delete receipts, synthesize success, or resend by hand.
 
 ## Offline checks
 
