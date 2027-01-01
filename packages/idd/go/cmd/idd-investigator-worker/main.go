@@ -12,7 +12,15 @@ import (
 )
 
 func main() {
-	if len(os.Args) != 1 || !limitResources() || !serve(os.Stdin, os.Stdout, syntheticEcho) {
+	adapter := syntheticEcho
+	switch {
+	case len(os.Args) == 1:
+	case len(os.Args) == 2 && os.Args[1] == "report-v1":
+		adapter = investigator.SyntheticReport
+	default:
+		os.Exit(1)
+	}
+	if !limitResources() || !serve(os.Stdin, os.Stdout, adapter) {
 		os.Exit(1)
 	}
 }

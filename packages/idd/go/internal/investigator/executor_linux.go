@@ -56,11 +56,10 @@ type Result struct {
 }
 
 func (b Backend) Run(ctx context.Context, pin Approval, snapshot string) (Result, error) {
-	if runtime.GOARCH != "amd64" || b.Model != SyntheticModel || os.Geteuid() == 0 || !trustedExecutable(b.Bubblewrap) || !trustedExecutable(b.Worker) {
+	if runtime.GOARCH != "amd64" || (b.Model != SyntheticModel && b.Model != SyntheticReportModel) || os.Geteuid() == 0 || !trustedExecutable(b.Bubblewrap) || !trustedExecutable(b.Worker) {
 		return Result{}, ErrUnavailable
 	}
-	if !validRevision(pin.Revision) || pin.Digest == [sha256.Size]byte{} ||
-		len(snapshot) > MaxSnapshot || sha256.Sum256([]byte(snapshot)) != pin.Digest {
+	if !pin.Matches(snapshot) {
 		return Result{}, ErrSnapshot
 	}
 	var nonce [16]byte
@@ -72,6 +71,11 @@ func (b Backend) Run(ctx context.Context, pin Approval, snapshot string) (Result
 		return Result{}, err
 	}
 	return Result{JobID: "investigation-" + hex.EncodeToString(nonce[:]), Input: pin, Text: out}, nil
+}
+
+func (pin Approval) Matches(snapshot string) bool {
+	return validRevision(pin.Revision) && pin.Digest != [sha256.Size]byte{} &&
+		len(snapshot) <= MaxSnapshot && sha256.Sum256([]byte(snapshot)) == pin.Digest
 }
 
 func validRevision(rev string) bool {
@@ -102,11 +106,15 @@ func (b Backend) run(ctx context.Context, snapshot string) (string, error) {
 		return "", ErrUnavailable
 	}
 	defer filter.Close()
-	cmd := exec.CommandContext(ctx, b.Bubblewrap,
+	args := []string{
 		"--unshare-user", "--unshare-pid", "--unshare-net", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup",
 		"--disable-userns", "--cap-drop", "ALL", "--die-with-parent",
 		"--clearenv", "--setenv", "GOMAXPROCS", "1", "--setenv", "GOMEMLIMIT", "32MiB",
-		"--ro-bind", b.Worker, "/worker", "--remount-ro", "/", "--chdir", "/", "--seccomp", "3", "--", "/worker")
+		"--ro-bind", b.Worker, "/worker", "--remount-ro", "/", "--chdir", "/", "--seccomp", "3", "--", "/worker"}
+	if b.Model == SyntheticReportModel {
+		args = append(args, "report-v1")
+	}
+	cmd := exec.CommandContext(ctx, b.Bubblewrap, args...)
 	// No parent environment, cwd, terminal, or inherited application FDs.
 	cmd.Env = []string{}
 	cmd.Dir = "/"

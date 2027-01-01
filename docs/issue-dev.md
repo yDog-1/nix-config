@@ -60,7 +60,7 @@ systemctl --user stop issue-dev-poll.timer issue-dev-poll.service
 2. 元のリクエストでコメントが作成されなかったと別の根拠で確認できた場合に限り、`yDog-1` として同じIssueに仮の状態コメントを1件作成し、本文の最終行に `<!-- issue-dev:status:investigation -->` を置きます。コメントが見当たらないだけでは未作成の証拠にはなりません。不明なままなら追加投稿せず、ローカルの記録も削除・編集しません。
 3. 対象Issueが引き続き調査の事前確認対象なら、次の巡回で既存コメントを更新します。これは状態通知の復旧であり、調査の起動・完了ではありません。
 
-[PR #108](https://github.com/yDog-1/nix-config/pull/108) はこの事前確認のみを追加し、調査機能の完成を意味しません。Go版の [#109](https://github.com/yDog-1/nix-config/issues/109) は、コミットと内容を固定したスナップショットを、[隔離実行環境](../packages/idd/go/README.md#synthetic-investigation-executor)で合成モデルに渡します。この実行経路はテスト用で、定期実行やPiには接続しません。[#110](https://github.com/yDog-1/nix-config/issues/110) では、別の調査実行記録と結果検証を実装します。コントローラが対象コミット、根拠付きの事実、不確実性、選択肢、次の手順を含むサイズ制限付きの報告を検証し、同じIssueへの配信を確認した場合だけ完了にします。終了コードだけでは完了とせず、生ログやホスト情報は報告しません。報告から実装を自動で起動せず、Issueのクローズは人が行います。
+[PR #108](https://github.com/yDog-1/nix-config/pull/108) はこの事前確認のみを追加し、調査機能の完成を意味しません。Go版の [#109](https://github.com/yDog-1/nix-config/issues/109) は、コミットと内容を固定したスナップショットを、[隔離実行環境](../packages/idd/go/README.md#synthetic-investigation-executor)で合成モデルに渡します。この実行経路はテスト用で、定期実行やPiには接続しません。[#110](https://github.com/yDog-1/nix-config/issues/110) は、合成モデル専用の[結果検証、配信記録、復旧手順](../packages/idd/go/README.md#synthetic-report-delivery-and-recovery)を追加します。この経路も定期実行や実モデルには接続しません。コントローラが対象コミット、根拠付きの事実、不確実性、選択肢、次の手順を含むサイズ制限付きの報告を検証し、同じIssueへの配信を確認した場合だけ完了にします。終了コードだけでは完了とせず、生ログやホスト情報は報告しません。報告から実装を自動で起動せず、Issueのクローズは人が行います。
 
 ### 親Issueから子Issueを1件ずつ着手する（オプトイン）
 

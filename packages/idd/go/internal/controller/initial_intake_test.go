@@ -135,6 +135,13 @@ esac
 		t.Fatal(err)
 	}
 	write(filepath.Join(state, "enabled"), "")
+	_, api, report := reportFixture(t)
+	if got, err := deliverInvestigationReport(context.Background(), api, report, state, executionIssue, reportSnapshot, mockedReport); got != ReportDelivered || err != nil || api.posts != 1 {
+		t.Fatalf("report before implementation = %q %v, POSTs=%d", got, err, api.posts)
+	}
+	if _, err := os.Stat(filepath.Join(state, "jobs")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("investigation created implementation state: %v", err)
+	}
 	e := Engine{State: state, Repo: "yDog-1/example", Runtime: runtimeDir, Launcher: "fake-launcher", Stdout: io.Discard, Stderr: io.Discard}
 	t.Setenv("FAKE_IMPLEMENTATION", "unexpected")
 	if _, code := e.PlanInitial(context.Background(), 2, 0); code != 2 {
