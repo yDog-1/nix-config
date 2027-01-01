@@ -251,6 +251,67 @@ The fixed report names the approved PR, HEAD, base, scope, and request. There
 is no new scheduler, live provider, CLI, implementation, repair, review,
 merge, or status-change path.
 
+## Evidence-only verification (synthetic)
+
+An owner can request verification on an open owner-authored Issue or same-repository
+PR with one original, unedited conversation comment (no code fence or extra text):
+
+```text
+/agent verify-issue OWNER/REPO #ISSUE DEFAULT_SHA synthetic-fixtures-v1 fixture-coverage,refusal-behavior
+/agent verify-pr OWNER/REPO #PR HEAD_SHA BASE_SHA synthetic-fixtures-v1 fixture-coverage,refusal-behavior
+```
+
+All SHAs are full lowercase commit IDs. An Issue pins the current default branch
+tip; its dependencies must be verified complete. A PR pins its current HEAD and
+its base, which must be the current default branch and tip. The author of the
+request, repository owner, and authenticated account must all be `yDog-1`.
+Neither investigation nor implementation commands authorize verification.
+A missing, edited, minimized, or duplicate owner request, stale target, or
+incomplete comment listing blocks admission. At most 100 comments can be
+verified, and there must be room for the report before launch and POST.
+
+The comment alone is not authority to run. A trusted caller must explicitly opt
+in to `controller.DeliverVerification` and supply the repository allowlist,
+target and original comment node IDs, exact ref and SHA pins, reviewed profile
+and categories, approved projection digest, and a fixture provenance path under
+`tests/` at the pinned revision. The caller supplies the exact canonical synthetic
+projection bytes from that approved source; the controller does not resolve
+URLs, access a checkout, or trust a path or command in a comment. Supply the
+packaged Bubblewrap and worker from the isolation setup above, with no model.
+This is an internal, default-off entry point, not a CLI or a scheduler action.
+
+The only supported profile evaluates 18 named positive controls against pinned
+synthetic observations and one refusal control. The projection is canonical JSON
+with `fixtures` (18 entries, each `allowed`, `denied`, or `missing`) and `refusal`
+(`explicit-refusal`, `accepted`, `timeout`, or `missing`), in that order. It is
+not a way to run repository code or to claim that product tests ran. All 18
+positive controls plus a known refusal are required for a synthetic pass. A
+missing observation or timeout is incomplete evidence, not a known refusal; a
+contradictory observation is a synthetic code-defect result. Unsupported evidence
+or prerequisites require manual work. Missing isolation or a worker execution
+failure is recorded as an environment failure, never a code defect or pass.
+Invalid output and interruption do not publish results.
+
+The same disposable sandbox bounds execution and has no host checkout, credentials,
+network, or external actions. The controller validates the fixed summary against
+its own evaluation of the approved bytes and the exact approval. Only fixed test
+identities, outcomes, pins, and a commit-pinned provenance link are published; no
+raw inputs, logs, or worker text. Delivery and outcome are distinct: a confirmed
+report can still say `incomplete-evidence` or `code-defect`.
+
+`STATE/verification-reports/` stores independent attempt journals per target kind,
+repository, number, and revision, with a lock shared across revisions of a target.
+Each binds the exact request, profile, categories, and input. Admission is
+rechecked before launch, before the comment POST, and after reading the receipt.
+The controller confirms only an exact owner comment matching its durable POST
+intent. GitHub POST is not conditional on the revision; any concurrent change
+that prevents confirmation leaves the intent unresolved. A duplicate does not
+rerun the profile or repost. For an uncertain POST, use the recovery rules above
+with the original, still-current verification pin and this journal's attempt
+number. A failed or interrupted run is not automatically retried. Nothing here
+changes the source, pushes a branch, opens a PR, dispatches CI, satisfies a
+required check, lifts a hold, or changes review or merge authorization.
+
 ## Offline checks
 
 Run these checks without activating Home Manager:

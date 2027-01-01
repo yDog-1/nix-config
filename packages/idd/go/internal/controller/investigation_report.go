@@ -54,11 +54,13 @@ const (
 )
 
 var (
-	errReportInvalid  = errors.New("investigation report validation failed")
-	errReportFailed   = errors.New("investigation did not produce a successful result")
-	errReportState    = errors.New("investigation report journal unavailable or mismatched")
-	errReportReceipt  = errors.New("investigation report receipt is unresolved")
-	errReportCapacity = errors.New("no PR comment slot available for an observable investigation report")
+	errReportInvalid     = errors.New("investigation report validation failed")
+	errReportFailed      = errors.New("investigation did not produce a successful result")
+	errReportState       = errors.New("investigation report journal unavailable or mismatched")
+	errReportReceipt     = errors.New("investigation report receipt is unresolved")
+	errReportCapacity    = errors.New("no comment slot available for an observable report")
+	errReportEnvironment = errors.New("verification environment failed")
+	errReportCancelled   = errors.New("verification execution cancelled")
 )
 
 type reportRunner func(context.Context, investigator.Approval, string) (investigator.Result, error)
@@ -92,22 +94,25 @@ type reportIdentity struct {
 }
 
 type reportTarget struct {
-	admit               func(context.Context) (reportIdentity, error)
-	receiptIdentity     func(context.Context) (string, error) // Issue-only
-	prefix, body        string
-	prHead, fingerprint string // empty for Issue targets
+	admit                 func(context.Context) (reportIdentity, error)
+	receiptIdentity       func(context.Context) (string, error) // Issue-only
+	prefix, body          string
+	revision, fingerprint string // pinned conversation requests (PR investigation or verification)
+	verificationKind      github.VerificationTarget
+	validate              func(investigator.Result) bool // nil for investigation
 }
 
 func deliverReport(ctx context.Context, api reportAPI, cfg InvestigationReportConfig, state string, number github.Number, snapshot string, run reportRunner, target reportTarget) (ReportDelivery, error) {
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	repo, pin := api.Repository(), cfg.Approval
-	if ctx.Err() != nil || !cfg.Enabled || !enabled(state) || cfg.Backend.Model != investigator.SyntheticReportModel ||
+	if ctx.Err() != nil || !cfg.Enabled || !enabled(state) ||
+		(target.validate == nil && cfg.Backend.Model != investigator.SyntheticReportModel) ||
 		!github.ValidRepo(repo) || len(repo) > len("yDog-1/")+100 || !number.Valid() || !slices.Contains(cfg.Allowlist, repo) ||
 		pin.Repo != repo || pin.Issue != int64(number) || !pin.Matches(snapshot) {
 		return "", errInvestigationNotAdmitted
 	}
-	job, file, err := lockTargetReportJournal(state, repo, number, target.prHead)
+	job, file, err := lockPinnedReportJournal(state, repo, number, target.revision, target.verificationKind)
 	if err != nil {
 		return "", errReportState
 	}
@@ -117,8 +122,8 @@ func deliverReport(ctx context.Context, api reportAPI, cfg InvestigationReportCo
 		return "", errReportState
 	}
 	var admitted reportIdentity
-	if target.prHead != "" {
-		// Even a resolved receipt isn't success for a stale or revoked PR request.
+	if target.revision != "" {
+		// Even a resolved receipt isn't success for a stale or revoked request.
 		admitted, err = target.admit(ctx)
 		if err != nil || (!j.StartedAt.IsZero() && admitted.ID != j.IssueID) {
 			if j.CommentID > 0 {
@@ -155,8 +160,8 @@ func deliverReport(ctx context.Context, api reportAPI, cfg InvestigationReportCo
 		if cfg.ConfirmAbsentAttempt != 0 {
 			return j.delivery(), errReportReceipt
 		}
-		if target.prHead != "" {
-			// A remote same-HEAD report with no matching local intent is a conflict,
+		if target.revision != "" {
+			// A remote same-revision report with no matching local intent is a conflict,
 			// not evidence of completion or permission to run again.
 			comments, readErr := api.Comments(ctx, number)
 			if _, receiptErr := findReportReceipt(comments, target.body, "", target.prefix); readErr != nil || receiptErr != nil || ctx.Err() != nil {
@@ -180,12 +185,24 @@ func deliverReport(ctx context.Context, api reportAPI, cfg InvestigationReportCo
 			return j.delivery(), errInvestigationNotAdmitted
 		}
 		result, err := run(ctx, pin, snapshot)
-		if err != nil || ctx.Err() != nil {
+		switch {
+		case target.validate != nil && ctx.Err() != nil:
+			j.Validation = "cancelled"
+		case target.validate != nil && err != nil:
+			j.Validation = "environment-failure"
+		case err != nil || ctx.Err() != nil:
 			j.Validation = "failed"
-		} else if _, valid := investigator.ValidateReport(result, pin, snapshot); !valid {
+		default:
+			var valid bool
+			if target.validate != nil {
+				valid = target.validate(result)
+			} else {
+				_, valid = investigator.ValidateReport(result, pin, snapshot)
+			}
 			j.Validation = "invalid"
-		} else {
-			j.Validation = "valid"
+			if valid {
+				j.Validation = "valid"
+			}
 		}
 		if status, err := save(); err != nil {
 			return status, err
@@ -194,6 +211,10 @@ func deliverReport(ctx context.Context, api reportAPI, cfg InvestigationReportCo
 	switch j.Validation {
 	case "invalid":
 		return j.delivery(), errReportInvalid
+	case "environment-failure":
+		return j.delivery(), errReportEnvironment
+	case "cancelled":
+		return j.delivery(), errReportCancelled
 	case "valid":
 		// The saved verdict authorizes only the deterministic, sanitized report
 		// for the same pin; the worker's bytes are not stored or rendered.
@@ -202,7 +223,7 @@ func deliverReport(ctx context.Context, api reportAPI, cfg InvestigationReportCo
 	}
 
 	readReceipt := func() (int64, error) {
-		if target.prHead == "" {
+		if target.revision == "" {
 			targetID, err := target.receiptIdentity(ctx)
 			if err != nil || targetID != j.IssueID {
 				return 0, errReportReceipt
@@ -212,7 +233,7 @@ func deliverReport(ctx context.Context, api reportAPI, cfg InvestigationReportCo
 		if err != nil || ctx.Err() != nil {
 			return 0, errReportReceipt
 		}
-		if target.prHead != "" {
+		if target.revision != "" {
 			// Recheck after reading the receipt, including after POST. A changed
 			// target or withdrawn request cannot settle an outstanding intent.
 			if fresh, err := target.admit(ctx); err != nil || fresh.ID != j.IssueID {
@@ -242,7 +263,7 @@ func deliverReport(ctx context.Context, api reportAPI, cfg InvestigationReportCo
 	}
 
 	fresh, err := target.admit(ctx)
-	if err != nil || fresh.ID != j.IssueID || (target.prHead == "" && admitted.ID != "" && !fresh.issue.SameSnapshot(admitted.issue)) {
+	if err != nil || fresh.ID != j.IssueID || (target.revision == "" && admitted.ID != "" && !fresh.issue.SameSnapshot(admitted.issue)) {
 		return j.delivery(), errInvestigationNotAdmitted
 	}
 	if !fresh.canPost {

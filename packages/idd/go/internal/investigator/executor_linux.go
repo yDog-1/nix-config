@@ -20,10 +20,11 @@ import (
 )
 
 const (
-	SyntheticModel = "synthetic-echo-v1"
-	MaxSnapshot    = 64 << 10
-	MaxOutput      = 4 << 10
-	wallLimit      = 2 * time.Second
+	SyntheticModel   = "synthetic-echo-v1"
+	verificationMode = "verification-v1"
+	MaxSnapshot      = 64 << 10
+	MaxOutput        = 4 << 10
+	wallLimit        = 2 * time.Second
 )
 
 var (
@@ -56,7 +57,24 @@ type Result struct {
 }
 
 func (b Backend) Run(ctx context.Context, pin Approval, snapshot string) (Result, error) {
-	if runtime.GOARCH != "amd64" || (b.Model != SyntheticModel && b.Model != SyntheticReportModel) || os.Geteuid() == 0 || !trustedExecutable(b.Bubblewrap) || !trustedExecutable(b.Worker) {
+	if b.Model != SyntheticModel && b.Model != SyntheticReportModel {
+		return Result{}, ErrUnavailable
+	}
+	return b.execute(ctx, pin, snapshot, "investigation-")
+}
+
+// RunVerification selects only the compiled verification entry point. It
+// shares the sandbox, not model selection or investigation admission.
+func (b Backend) RunVerification(ctx context.Context, pin Approval, snapshot string) (Result, error) {
+	if b.Model != "" {
+		return Result{}, ErrUnavailable
+	}
+	b.Model = verificationMode
+	return b.execute(ctx, pin, snapshot, "verification-")
+}
+
+func (b Backend) execute(ctx context.Context, pin Approval, snapshot, prefix string) (Result, error) {
+	if runtime.GOARCH != "amd64" || os.Geteuid() == 0 || !trustedExecutable(b.Bubblewrap) || !trustedExecutable(b.Worker) {
 		return Result{}, ErrUnavailable
 	}
 	if !pin.Matches(snapshot) {
@@ -70,7 +88,7 @@ func (b Backend) Run(ctx context.Context, pin Approval, snapshot string) (Result
 	if err != nil {
 		return Result{}, err
 	}
-	return Result{JobID: "investigation-" + hex.EncodeToString(nonce[:]), Input: pin, Text: out}, nil
+	return Result{JobID: prefix + hex.EncodeToString(nonce[:]), Input: pin, Text: out}, nil
 }
 
 func (pin Approval) Matches(snapshot string) bool {
@@ -111,8 +129,11 @@ func (b Backend) run(ctx context.Context, snapshot string) (string, error) {
 		"--disable-userns", "--cap-drop", "ALL", "--die-with-parent",
 		"--clearenv", "--setenv", "GOMAXPROCS", "1", "--setenv", "GOMEMLIMIT", "32MiB",
 		"--ro-bind", b.Worker, "/worker", "--remount-ro", "/", "--chdir", "/", "--seccomp", "3", "--", "/worker"}
-	if b.Model == SyntheticReportModel {
+	switch b.Model {
+	case SyntheticReportModel:
 		args = append(args, "report-v1")
+	case verificationMode:
+		args = append(args, verificationMode)
 	}
 	cmd := exec.CommandContext(ctx, b.Bubblewrap, args...)
 	// No parent environment, cwd, terminal, or inherited application FDs.

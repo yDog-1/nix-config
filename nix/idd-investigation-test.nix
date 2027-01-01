@@ -33,6 +33,7 @@
     check ${fixtures}/controller.test TestAdmittedIsolatedInvestigation
     check ${fixtures}/controller.test TestIsolatedInvestigationReportDelivery
     check ${fixtures}/controller.test TestIsolatedPRInvestigationReportDelivery
+    check ${fixtures}/controller.test TestIsolatedVerificationDelivery
     check ${fixtures}/worker.test TestWorkerResourceLimits
   '';
 in

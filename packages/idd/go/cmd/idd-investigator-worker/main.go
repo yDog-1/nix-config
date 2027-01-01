@@ -9,6 +9,7 @@ import (
 	"syscall"
 
 	"idd/internal/investigator"
+	"idd/internal/verification"
 )
 
 func main() {
@@ -17,6 +18,8 @@ func main() {
 	case len(os.Args) == 1:
 	case len(os.Args) == 2 && os.Args[1] == "report-v1":
 		adapter = investigator.SyntheticReport
+	case len(os.Args) == 2 && os.Args[1] == "verification-v1":
+		adapter = verification.WorkerOutput
 	default:
 		os.Exit(1)
 	}

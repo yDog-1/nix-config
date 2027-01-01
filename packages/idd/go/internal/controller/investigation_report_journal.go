@@ -21,7 +21,7 @@ type reportJournal struct {
 	Version       int                   `json:"version"`
 	Pin           investigator.Approval `json:"approval"`
 	IssueID       string                `json:"issue_id"`         // target node ID (legacy key)
-	Target        string                `json:"target,omitempty"` // PR authorization fingerprint
+	Target        string                `json:"target,omitempty"` // pinned conversation authorization fingerprint
 	StartedAt     time.Time             `json:"started_at"`
 	AttemptedAt   time.Time             `json:"attempted_at,omitempty"`
 	Validation    string                `json:"validation,omitempty"`
@@ -48,11 +48,17 @@ func (j reportJournal) delivery() ReportDelivery {
 }
 
 func lockReportJournal(state, repo string, n github.Number) (*statedir.Locked, string, error) {
-	return lockTargetReportJournal(state, repo, n, "")
+	return lockPinnedReportJournal(state, repo, n, "", "")
 }
 
-func lockTargetReportJournal(state, repo string, n github.Number, head string) (*statedir.Locked, string, error) {
-	dir := filepath.Join(state, "investigation-reports")
+func lockPinnedReportJournal(state, repo string, n github.Number, revision string, kind github.VerificationTarget) (*statedir.Locked, string, error) {
+	dirName, prefix := "investigation-reports", ""
+	if kind != "" {
+		dirName, prefix = "verification-reports", string(kind)+"#"
+	} else if revision != "" {
+		prefix = "pr#"
+	}
+	dir := filepath.Join(state, dirName)
 	if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 		return nil, "", err
 	}
@@ -66,13 +72,10 @@ func lockTargetReportJournal(state, repo string, n github.Number, head string) (
 	}
 	// GitHub repository names are case-insensitive; share the lock even if
 	// trusted configuration spells a repository in two different ways.
-	stem := strings.ReplaceAll(strings.ToLower(repo), "/", "#") + "#" + n.String()
-	if head != "" {
-		stem = "pr#" + stem
-	}
+	stem := prefix + strings.ReplaceAll(strings.ToLower(repo), "/", "#") + "#" + n.String()
 	lock, err := statedir.TryLock(dir, stem+".lock")
-	if head != "" {
-		stem += "#" + head
+	if revision != "" {
+		stem += "#" + revision
 	}
 	return lock, stem + ".json", err
 }
@@ -114,7 +117,7 @@ func (j reportJournal) valid(pin investigator.Approval) bool {
 		return false
 	}
 	switch j.Validation {
-	case "", "failed", "invalid", "valid":
+	case "", "failed", "invalid", "valid", "environment-failure", "cancelled":
 		return true
 	}
 	return false
