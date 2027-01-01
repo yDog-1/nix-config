@@ -79,14 +79,13 @@ func verificationFixture(t *testing.T, kind github.VerificationTarget, projectio
 		Kind: kind, Repo: report.Approval.Repo, Number: executionIssue,
 		TargetID: "TARGET_fixture", RequestID: "IC_fixture", AttemptKey: strings.Repeat("a", 32), Revision: report.Approval.Revision, BaseRef: "main",
 		Profile: verification.Profile, Categories: verification.Categories,
+		EvidencePath: "tests/verification-fixture.json", FixtureSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(projection))),
 	}
 	if kind == github.VerifyPR {
 		r.Base = strings.Repeat("b", 40)
 	}
-	pin := report.Approval
-	pin.Digest = sha256.Sum256([]byte(projection))
 	return state, &verificationGitHub{reportGitHub: api, current: r}, VerificationConfig{
-		Enabled: true, Allowlist: []string{r.Repo}, Request: r, Approval: pin, EvidencePath: "tests/verification-fixture.json",
+		Enabled: true, Allowlist: []string{r.Repo}, Request: r,
 	}
 }
 
@@ -119,7 +118,7 @@ func TestVerificationSyntheticOutcomes(t *testing.T) {
 				t.Fatalf("verification = %+v, %v; posts=%d", got, err, api.posts)
 			}
 			body := api.comments[0].Body
-			for _, want := range []string{cfg.Request.Revision, cfg.Request.RequestID, cfg.EvidencePath, "fixture-01", "fixture-18", tc.refusal, string(tc.outcome)} {
+			for _, want := range []string{cfg.Request.Revision, cfg.Request.RequestID, cfg.Request.EvidencePath, cfg.Request.FixtureSHA256, "fixture-01", "fixture-18", tc.refusal, string(tc.outcome)} {
 				if !strings.Contains(body, want) {
 					t.Errorf("report lacks %q", want)
 				}
@@ -150,13 +149,12 @@ func verificationRepo(t *testing.T, cfg *VerificationConfig, api *verificationGi
 	if err := os.Mkdir(filepath.Join(repo, "tests"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(repo, cfg.EvidencePath), []byte(projection), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(repo, cfg.Request.EvidencePath), []byte(projection), 0600); err != nil {
 		t.Fatal(err)
 	}
 	git("add", "tests")
 	git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture")
-	head := git("rev-parse", "HEAD")
-	cfg.Request.Revision, cfg.Approval.Revision = head, head
+	cfg.Request.Revision = git("rev-parse", "HEAD")
 	cfg.GitDir = filepath.Join(repo, ".git")
 	api.current = cfg.Request
 	return git
@@ -223,7 +221,7 @@ func TestVerificationFixtureReallyComesFromPinnedRevision(t *testing.T) {
 	projection := verificationProjection(t, 0, false, "explicit-refusal")
 	state, api, cfg := verificationFixture(t, github.VerifyIssue, projection)
 	git := verificationRepo(t, &cfg, api, projection)
-	path := filepath.Join(filepath.Dir(cfg.GitDir), cfg.EvidencePath)
+	path := filepath.Join(filepath.Dir(cfg.GitDir), cfg.Request.EvidencePath)
 	if err := os.WriteFile(path, []byte("uncommitted contents\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -231,24 +229,23 @@ func TestVerificationFixtureReallyComesFromPinnedRevision(t *testing.T) {
 		t.Fatalf("read dirty worktree instead of the pinned blob: %v", err)
 	}
 	missing := cfg
-	missing.EvidencePath = "tests/missing-at-pin.json"
-	if err := os.WriteFile(filepath.Join(filepath.Dir(cfg.GitDir), missing.EvidencePath), []byte(projection), 0600); err != nil {
+	missing.Request.EvidencePath = "tests/missing-at-pin.json"
+	if err := os.WriteFile(filepath.Join(filepath.Dir(cfg.GitDir), missing.Request.EvidencePath), []byte(projection), 0600); err != nil {
 		t.Fatal(err)
 	}
 	mismatch := cfg
-	mismatch.Approval.Digest = sha256.Sum256([]byte("uncommitted contents\n"))
+	mismatch.Request.FixtureSHA256 = fmt.Sprintf("%x", sha256.Sum256([]byte("uncommitted contents\n")))
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink("missing-at-pin.json", path); err != nil {
 		t.Fatal(err)
 	}
-	git("add", cfg.EvidencePath)
+	git("add", cfg.Request.EvidencePath)
 	git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "symlink is not a fixture")
 	symlink := cfg
 	symlink.Request.Revision = git("rev-parse", "HEAD")
-	symlink.Approval.Revision = symlink.Request.Revision
-	symlink.Approval.Digest = sha256.Sum256([]byte("missing-at-pin.json"))
+	symlink.Request.FixtureSHA256 = fmt.Sprintf("%x", sha256.Sum256([]byte("missing-at-pin.json")))
 	for name, test := range map[string]VerificationConfig{"missing": missing, "mismatch": mismatch, "symlink": symlink} {
 		t.Run(name, func(t *testing.T) {
 			api.current = test.Request
@@ -260,6 +257,44 @@ func TestVerificationFixtureReallyComesFromPinnedRevision(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(state, "verification-reports")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unverified fixture claimed an attempt: %v", err)
+	}
+}
+
+func TestVerificationRejectsAnotherValidFixtureAtSameRevision(t *testing.T) {
+	ctx := context.Background()
+	for _, kind := range []github.VerificationTarget{github.VerifyIssue, github.VerifyPR} {
+		t.Run(string(kind), func(t *testing.T) {
+			approved := verificationProjection(t, 0, false, "timeout")
+			alternate := verificationProjection(t, 0, false, "explicit-refusal")
+			state, api, cfg := verificationFixture(t, kind, approved)
+			git := verificationRepo(t, &cfg, api, approved)
+			const otherPath = "tests/other-valid-fixture.json"
+			if err := os.WriteFile(filepath.Join(filepath.Dir(cfg.GitDir), otherPath), []byte(alternate), 0600); err != nil {
+				t.Fatal(err)
+			}
+			git("add", otherPath)
+			git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "include both fixtures")
+			cfg.Request.Revision = git("rev-parse", "HEAD")
+			api.current = cfg.Request // owner comment approves only the incomplete fixture
+			swapped := cfg
+			swapped.Request.EvidencePath = otherPath
+			swapped.Request.FixtureSHA256 = fmt.Sprintf("%x", sha256.Sum256([]byte(alternate)))
+			bytes, err := readVerificationFixture(ctx, swapped)
+			if err != nil || bytes != alternate {
+				t.Fatalf("alternate fixture isn't a valid pinned blob: %v", err)
+			}
+			if summary, ok := verification.Evaluate(bytes); !ok || summary.Outcome != verification.Passed {
+				t.Fatal("alternate fixture would not flip the approved fixture's verdict")
+			}
+			got, err := deliverVerification(ctx, api, swapped, state, bytes, nil) // must not launch
+			if !errors.Is(err, errInvestigationNotAdmitted) || got.Summary != nil || api.posts != 0 {
+				t.Fatalf("alternate fixture = %+v, %v; posts=%d", got, err, api.posts)
+			}
+			got, err = deliverVerification(ctx, api, cfg, state, approved, mockVerification)
+			if err != nil || got.Delivery != ReportDelivered || got.Outcome != verification.Incomplete || api.posts != 1 {
+				t.Fatalf("approved fixture = %+v, %v; posts=%d", got, err, api.posts)
+			}
+		})
 	}
 }
 
@@ -320,8 +355,8 @@ func TestVerificationDeniedOrStale(t *testing.T) {
 		"no allowlist":             func(c *VerificationConfig, _ *verificationGitHub) { c.Allowlist = nil },
 		"unapproved profile":       func(c *VerificationConfig, _ *verificationGitHub) { c.Request.Profile = "bash" },
 		"unapproved evidence":      func(c *VerificationConfig, _ *verificationGitHub) { c.Request.Categories += ",release" },
-		"unsafe link":              func(c *VerificationConfig, _ *verificationGitHub) { c.EvidencePath = "tests/../secret" },
-		"wrong digest":             func(c *VerificationConfig, _ *verificationGitHub) { c.Approval.Digest[0] ^= 1 },
+		"unsafe link":              func(c *VerificationConfig, _ *verificationGitHub) { c.Request.EvidencePath = "tests/../secret" },
+		"wrong digest":             func(c *VerificationConfig, _ *verificationGitHub) { c.Request.FixtureSHA256 = strings.Repeat("f", 64) },
 		"unsupported prerequisite": func(_ *VerificationConfig, api *verificationGitHub) { api.blocked = true },
 		"wrong target ID":          func(_ *VerificationConfig, api *verificationGitHub) { api.current.TargetID = "OLD" },
 		"full conversation": func(_ *VerificationConfig, api *verificationGitHub) {

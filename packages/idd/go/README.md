@@ -257,26 +257,32 @@ An owner can request verification on an open owner-authored Issue or same-reposi
 PR with one original, unedited conversation comment (no code fence or extra text):
 
 ```text
-/agent verify-issue OWNER/REPO #ISSUE DEFAULT_SHA synthetic-fixtures-v1 fixture-coverage,refusal-behavior ATTEMPT_KEY
-/agent verify-pr OWNER/REPO #PR HEAD_SHA BASE_SHA synthetic-fixtures-v1 fixture-coverage,refusal-behavior ATTEMPT_KEY
+/agent verify-issue OWNER/REPO #ISSUE DEFAULT_SHA synthetic-fixtures-v1 fixture-coverage,refusal-behavior ATTEMPT_KEY FIXTURE_PATH FIXTURE_SHA256
+/agent verify-pr OWNER/REPO #PR HEAD_SHA BASE_SHA synthetic-fixtures-v1 fixture-coverage,refusal-behavior ATTEMPT_KEY FIXTURE_PATH FIXTURE_SHA256
 ```
 
-All SHAs are full lowercase commit IDs. Choose a fresh 32-digit lowercase hex
-`ATTEMPT_KEY` for each independently authorized request, even on the same SHA.
+Use full lowercase commit IDs for revisions. In the same comment, name the
+reviewed regular fixture under `tests/` as `FIXTURE_PATH` and its 64-digit lowercase
+SHA-256 as `FIXTURE_SHA256` (hash the exact blob bytes, including any final newline).
+Choose a fresh 32-digit lowercase hex `ATTEMPT_KEY` for each independently
+authorized request, even on the same SHA.
 An Issue pins the current default branch tip; its dependencies must be verified
 complete. A PR pins its current HEAD and its base, which must be the current
 default branch and tip. The request author, repository owner, and authenticated
-account must all be `yDog-1`. A missing, edited, minimized, or duplicate owner
-request with the same key, stale target, or incomplete comment listing blocks
-admission. At most 100 comments can be verified, and there must be room for the
+account must all be `yDog-1`. A missing, edited, minimized, or duplicate exact
+owner request, stale target, or incomplete comment listing blocks admission. At most 100 comments can be verified, and there must be room for the
 report before launch and POST.
 
-The comment alone does not start anything. As the operator, review the fixture
-at the exact GitHub revision, prepare an owner-owned private JSON file (mode
-`0600` or `0400`), and call the packaged launcher explicitly:
+The comment alone does not start anything. Copy its pins into a private local
+JSON configuration file owned by the invoking Unix user (mode `0600` or `0400`),
+and call the packaged launcher explicitly. The file opts in locally but does
+not independently authenticate the operator: processes sharing a Unix UID can
+access or replace such configuration. Only the verified GitHub owner comment
+authorizes the exact revision, profile, path, and digest. Another fixture at
+the same commit needs a new owner request.
 
 ```sh
-issue-dev verify-evidence yDog-1/example /absolute/private/approval.json
+issue-dev verify-evidence yDog-1/example /absolute/private/verification.json
 ```
 
 For example (replace all IDs, SHAs, paths, and keys with the actual pins):
@@ -296,11 +302,11 @@ For example (replace all IDs, SHAs, paths, and keys with the actual pins):
     "base_ref": "main",
     "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     "profile": "synthetic-fixtures-v1",
-    "categories": "fixture-coverage,refusal-behavior"
+    "categories": "fixture-coverage,refusal-behavior",
+    "evidence_path": "tests/verification-fixture.json",
+    "fixture_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
   },
-  "git_dir": "/absolute/local/example/.git",
-  "evidence_path": "tests/verification-fixture.json",
-  "fixture_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  "git_dir": "/absolute/local/example/.git"
 }
 ```
 
@@ -311,8 +317,8 @@ controller reads a regular `tests/` blob at that SHA, not a worktree file, check
 its exact bytes against `fixture_sha256` (including any final newline), and
 never fetches a missing object, checks out source, or follows a fixture symlink.
 The repository allowlist, automation enable switch, and managed generation still
-apply. The launcher supplies the packaged worker and Bubblewrap; the approval
-cannot specify a command, tool, provider, or executable path. The command is
+apply. The launcher supplies the packaged worker and Bubblewrap; the local
+configuration cannot specify a command, tool, provider, or executable path. The command is
 not wired to the scheduler or GitHub events.
 
 The reviewed profile calls 18 fixed positive controls (`fixture-01` through
@@ -349,7 +355,7 @@ Reinvoking the same request does not rerun the profile or repost. A distinct
 owner request with a fresh key can collect new evidence on the same SHA with its
 own journal and receipt; it does not settle an older attempt. For an uncertain
 POST, use the recovery rules above with the original, still-current pin and set
-`confirm_absent_attempt` in its approval only with independent proof of no
+`confirm_absent_attempt` in its local configuration only with independent proof of no
 comment creation. A failed or interrupted run is not automatically retried. A
 CLI exit of zero means the report was delivered, not that the profile passed.
 Nothing here

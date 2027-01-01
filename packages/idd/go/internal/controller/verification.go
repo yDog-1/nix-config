@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,9 +27,7 @@ type VerificationConfig struct {
 	Enabled              bool
 	Allowlist            []string
 	Request              github.VerificationRequest
-	Approval             investigator.Approval
 	Backend              investigator.Backend // packaged Bubblewrap and worker; no model
-	EvidencePath         string               // pinned regular blob under tests/
 	GitDir               string               // explicitly trusted local object database
 	ConfirmAbsentAttempt uint64               // same independently verified recovery as investigation
 }
@@ -44,18 +43,16 @@ type VerificationResult struct {
 }
 
 var (
-	verificationEvidencePath = regexp.MustCompile(`^tests/(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*$`)
-	verificationJobID        = regexp.MustCompile(`^verification-[a-f0-9]{32}$`)
-	verificationBlobID       = regexp.MustCompile(`^[a-f0-9]{40}$`)
-	errVerificationManual    = errors.New("unsupported verification prerequisites; manual evidence required")
+	verificationJobID     = regexp.MustCompile(`^verification-[a-f0-9]{32}$`)
+	verificationBlobID    = regexp.MustCompile(`^[a-f0-9]{40}$`)
+	errVerificationManual = errors.New("unsupported verification prerequisites; manual evidence required")
 )
 
 // DeliverVerification is explicit and opt-in; it is not a review, scheduler,
 // check or status transition. The packaged profile never executes source code.
 func DeliverVerification(ctx context.Context, api VerificationAPI, cfg VerificationConfig, state string) (VerificationResult, error) {
-	r, pin := cfg.Request, cfg.Approval
-	if ctx.Err() != nil || !cfg.Enabled || !enabled(state) || r.Repo != api.Repository() || !slices.Contains(cfg.Allowlist, r.Repo) ||
-		pin.Repo != r.Repo || pin.Issue != int64(r.Number) || pin.Revision != r.Revision || cfg.Backend.Model != "" {
+	r := cfg.Request
+	if ctx.Err() != nil || !cfg.Enabled || !enabled(state) || r.Repo != api.Repository() || !slices.Contains(cfg.Allowlist, r.Repo) || cfg.Backend.Model != "" {
 		return VerificationResult{}, errInvestigationNotAdmitted
 	}
 	projection, err := readVerificationFixture(ctx, cfg)
@@ -65,8 +62,13 @@ func DeliverVerification(ctx context.Context, api VerificationAPI, cfg Verificat
 	return deliverVerification(ctx, api, cfg, state, projection, cfg.Backend.RunVerification)
 }
 
-func validEvidencePath(path string) bool {
-	return len(path) <= 200 && verificationEvidencePath.MatchString(path)
+func verificationPin(r github.VerificationRequest) (investigator.Approval, bool) {
+	if !r.Valid() {
+		return investigator.Approval{}, false
+	}
+	pin := investigator.Approval{Repo: r.Repo, Issue: int64(r.Number), Revision: r.Revision}
+	_, err := hex.Decode(pin.Digest[:], []byte(r.FixtureSHA256))
+	return pin, err == nil
 }
 
 func verificationMarkerScope(r github.VerificationRequest) string {
@@ -74,18 +76,15 @@ func verificationMarkerScope(r github.VerificationRequest) string {
 }
 
 func deliverVerification(ctx context.Context, api VerificationAPI, cfg VerificationConfig, state, projection string, run reportRunner) (VerificationResult, error) {
-	r, pin := cfg.Request, cfg.Approval
-	if !r.Valid() || r.Repo != pin.Repo || int64(r.Number) != pin.Issue || r.Revision != pin.Revision || cfg.Backend.Model != "" ||
-		!validEvidencePath(cfg.EvidencePath) || !pin.Matches(projection) {
+	r := cfg.Request
+	pin, ok := verificationPin(r)
+	if !ok || cfg.Backend.Model != "" || !pin.Matches(projection) {
 		return VerificationResult{}, errVerificationManual
 	}
 	if _, ok := verification.ParseFixture(projection); !ok {
 		return VerificationResult{}, errVerificationManual
 	}
-	encoded, err := json.Marshal(struct {
-		Request      github.VerificationRequest
-		EvidencePath string
-	}{r, cfg.EvidencePath})
+	encoded, err := json.Marshal(r)
 	if err != nil {
 		return VerificationResult{}, errVerificationManual
 	}
@@ -128,7 +127,7 @@ func deliverVerification(ctx context.Context, api VerificationAPI, cfg Verificat
 			if !validatedSummary() {
 				return "", false
 			}
-			return renderVerification(r, cfg.EvidencePath, summary), true
+			return renderVerification(r, summary), true
 		},
 	})
 	result := VerificationResult{Delivery: delivery}
@@ -143,7 +142,7 @@ func deliverVerification(ctx context.Context, api VerificationAPI, cfg Verificat
 	return result, err
 }
 
-func renderVerification(r github.VerificationRequest, evidencePath string, summary verification.Summary) string {
+func renderVerification(r github.VerificationRequest, summary verification.Summary) string {
 	kind, base := "Issue", ""
 	if r.Kind == github.VerifyPR {
 		kind, base = "PR", fmt.Sprintf(" · base `%s`", r.Base)
@@ -158,5 +157,5 @@ func renderVerification(r github.VerificationRequest, evidencePath string, summa
 		"Result: **%s** (synthetic profile only).\n\n%s- `refusal-control`: `%s`\n\n"+
 		"This report does not run product tests or satisfy any review, CI, release, or merge requirement.\n\n",
 		r.Repo, kind, r.Number, r.Revision, base, r.RequestID, summary.Profile, summary.Categories,
-		r.Repo, r.Revision, evidencePath, summary.Digest, summary.Outcome, lines.String(), summary.Refusal)
+		r.Repo, r.Revision, r.EvidencePath, r.FixtureSHA256, summary.Outcome, lines.String(), summary.Refusal)
 }

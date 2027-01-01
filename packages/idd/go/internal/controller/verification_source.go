@@ -17,7 +17,8 @@ import (
 // never checks out a file, applies filters, follows a tree symlink, or fetches
 // a missing object. It returns exact blob bytes, including a final newline.
 func readVerificationFixture(ctx context.Context, cfg VerificationConfig) (string, error) {
-	if !filepath.IsAbs(cfg.GitDir) || filepath.Clean(cfg.GitDir) != cfg.GitDir || !cfg.Request.Valid() || !validEvidencePath(cfg.EvidencePath) {
+	pin, valid := verificationPin(cfg.Request)
+	if !valid || !filepath.IsAbs(cfg.GitDir) || filepath.Clean(cfg.GitDir) != cfg.GitDir {
 		return "", errVerificationManual
 	}
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
@@ -40,14 +41,15 @@ func readVerificationFixture(ctx context.Context, cfg VerificationConfig) (strin
 	if typ, err := read("cat-file", "-t", revision); err != nil || typ != "commit\n" {
 		return "", errVerificationManual
 	}
-	entry, err := read("ls-tree", revision, "--", cfg.EvidencePath)
+	evidencePath := cfg.Request.EvidencePath
+	entry, err := read("ls-tree", revision, "--", evidencePath)
 	meta, path, ok := strings.Cut(entry, "\t")
 	parts := strings.Split(meta, " ")
-	if err != nil || !ok || path != cfg.EvidencePath+"\n" || len(parts) != 3 ||
+	if err != nil || !ok || path != evidencePath+"\n" || len(parts) != 3 ||
 		(parts[0] != "100644" && parts[0] != "100755") || parts[1] != "blob" || !verificationBlobID.MatchString(parts[2]) {
 		return "", errVerificationManual
 	}
-	if raw, err := read("cat-file", "blob", parts[2]); err == nil && cfg.Approval.Matches(raw) {
+	if raw, err := read("cat-file", "blob", parts[2]); err == nil && pin.Matches(raw) {
 		return raw, nil
 	}
 	return "", errVerificationManual

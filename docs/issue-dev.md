@@ -76,7 +76,7 @@ systemctl --user stop issue-dev-poll.timer issue-dev-poll.service
 
 ### IssueまたはPRの不足している証拠を確認する（合成テスト専用）
 
-調査や実装とは別に、`yDog-1` はOpenのIssueまたは既存PRで、[証拠確認の書式](../packages/idd/go/README.md#evidence-only-verification-synthetic)を使って対象のコミットと必要な証拠を明示できます。コメントだけでは起動しません。オーナーが対象、元のコメント、合成テストのプロファイル、コミット内の入力を非公開の承認ファイルに固定し、`issue-dev verify-evidence OWNER/REPO /absolute/private/approval.json` を明示的に実行します。コントローラは固定したコミットから入力を読み取り、隔離された実行環境で確認します。同じ依頼は再実行せず、同じSHAで追加検証する場合は新しい承認キーとコメントを使います。未対応のテストや前提条件は人が確認します。
+調査や実装とは別に、`yDog-1` はOpenのIssueまたは既存PRで、[証拠確認の書式](../packages/idd/go/README.md#evidence-only-verification-synthetic)を使って対象コミット、必要な証拠、合成入力のパスとSHA-256を元のコメントに固定します。コメントだけでは起動しません。ローカルの非公開設定ファイルに同じ値を指定し、`issue-dev verify-evidence OWNER/REPO /absolute/private/verification.json` を明示的に実行します。ファイルの所有者やパーミッションだけではオーナーの承認を証明できないため、コントローラは元のGitHubコメントと照合してから、固定したコミットの入力を隔離環境で確認します。同じ依頼は再実行せず、同じSHAで追加検証する場合は新しい承認キーとコメントを使います。未対応のテストや前提条件は人が確認します。
 
 結果は合成テストの成功、証拠不足、合成テストで確認した不一致、実行環境の失敗を区別します。確認できた報告だけを依頼元に投稿し、配信を別に記録します。ソースやブランチの変更、報告専用PRの作成、定期実行は行わず、必須CI、レビュー、手動保留、マージの条件も変えません。
 

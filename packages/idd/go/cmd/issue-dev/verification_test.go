@@ -15,20 +15,21 @@ import (
 	"idd/internal/verification"
 )
 
-func TestOperatorVerificationApproval(t *testing.T) {
+func TestOperatorVerificationConfiguration(t *testing.T) {
 	root := t.TempDir()
 	repo := "yDog-1/fixture"
-	path := filepath.Join(root, "approval.json")
+	path := filepath.Join(root, "verification.json")
 	for _, kind := range []github.VerificationTarget{github.VerifyIssue, github.VerifyPR} {
 		t.Run(string(kind), func(t *testing.T) {
 			r := github.VerificationRequest{
 				Kind: kind, Repo: repo, Number: 7, TargetID: "TARGET_1", RequestID: "IC_1", AttemptKey: strings.Repeat("a", 32),
 				Revision: strings.Repeat("b", 40), BaseRef: "main", Profile: verification.Profile, Categories: verification.Categories,
+				EvidencePath: "tests/fixture.json", FixtureSHA256: strings.Repeat("d", 64),
 			}
 			if kind == github.VerifyPR {
 				r.Base = strings.Repeat("c", 40)
 			}
-			c := verificationFile{Version: 1, Enabled: true, Request: r, GitDir: filepath.Join(root, "nonexistent.git"), EvidencePath: "tests/fixture.json", Digest: strings.Repeat("d", 64)}
+			c := verificationFile{Version: 1, Enabled: true, Request: r, GitDir: filepath.Join(root, "nonexistent.git")}
 			data, err := json.Marshal(c)
 			if err != nil {
 				t.Fatal(err)
@@ -41,8 +42,8 @@ func TestOperatorVerificationApproval(t *testing.T) {
 			}
 			write(data)
 			cfg, err := loadVerification(path, repo)
-			if err != nil || cfg.Request != r || cfg.Approval.Revision != r.Revision || cfg.Approval.Issue != 7 || !cfg.Enabled {
-				t.Fatalf("loaded approval = %+v, %v", cfg, err)
+			if err != nil || cfg.Request != r || !cfg.Enabled {
+				t.Fatalf("loaded configuration = %+v, %v", cfg, err)
 			}
 			// Dispatch through the real subcommand. The missing Git object DB
 			// must fail locally before it could read or write on GitHub.
@@ -69,10 +70,12 @@ func TestOperatorVerificationApproval(t *testing.T) {
 				strings.Replace(string(data), `"enabled":true`, `"enabled":false,"Enabled":true`, 1),
 				strings.Replace(string(data), `"kind":`, `"Kind":"other","kind":`, 1),
 				strings.Replace(string(data), `"enabled":true`, `"enabled":true,"command":"run"`, 1),
+				strings.Replace(string(data), `"enabled":true`, `"enabled":true,"evidence_path":"tests/extra.json"`, 1),
+				strings.Replace(string(data), `,"fixture_sha256":"`+r.FixtureSHA256+`"`, "", 1),
 			} {
 				write([]byte(bad))
 				if _, err := loadVerification(path, repo); err == nil {
-					t.Fatal("malformed approval accepted")
+					t.Fatal("malformed configuration accepted")
 				}
 			}
 			write(data)
@@ -80,7 +83,7 @@ func TestOperatorVerificationApproval(t *testing.T) {
 				t.Fatal(err)
 			}
 			if _, err := loadVerification(path, repo); err == nil {
-				t.Fatal("non-private approval accepted")
+				t.Fatal("non-private configuration accepted")
 			}
 			if err := os.Chmod(path, 0600); err != nil {
 				t.Fatal(err)

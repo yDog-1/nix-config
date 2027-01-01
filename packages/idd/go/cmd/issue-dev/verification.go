@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,7 +14,6 @@ import (
 
 	"idd/internal/controller"
 	"idd/internal/github"
-	"idd/internal/investigator"
 )
 
 type verificationFile struct {
@@ -23,12 +21,10 @@ type verificationFile struct {
 	Enabled              bool                       `json:"enabled"`
 	Request              github.VerificationRequest `json:"request"`
 	GitDir               string                     `json:"git_dir"`
-	EvidencePath         string                     `json:"evidence_path"`
-	Digest               string                     `json:"fixture_sha256"`
 	ConfirmAbsentAttempt uint64                     `json:"confirm_absent_attempt,omitempty"`
 }
 
-var errVerificationConfig = errors.New("verification requires an explicit, private owner approval file with valid pins")
+var errVerificationConfig = errors.New("verification requires an explicit private configuration file with valid request pins")
 
 func loadVerification(path, repo string) (controller.VerificationConfig, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
@@ -55,17 +51,9 @@ func loadVerification(path, repo string) (controller.VerificationConfig, error) 
 		c.Request.Repo != repo || !c.Request.Valid() || !filepath.IsAbs(c.GitDir) || filepath.Clean(c.GitDir) != c.GitDir {
 		return controller.VerificationConfig{}, errVerificationConfig
 	}
-	var pin investigator.Approval
-	if len(c.Digest) != hex.EncodedLen(len(pin.Digest)) || c.Digest != strings.ToLower(c.Digest) {
-		return controller.VerificationConfig{}, errVerificationConfig
-	}
-	if _, err := hex.Decode(pin.Digest[:], []byte(c.Digest)); err != nil || pin.Digest == ([32]byte{}) {
-		return controller.VerificationConfig{}, errVerificationConfig
-	}
-	pin.Repo, pin.Issue, pin.Revision = repo, int64(c.Request.Number), c.Request.Revision
 	return controller.VerificationConfig{
-		Enabled: true, Allowlist: []string{repo}, Request: c.Request, Approval: pin,
-		GitDir: c.GitDir, EvidencePath: c.EvidencePath, ConfirmAbsentAttempt: c.ConfirmAbsentAttempt,
+		Enabled: true, Allowlist: []string{repo}, Request: c.Request,
+		GitDir: c.GitDir, ConfirmAbsentAttempt: c.ConfirmAbsentAttempt,
 	}, nil
 }
 
@@ -101,7 +89,7 @@ func uniqueVerificationFields(d *json.Decoder, depth int) bool {
 
 func verifyEvidence(ctx context.Context, e controller.Engine, args []string, allowed bool) int {
 	if len(args) != 3 || !allowed {
-		e.Log("usage: issue-dev verify-evidence OWNER/REPO /absolute/private/approval.json (repository must be allowlisted)")
+		e.Log("usage: issue-dev verify-evidence OWNER/REPO /absolute/private/verification.json (repository must be allowlisted)")
 		return 2
 	}
 	cfg, err := loadVerification(args[2], e.Repo)

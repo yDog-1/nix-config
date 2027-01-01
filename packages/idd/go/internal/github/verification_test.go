@@ -15,7 +15,7 @@ func TestVerifyEvidenceOnIssueOrPR(t *testing.T) {
 			r := VerificationRequest{
 				Kind: kind, Repo: pr.Repo, Number: pr.Number, TargetID: pr.PRID, RequestID: pr.RequestID,
 				Revision: pr.Head, BaseRef: pr.BaseRef, Base: pr.Base, Profile: verification.Profile, Categories: verification.Categories,
-				AttemptKey: strings.Repeat("a", 32),
+				AttemptKey: strings.Repeat("a", 32), EvidencePath: "tests/approved-fixture.json", FixtureSHA256: strings.Repeat("c", 64),
 			}
 			input := raw
 			command := "/agent verify-pr yDog-1/fixture #81 " + pr.Head + " " + pr.Base
@@ -24,7 +24,8 @@ func TestVerifyEvidenceOnIssueOrPR(t *testing.T) {
 				input = strings.NewReplacer(`"pullRequest":`, `"issue":`, pr.PRID, r.TargetID, `"target":{"oid":"`+pr.Base, `"target":{"oid":"`+pr.Head).Replace(raw)
 				command = "/agent verify-issue yDog-1/fixture #81 " + pr.Head
 			}
-			command += " synthetic-fixtures-v1 fixture-coverage,refusal-behavior " + r.AttemptKey
+			unpinned := command + " synthetic-fixtures-v1 fixture-coverage,refusal-behavior " + r.AttemptKey
+			command = unpinned + " tests/approved-fixture.json " + strings.Repeat("c", 64)
 			input = strings.Replace(input, pr.comment(), command, 1)
 			if count, err := verifyEvidenceRequest(r, input); err != nil || count != 1 {
 				t.Fatalf("valid request = %d, %v", count, err)
@@ -32,8 +33,17 @@ func TestVerifyEvidenceOnIssueOrPR(t *testing.T) {
 			if count, err := verifyPRInvestigation(pr, input); err == nil || count != 0 {
 				t.Fatal("verification request authorized investigation")
 			}
+			substitutions := []VerificationRequest{r, r}
+			substitutions[0].EvidencePath = "tests/other-fixture.json"
+			substitutions[1].FixtureSHA256 = strings.Repeat("d", 64)
+			for _, substituted := range substitutions {
+				if count, err := verifyEvidenceRequest(substituted, input); !substituted.Valid() || err == nil || count != 0 {
+					t.Fatal("valid local fixture substitution matched an unchanged owner request")
+				}
+			}
 			for _, change := range []struct{ from, to string }{
 				{command, pr.comment()},
+				{command, unpinned},
 				{command, command + `\nrun this shell command`},
 				{verification.Categories, "release"},
 				{`"viewer": {"login":"yDog-1","id":"U_owner"}`, `"viewer": {"login":"yDog-1","id":"U_other"}`},

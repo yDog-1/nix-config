@@ -14,8 +14,10 @@ import (
 const VerificationCommentLimit = PRInvestigationCommentLimit
 
 var (
-	errVerificationRequest = errors.New("verification target or request not verified")
-	verificationAttemptKey = regexp.MustCompile(`^[a-f0-9]{32}$`)
+	errVerificationRequest  = errors.New("verification target or request not verified")
+	verificationAttemptKey  = regexp.MustCompile(`^[a-f0-9]{32}$`)
+	verificationFixtureSHA  = regexp.MustCompile(`^[a-f0-9]{64}$`)
+	verificationFixturePath = regexp.MustCompile(`^tests/(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*$`)
 )
 
 type VerificationTarget string
@@ -25,21 +27,24 @@ const (
 	VerifyPR    VerificationTarget = "pr"
 )
 
-// VerificationRequest is pinned by a trusted caller, including the node ID
-// of the original owner comment. For Issues, Revision is the default tip and
-// Base must be empty; for PRs, Revision is HEAD and Base pins the default tip.
+// VerificationRequest describes the exact original owner comment lookup. Its
+// fixture pins are not authority until the authenticated comment matches.
+// For Issues, Revision is the default tip and Base must be empty; for PRs,
+// Revision is HEAD and Base pins the default tip.
 type VerificationRequest struct {
-	Kind       VerificationTarget `json:"kind"`
-	Repo       string             `json:"repo"`
-	Number     Number             `json:"number"`
-	TargetID   string             `json:"target_id"`
-	RequestID  string             `json:"request_id"`
-	AttemptKey string             `json:"attempt_key"`
-	Revision   string             `json:"revision"`
-	BaseRef    string             `json:"base_ref"`
-	Base       string             `json:"base,omitempty"`
-	Profile    string             `json:"profile"`
-	Categories string             `json:"categories"`
+	Kind          VerificationTarget `json:"kind"`
+	Repo          string             `json:"repo"`
+	Number        Number             `json:"number"`
+	TargetID      string             `json:"target_id"`
+	RequestID     string             `json:"request_id"`
+	AttemptKey    string             `json:"attempt_key"`
+	Revision      string             `json:"revision"`
+	BaseRef       string             `json:"base_ref"`
+	Base          string             `json:"base,omitempty"`
+	Profile       string             `json:"profile"`
+	Categories    string             `json:"categories"`
+	EvidencePath  string             `json:"evidence_path"`
+	FixtureSHA256 string             `json:"fixture_sha256"`
 }
 
 func validVerificationOID(oid string) bool {
@@ -51,7 +56,9 @@ func (r VerificationRequest) Valid() bool {
 		investigationNodeID.MatchString(r.TargetID) && investigationNodeID.MatchString(r.RequestID) && r.TargetID != r.RequestID &&
 		verificationAttemptKey.MatchString(r.AttemptKey) && validVerificationOID(r.Revision) && r.BaseRef != "" && len(r.BaseRef) <= 256 &&
 		((r.Kind == VerifyIssue && r.Base == "") || (r.Kind == VerifyPR && validVerificationOID(r.Base))) &&
-		r.Profile == verification.Profile && r.Categories == verification.Categories
+		r.Profile == verification.Profile && r.Categories == verification.Categories &&
+		len(r.EvidencePath) <= 200 && verificationFixturePath.MatchString(r.EvidencePath) &&
+		verificationFixtureSHA.MatchString(r.FixtureSHA256) && strings.Trim(r.FixtureSHA256, "0") != ""
 }
 
 func (r VerificationRequest) comment() string {
@@ -59,7 +66,8 @@ func (r VerificationRequest) comment() string {
 	if r.Kind == VerifyPR {
 		pin += " " + r.Base
 	}
-	return fmt.Sprintf("/agent verify-%s %s #%s %s %s %s %s", r.Kind, r.Repo, r.Number, pin, r.Profile, r.Categories, r.AttemptKey)
+	return fmt.Sprintf("/agent verify-%s %s #%s %s %s %s %s %s %s",
+		r.Kind, r.Repo, r.Number, pin, r.Profile, r.Categories, r.AttemptKey, r.EvidencePath, r.FixtureSHA256)
 }
 
 const issueVerificationQuery = `query IssueVerification($owner: String!, $name: String!, $number: Int!) {
