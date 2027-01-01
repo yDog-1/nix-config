@@ -132,7 +132,15 @@
       layat = inputs.layat.packages.${system}.layat;
     };
 
-    lib = {inherit mkLayatManifest;};
+    lib = {
+      inherit mkLayatManifest;
+      # Run explicitly on the exact PR head, not the merge-ref flake check.
+      iddInvestigationCheck = import ./nix/idd-investigation-test.nix {
+        inherit pkgs;
+        idd = self.packages.${system}.idd;
+        revision = self.rev or "dirty";
+      };
+    };
 
     # Keep the pure build exercising live-link manifest generation, but make
     # layat's source preflight reject it before any files can be placed.

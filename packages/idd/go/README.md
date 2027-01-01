@@ -121,8 +121,9 @@ job state, or controller authentication. Stderr is discarded. Network namespace
 isolation and seccomp deny socket creation and `io_uring`. The worker is limited
 to 64 KiB of input, 4 KiB of output, one CPU second, 1 GiB of virtual address space,
 16 file descriptors and 16 Go threads. The launcher also enforces a two-second
-wall deadline, propagates cancellation, and uses Bubblewrap's parent-death and
-PID namespace cleanup. Partial output is discarded on failure.
+wall deadline and cancels the dedicated launch process group, including during
+Bubblewrap setup. The sandbox cannot leave that group; Bubblewrap also uses
+parent-death and PID namespace cleanup. Partial output is discarded on failure.
 
 This requires non-root x86-64 Linux with Bubblewrap, unprivileged user namespaces,
 PID/network/IPC/UTS/cgroup and mount namespaces, nested user namespace disabling,
@@ -134,13 +135,18 @@ scheduling limits, result validation, journaling and delivery are not enabled.
 Any real model/provider path needs a separately approved design, credentials
 and network policy that do not reuse the controller's authority.
 
-To exercise the actual sandbox on a compatible machine, use a trusted Bubblewrap
-binary and only the built-in synthetic fixtures. The test fails, rather than
-skipping, when that path is supplied but the boundary cannot be established:
+The ordinary Go suite does not exercise kernel isolation. The separate
+`investigation-isolation` PR job checks out the exact PR head and runs the
+packaged static worker and synthetic fixtures as a non-root user in a disposable
+Linux guest without a network interface. Its build log identifies the revision
+and records each required test: controller admission and snapshot identity,
+denied access and bounded output, cancellation during namespace setup with
+observed cleanup, and hard resource limits. Missing or skipped tests fail the
+VM check. To reproduce from a clean checkout of the same revision:
 
 ```sh
-cd packages/idd/go
-IDD_TEST_BWRAP=/absolute/path/to/bwrap go test -count=1 ./internal/investigator
+result=$(nix build --no-link --print-out-paths .#lib.iddInvestigationCheck)
+nix log "$result"
 ```
 
 ## Offline checks

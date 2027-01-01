@@ -97,19 +97,30 @@ func (b Backend) run(ctx context.Context, snapshot string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	filter, err := socketFilter()
+	filter, err := sandboxFilter()
 	if err != nil {
 		return "", ErrUnavailable
 	}
 	defer filter.Close()
 	cmd := exec.CommandContext(ctx, b.Bubblewrap,
 		"--unshare-user", "--unshare-pid", "--unshare-net", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup",
-		"--disable-userns", "--cap-drop", "ALL", "--new-session", "--die-with-parent",
+		"--disable-userns", "--cap-drop", "ALL", "--die-with-parent",
 		"--clearenv", "--setenv", "GOMAXPROCS", "1", "--setenv", "GOMEMLIMIT", "32MiB",
 		"--ro-bind", b.Worker, "/worker", "--remount-ro", "/", "--chdir", "/", "--seccomp", "3", "--", "/worker")
 	// No parent environment, cwd, terminal, or inherited application FDs.
 	cmd.Env = []string{}
 	cmd.Dir = "/"
+	// Start the whole launch in a dedicated session before bwrap forks.
+	// Killing only its monitor can miss descendants during setup, before
+	// bwrap arms parent-death handling in its PID namespace leader.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.Cancel = func() error {
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
 	cmd.ExtraFiles = []*os.File{filter}
 	cmd.Stdin = strings.NewReader(snapshot)
 	var stdout boundedOutput
@@ -139,8 +150,8 @@ func (b *boundedOutput) Write(p []byte) (int, error) {
 
 // The network namespace removes host networking; also deny socket creation
 // (including families not scoped by that namespace) and io_uring operations.
-// Reject other syscall ABIs instead of accidentally allowing their numbers.
-func socketFilter() (*os.File, error) {
+// Prevent leaving the launcher's process group and reject other syscall ABIs.
+func sandboxFilter() (*os.File, error) {
 	const (
 		load            = 0x20
 		eq              = 0x15
@@ -162,7 +173,7 @@ func socketFilter() (*os.File, error) {
 		{Code: ge, Jf: 1, K: 0x40000000}, // x32 syscall bit
 		{Code: ret, K: killProcess},
 	}
-	for _, nr := range []uint32{syscall.SYS_SOCKET, syscall.SYS_SOCKETPAIR, ioUringSetup, ioUringEnter, ioUringRegister} {
+	for _, nr := range []uint32{syscall.SYS_SOCKET, syscall.SYS_SOCKETPAIR, syscall.SYS_SETSID, syscall.SYS_SETPGID, ioUringSetup, ioUringEnter, ioUringRegister} {
 		program = append(program, syscall.SockFilter{Code: eq, Jf: 1, K: nr}, syscall.SockFilter{Code: ret, K: deny})
 	}
 	program = append(program, syscall.SockFilter{Code: ret, K: allow})

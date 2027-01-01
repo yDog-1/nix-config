@@ -19,6 +19,7 @@ func main() {
 	case "overflow":
 		fmt.Print(strings.Repeat("x", 8192))
 	case "block":
+		fmt.Print("partial output must not escape on timeout")
 		// Keep the worker alive without a filesystem or network endpoint.
 		read, write, err := os.Pipe()
 		if err != nil {
@@ -51,6 +52,10 @@ func main() {
 				fmt.Print("socket creation not denied by filter")
 				return
 			}
+		}
+		if _, err := syscall.Setsid(); err != syscall.EPERM || syscall.Setpgid(0, 0) != syscall.EPERM {
+			fmt.Print("process group escape not denied by filter")
+			return
 		}
 		if syscall.Getppid() > 1 {
 			fmt.Print("unexpected PID namespace")
