@@ -23,7 +23,13 @@
     test "$(ls /sys/class/net)" = lo
     "$IDD_TEST_BWRAP" --version
     check() {
-      "$1" -test.v -test.timeout=45s -test.run="^$2$" | tee "/tmp/$2.log"
+      local -a statuses
+      "$1" -test.v -test.timeout=45s -test.run="^$2$" | tee "/tmp/$2.log" || {
+        statuses=("''${PIPESTATUS[@]}")
+        printf 'Isolated fixture %s failed (test exit=%s, tee exit=%s)\n' \
+          "$2" "''${statuses[0]}" "''${statuses[1]}" >&2
+        return 1
+      }
       grep -F -- "--- PASS: $2 (" "/tmp/$2.log"
       if grep -Fq -- '--- SKIP:' "/tmp/$2.log"; then
         return 1
@@ -58,6 +64,9 @@ in
       };
     };
     testScript = ''
+      from datetime import timedelta
+
+      machine.wait_for_unit("multi-user.target", timeout=timedelta(seconds=60))
       print(machine.succeed("${pkgs.util-linux}/bin/runuser -u investigator -- ${test}"))
     '';
   }
