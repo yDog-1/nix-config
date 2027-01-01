@@ -79,7 +79,9 @@ func TestInvestigationReportReconcilesReceipt(t *testing.T) {
 			state, api, cfg := reportFixture(t)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
+			var firstBody string
 			api.post = func(body string) error {
+				firstBody = body
 				switch kind {
 				case "read failed after POST":
 					api.readErr = fakeReportFailure
@@ -117,7 +119,12 @@ func TestInvestigationReportReconcilesReceipt(t *testing.T) {
 				t.Fatalf("duplicate publication or model run: POSTs=%d runs=%d", api.posts, calls)
 			}
 			if want == ReportUncertain {
-				api.post = api.record
+				api.post = func(body string) error {
+					if body == firstBody {
+						t.Fatal("retry reused the first intent's receipt")
+					}
+					return api.record(body)
+				}
 				cfg.ConfirmAbsentAttempt = 2 // wrong receipt must not authorize a retry
 				if got, _ := deliverInvestigationReport(context.Background(), api, cfg, state, executionIssue, reportSnapshot, run); got != ReportUncertain || api.posts != 1 {
 					t.Fatal("stale attestation was accepted")
@@ -131,17 +138,42 @@ func TestInvestigationReportReconcilesReceipt(t *testing.T) {
 	}
 }
 
+func TestInvestigationReportRejectsPreexistingReport(t *testing.T) {
+	for _, receipt := range []string{"", strings.Repeat("a", 32)} {
+		state, api, cfg := reportFixture(t)
+		body := renderInvestigationReport(cfg.Approval, investigator.ProjectionReport(reportSnapshot))
+		_ = api.record(body + reportMarker(receipt))
+		got, err := deliverInvestigationReport(context.Background(), api, cfg, state, executionIssue, reportSnapshot, mockedReport)
+		if got != ReportNotDelivered || !errors.Is(err, errReportReceipt) || api.posts != 0 || len(api.comments) != 1 {
+			t.Fatalf("preexisting report settled or replaced: %q %v, POSTs=%d", got, err, api.posts)
+		}
+		lock, file, err := lockReportJournal(state, executionRepo, executionIssue)
+		if err != nil {
+			t.Fatal(err)
+		}
+		j, err := readReportJournal(lock, file, cfg.Approval)
+		_ = lock.Close()
+		if err != nil || j.PostAttempts != 0 || j.CommentID != 0 || j.Receipt != "" {
+			t.Fatal("preexisting report changed the delivery journal")
+		}
+	}
+}
+
 func TestInvestigationReportDoesNotAdoptConflictingReceipt(t *testing.T) {
-	for _, kind := range []string{"wrong author", "changed body", "duplicate", "wrong issue identity"} {
+	for _, kind := range []string{"wrong author", "changed body", "duplicate", "wrong issue identity", "legacy marker", "wrong receipt"} {
 		t.Run(kind, func(t *testing.T) {
 			state, api, cfg := reportFixture(t)
-			api.post = func(string) error { return fakeReportFailure }
+			var body string
+			api.post = func(sent string) error {
+				body = sent
+				return fakeReportFailure
+			}
 			ctx := context.Background()
 			if got, _ := deliverInvestigationReport(ctx, api, cfg, state, executionIssue, reportSnapshot, mockedReport); got != ReportUncertain {
 				t.Fatalf("fixture did not leave an unresolved receipt: %q", got)
 			}
-			body := renderInvestigationReport(cfg.Approval, investigator.ProjectionReport(reportSnapshot))
 			_ = api.record(body)
+			plain := renderInvestigationReport(cfg.Approval, investigator.ProjectionReport(reportSnapshot))
 			switch kind {
 			case "wrong author":
 				api.comments[0].User.Login = "other-user"
@@ -150,6 +182,15 @@ func TestInvestigationReportDoesNotAdoptConflictingReceipt(t *testing.T) {
 				cfg.ConfirmAbsentAttempt = 1 // conflict blocks even explicit recovery
 			case "duplicate":
 				_ = api.record(body)
+			case "legacy marker":
+				api.comments[0].Body = plain + reportMarker("")
+			case "wrong receipt":
+				// Same content but a different marker from the outstanding intent.
+				wrong := plain + reportMarker(strings.Repeat("a", 32))
+				if wrong == body {
+					wrong = plain + reportMarker(strings.Repeat("b", 32))
+				}
+				api.comments[0].Body = wrong
 			case "wrong issue identity":
 				api.alter = func(issue *github.Issue) { issue.ID = "different-issue" }
 			}

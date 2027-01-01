@@ -174,18 +174,21 @@ The private state journal is under `STATE/investigation-reports/`, separate from
 preflight receipts, implementation reservations, and review. Its JSON records the
 pin, GitHub Issue ID, run start and attempt times, validation verdict, POST intent
 sequence (`post_attempts`), known absences (`confirmed_absent_through`), and the
-confirmed `comment_id`, if any. `confirmed-no-delivery` is not success; invalid,
-failed, and interrupted attempts never publish or silently rerun. Only an exact
-owner-authored body read from that Issue returns `delivered`. A crash or lost
-response after a durable POST intent can leave `delivery-uncertain`, even when
-GitHub did not get the request.
+confirmed `comment_id`, if any. Each POST intent gets a unique `receipt`, saved
+before POST and included in the comment marker. `confirmed-no-delivery` is not
+success; invalid, failed, and interrupted attempts never publish or silently
+rerun. The controller confirms delivery only by reading the exact owner-authored
+body with the outstanding intent's marker from that Issue. A crash or lost
+response can leave `delivery-uncertain`, even when GitHub did not get the request.
 
 For an unresolved delivery:
 
 1. Keep the original journal and pin. Reinvoke the same internal entry point with
    `ConfirmAbsentAttempt` unset. It reads the exact Issue and adopts one matching
-   owner comment. An absent, conflicting, or duplicate receipt does not authorize
-   a retry. Do not remove or edit the journal or add a marker to unrelated text.
+   owner comment with the outstanding intent's marker. A preexisting report
+   without a matching intent is a conflict, not proof of delivery. An absent,
+   conflicting, or duplicate receipt does not authorize a retry. Do not edit the
+   journal or add a marker to a comment.
 2. If authoritative request evidence independently proves that the current POST
    attempt did **not** create a comment, a trusted operator may call with
    `ConfirmAbsentAttempt` set to that exact journal's `post_attempts` value. The

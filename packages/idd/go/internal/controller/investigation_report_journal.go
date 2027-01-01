@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -25,7 +26,13 @@ type reportJournal struct {
 	Validation    string                `json:"validation,omitempty"`
 	PostAttempts  uint64                `json:"post_attempts"`
 	AbsentThrough uint64                `json:"confirmed_absent_through"`
+	Receipt       string                `json:"receipt,omitempty"`
 	CommentID     int64                 `json:"comment_id,omitempty"`
+}
+
+func (j *reportJournal) confirmAbsent() {
+	j.AbsentThrough = j.PostAttempts
+	j.Receipt = ""
 }
 
 func (j reportJournal) delivery() ReportDelivery {
@@ -83,6 +90,15 @@ func (j reportJournal) valid(pin investigator.Approval) bool {
 		j.AbsentThrough > j.PostAttempts || j.PostAttempts-j.AbsentThrough > 1 || j.CommentID < 0 ||
 		(j.AttemptedAt.IsZero() && j.Validation != "") ||
 		(j.Validation != "valid" && (j.PostAttempts != 0 || j.CommentID != 0)) {
+		return false
+	}
+	if j.PostAttempts == j.AbsentThrough {
+		if j.Receipt != "" || j.CommentID != 0 {
+			return false
+		}
+	} else if _, err := hex.DecodeString(j.Receipt); err != nil || len(j.Receipt) != 32 || strings.ToLower(j.Receipt) != j.Receipt {
+		// In particular, never adopt a pre-marker journal with an unresolved
+		// or purportedly delivered intent. There is no safe correlation.
 		return false
 	}
 	switch j.Validation {

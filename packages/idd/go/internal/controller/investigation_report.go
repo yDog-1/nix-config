@@ -2,6 +2,8 @@ package controller
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -12,7 +14,14 @@ import (
 	"idd/internal/investigator"
 )
 
-const reportMarker = "<!-- issue-dev:investigation-report:v1 -->"
+const reportMarkerPrefix = "<!-- issue-dev:investigation-report:v1"
+
+func reportMarker(receipt string) string {
+	if receipt == "" {
+		return reportMarkerPrefix + " -->" // recognize legacy reports as conflicts
+	}
+	return reportMarkerPrefix + ":" + receipt + " -->"
+}
 
 type InvestigationReportAPI interface {
 	InvestigationExecutionAPI
@@ -141,7 +150,7 @@ func deliverInvestigationReport(ctx context.Context, api InvestigationReportAPI,
 		if err != nil || ctx.Err() != nil {
 			return 0, errReportReceipt
 		}
-		return findReportReceipt(comments, body)
+		return findReportReceipt(comments, body, j.Receipt)
 	}
 	id, err := readReceipt()
 	if err != nil {
@@ -155,7 +164,7 @@ func deliverInvestigationReport(ctx context.Context, api InvestigationReportAPI,
 		if cfg.ConfirmAbsentAttempt != j.PostAttempts {
 			return ReportUncertain, errReportReceipt
 		}
-		j.AbsentThrough = j.PostAttempts
+		j.confirmAbsent()
 		if status, err := save(); err != nil {
 			return status, err
 		}
@@ -170,12 +179,19 @@ func deliverInvestigationReport(ctx context.Context, api InvestigationReportAPI,
 	if j.PostAttempts == ^uint64(0) {
 		return j.delivery(), errReportState
 	}
+	// Give each durable intent its own correlation marker, including retries.
+	// No model output or preexisting comment can choose this value.
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return j.delivery(), errReportState
+	}
+	j.Receipt = hex.EncodeToString(nonce[:])
 	j.PostAttempts++
 	if status, err := save(); err != nil {
 		return status, err
 	}
 	if !enabled(state) || ctx.Err() != nil {
-		j.AbsentThrough = j.PostAttempts // we know this call never invoked POST
+		j.confirmAbsent() // we know this call never invoked POST
 		status, err := save()
 		if err == nil {
 			err = errInvestigationNotAdmitted
@@ -184,7 +200,7 @@ func deliverInvestigationReport(ctx context.Context, api InvestigationReportAPI,
 	}
 	// A success response or an error alone is not completion. Do not retry
 	// in this call, including on timeout, lost response, or a failed read.
-	_ = api.PostStatus(ctx, number, body)
+	_ = api.PostStatus(ctx, number, body+reportMarker(j.Receipt))
 	if ctx.Err() != nil {
 		return ReportUncertain, errReportReceipt
 	}
@@ -196,17 +212,18 @@ func deliverInvestigationReport(ctx context.Context, api InvestigationReportAPI,
 	return save()
 }
 
-func findReportReceipt(comments []github.Comment, body string) (int64, error) {
+func findReportReceipt(comments []github.Comment, body, receipt string) (int64, error) {
 	var id int64
 	for _, comment := range comments {
 		if comment.User == nil || comment.User.Type != "User" || !strings.EqualFold(comment.User.Login, "yDog-1") {
 			continue
 		}
-		last := comment.Body[strings.LastIndexByte(comment.Body, '\n')+1:]
-		if last != reportMarker {
+		trimmed := strings.TrimRight(comment.Body, "\r\n")
+		last := trimmed[strings.LastIndexByte(trimmed, '\n')+1:]
+		if last != reportMarker("") && !strings.HasPrefix(last, reportMarkerPrefix+":") {
 			continue
 		}
-		if id > 0 || comment.ID <= 0 || comment.Body != body {
+		if receipt == "" || id > 0 || comment.ID <= 0 || comment.Body != body+reportMarker(receipt) {
 			return 0, errReportReceipt
 		}
 		id = comment.ID
@@ -224,6 +241,6 @@ func renderInvestigationReport(pin investigator.Approval, report investigator.Re
 	return fmt.Sprintf("**Synthetic investigation report (v1)**\n\nRepository: `%s` · Issue #%d · commit `%s`\n\n"+
 		"Projection SHA-256: `%x`\n\nObservation: %s Evidence: first line of the approved projection.\n\n"+
 		"Uncertainty: this checks only a synthetic projection; it makes no claim about the rest of the repository.\n\n"+
-		"Options: review the projection manually or take no action. Recommendation: manual review.\n\n%s",
-		pin.Repo, pin.Issue, pin.Revision, pin.Digest, observation, reportMarker)
+		"Options: review the projection manually or take no action. Recommendation: manual review.\n\n",
+		pin.Repo, pin.Issue, pin.Revision, pin.Digest, observation)
 }
