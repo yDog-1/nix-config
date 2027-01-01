@@ -62,6 +62,18 @@ systemctl --user stop issue-dev-poll.timer issue-dev-poll.service
 
 [PR #108](https://github.com/yDog-1/nix-config/pull/108) はこの事前確認のみを追加し、調査機能の完成を意味しません。Go版の [#109](https://github.com/yDog-1/nix-config/issues/109) は、コミットと内容を固定したスナップショットを、[隔離実行環境](../packages/idd/go/README.md#synthetic-investigation-executor)で合成モデルに渡します。この実行経路はテスト用で、定期実行やPiには接続しません。[#110](https://github.com/yDog-1/nix-config/issues/110) は、合成モデル専用の[結果検証、配信記録、復旧手順](../packages/idd/go/README.md#synthetic-report-delivery-and-recovery)を追加します。この経路も定期実行や実モデルには接続しません。コントローラが対象コミット、根拠付きの事実、不確実性、選択肢、次の手順を含むサイズ制限付きの報告を検証し、同じIssueへの配信を確認した場合だけ完了にします。終了コードだけでは完了とせず、生ログやホスト情報は報告しません。報告から実装を自動で起動せず、Issueのクローズは人が行います。
 
+#### 既存PRを指定する調査（合成テスト専用）
+
+許可済みリポジトリの既存PRでは、`yDog-1` がPRの会話欄に次の書式でコメントできます。コメント全体をこの1行にし、コードフェンスや追記は入れません。
+
+```text
+/agent investigate-pr OWNER/REPO #PR HEAD_SHA BASE_SHA synthetic-projection-v1
+```
+
+`HEAD_SHA` と `BASE_SHA` はどちらも小文字の完全なコミットIDです。コメントだけでは起動しません。信頼済みの呼び出し元がPR、元のコメントID、既定のベースブランチ、コミット、合成データの内容と調査範囲を別途固定し、[専用の内部入口](../packages/idd/go/README.md#synthetic-pr-investigation-intake)から明示的に呼び出します。編集済み・非表示の依頼、対象の変更、重複する依頼、確認できない状態では処理を進めません。HEADが変われば古い依頼は無効です。新しいHEADには新しい依頼と承認が必要です。
+
+これは `agent:investigate` のIssue事前確認とは別の入口で、定期実行、実モデル、実装・修正・レビュー・マージには接続しません。検証済みの合成報告だけを依頼元のPRに投稿し、リポジトリやPRの状態、ラベルは変更しません。
+
 ### 親Issueから子Issueを1件ずつ着手する（オプトイン）
 
 許可済みリポジトリで、`yDog-1` 本人が作成したOpenの親Issueに `agent:autopilot` を付け、本文の**先頭**に次のブロックを置きます。見出しと開始フェンスの間には空行を1行まで置けます。閉じフェンス以降に説明を書く場合は空行を挟みます。見出しの重複、行の書式違い、重複番号はブロック全体を無効にします。本文の他の部分やコメントから着手対象を拾うことはありません。GitHubの編集履歴で本文の作成者と編集者がすべて本人と確認できる場合だけ、承認を有効とします。他者が本文を編集した親Issueや、編集履歴を確認できない親Issueは対象外です。本人が後で説明だけを編集しても、他者の変更は承認されません。
