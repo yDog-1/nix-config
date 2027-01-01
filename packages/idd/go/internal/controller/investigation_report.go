@@ -54,10 +54,11 @@ const (
 )
 
 var (
-	errReportInvalid = errors.New("investigation report validation failed")
-	errReportFailed  = errors.New("investigation did not produce a successful result")
-	errReportState   = errors.New("investigation report journal unavailable or mismatched")
-	errReportReceipt = errors.New("investigation report receipt is unresolved")
+	errReportInvalid  = errors.New("investigation report validation failed")
+	errReportFailed   = errors.New("investigation did not produce a successful result")
+	errReportState    = errors.New("investigation report journal unavailable or mismatched")
+	errReportReceipt  = errors.New("investigation report receipt is unresolved")
+	errReportCapacity = errors.New("no PR comment slot available for an observable investigation report")
 )
 
 type reportRunner func(context.Context, investigator.Approval, string) (investigator.Result, error)
@@ -73,7 +74,7 @@ func deliverInvestigationReport(ctx context.Context, api InvestigationReportAPI,
 	return deliverReport(ctx, api, cfg, state, number, snapshot, run, reportTarget{
 		admit: func(ctx context.Context) (reportIdentity, error) {
 			issue, err := admitInvestigation(ctx, api, cfg.InvestigationExecution, state, number)
-			return reportIdentity{ID: issue.ID, issue: issue}, err
+			return reportIdentity{ID: issue.ID, issue: issue, canPost: true}, err
 		},
 		receiptIdentity: func(ctx context.Context) (string, error) {
 			issue, err := api.Issue(ctx, number)
@@ -85,8 +86,9 @@ func deliverInvestigationReport(ctx context.Context, api InvestigationReportAPI,
 }
 
 type reportIdentity struct {
-	ID    string
-	issue github.Issue // Issue-only snapshot comparison
+	ID      string
+	issue   github.Issue // Issue-only snapshot comparison
+	canPost bool         // separate from read-only admission and receipt reconciliation
 }
 
 type reportTarget struct {
@@ -167,6 +169,9 @@ func deliverReport(ctx context.Context, api reportAPI, cfg InvestigationReportCo
 		if err != nil || admitted.ID != j.IssueID || !enabled(state) || ctx.Err() != nil {
 			return j.delivery(), errInvestigationNotAdmitted
 		}
+		if !admitted.canPost {
+			return j.delivery(), errReportCapacity
+		}
 		j.AttemptedAt = time.Now().UTC()
 		if status, err := save(); err != nil {
 			return status, err
@@ -239,6 +244,9 @@ func deliverReport(ctx context.Context, api reportAPI, cfg InvestigationReportCo
 	fresh, err := target.admit(ctx)
 	if err != nil || fresh.ID != j.IssueID || (target.prHead == "" && admitted.ID != "" && !fresh.issue.SameSnapshot(admitted.issue)) {
 		return j.delivery(), errInvestigationNotAdmitted
+	}
+	if !fresh.canPost {
+		return j.delivery(), errReportCapacity
 	}
 	if j.PostAttempts == ^uint64(0) {
 		return j.delivery(), errReportState

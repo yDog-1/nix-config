@@ -11,7 +11,7 @@ import (
 
 type PRInvestigationReportAPI interface {
 	reportAPI
-	VerifyPRInvestigation(context.Context, github.PRInvestigationRequest) error
+	VerifyPRInvestigation(context.Context, github.PRInvestigationRequest) (int, error)
 }
 
 type PRInvestigationReportConfig struct {
@@ -37,10 +37,16 @@ func deliverPRInvestigationReport(ctx context.Context, api PRInvestigationReport
 	}
 	return deliverReport(ctx, api, cfg.InvestigationReportConfig, state, r.Number, snapshot, run, reportTarget{
 		admit: func(ctx context.Context) (reportIdentity, error) {
-			if ctx.Err() != nil || !enabled(state) || api.VerifyPRInvestigation(ctx, r) != nil || ctx.Err() != nil || !enabled(state) {
+			if ctx.Err() != nil || !enabled(state) {
 				return reportIdentity{}, errInvestigationNotAdmitted
 			}
-			return reportIdentity{ID: r.PRID}, nil
+			count, err := api.VerifyPRInvestigation(ctx, r)
+			if err != nil || count < 1 || count > github.PRInvestigationCommentLimit || ctx.Err() != nil || !enabled(state) {
+				return reportIdentity{}, errInvestigationNotAdmitted
+			}
+			// The report itself occupies a comment slot. Read-only checks still
+			// accept a full page so that they can confirm the resulting receipt.
+			return reportIdentity{ID: r.PRID, canPost: count < github.PRInvestigationCommentLimit}, nil
 		},
 		prefix:      reportMarkerPrefix + "-pr:" + r.Head,
 		prHead:      r.Head,

@@ -241,11 +241,15 @@ with the original, still-current PR request and journal. If the target changed
 and delivery cannot be reconciled, leave the old intent unresolved.
 
 The controller rechecks admission before launch, before the single comment POST,
-and when reading back the receipt. GitHub does not make the comment POST
-conditional on HEAD; if the PR changes during the write, the controller does
-not confirm delivery against the new revision. The fixed report names the
-approved PR, HEAD, base, scope, and request. There is no new scheduler, live
-provider, CLI, implementation, repair, review, merge, or status-change path.
+and when reading back the receipt. Launch and POST require fewer than 100
+conversation comments so the report itself fits in the bounded read. Read-only
+admission and reconciliation still accept a complete page of 100 comments,
+including a report that filled the last slot. GitHub does not make the comment
+POST conditional on HEAD or comment count: a concurrent revision change or a
+conversation growing beyond the read limit can still leave delivery uncertain.
+The fixed report names the approved PR, HEAD, base, scope, and request. There
+is no new scheduler, live provider, CLI, implementation, repair, review,
+merge, or status-change path.
 
 ## Offline checks
 

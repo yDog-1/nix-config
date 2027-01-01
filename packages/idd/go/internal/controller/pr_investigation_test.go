@@ -14,14 +14,19 @@ import (
 
 type prReportGitHub struct {
 	*reportGitHub
-	current github.PRInvestigationRequest
+	current       github.PRInvestigationRequest
+	extraComments int
 }
 
-func (f *prReportGitHub) VerifyPRInvestigation(_ context.Context, r github.PRInvestigationRequest) error {
-	if r != f.current {
-		return fakeReportFailure
+func (f *prReportGitHub) commentCount() int {
+	return 1 + f.extraComments + len(f.comments) // includes the request comment
+}
+
+func (f *prReportGitHub) VerifyPRInvestigation(_ context.Context, r github.PRInvestigationRequest) (int, error) {
+	if r != f.current || f.commentCount() > github.PRInvestigationCommentLimit {
+		return 0, fakeReportFailure
 	}
-	return nil
+	return f.commentCount(), nil
 }
 
 func prReportFixture(t *testing.T) (string, *prReportGitHub, PRInvestigationReportConfig) {
@@ -148,6 +153,60 @@ func TestPRInvestigationUncertainDelivery(t *testing.T) {
 	}
 }
 
+func TestPRInvestigationFinalCommentSlot(t *testing.T) {
+	for _, interrupted := range []bool{false, true} {
+		name := "immediate receipt"
+		if interrupted {
+			name = "receipt after interruption"
+		}
+		t.Run(name, func(t *testing.T) {
+			state, api, cfg := prReportFixture(t)
+			api.extraComments = github.PRInvestigationCommentLimit - 2
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if interrupted {
+				api.post = func(body string) error {
+					_ = api.record(body)
+					cancel()
+					return fakeReportFailure
+				}
+			}
+			got, err := deliverPRInvestigationReport(ctx, api, cfg, state, reportSnapshot, mockedReport)
+			if interrupted {
+				if got != ReportUncertain || !errors.Is(err, errReportReceipt) {
+					t.Fatalf("interrupted write = %q, %v", got, err)
+				}
+				got, err = deliverPRInvestigationReport(context.Background(), api, cfg, state, reportSnapshot, nil)
+			}
+			if got != ReportDelivered || err != nil || api.posts != 1 || api.commentCount() != github.PRInvestigationCommentLimit {
+				t.Fatalf("final slot = %q, %v; posts=%d comments=%d", got, err, api.posts, api.commentCount())
+			}
+		})
+	}
+}
+
+func TestPRInvestigationFullConversation(t *testing.T) {
+	state, api, cfg := prReportFixture(t)
+	api.extraComments = github.PRInvestigationCommentLimit - 1
+	ctx := context.Background()
+	if got, err := deliverPRInvestigationReport(ctx, api, cfg, state, reportSnapshot, nil); got != ReportNotDelivered || !errors.Is(err, errReportCapacity) || api.posts != 0 {
+		t.Fatalf("full conversation = %q, %v; posts=%d", got, err, api.posts)
+	}
+
+	api.extraComments--
+	fillDuringRun := func(ctx context.Context, pin investigator.Approval, snapshot string) (investigator.Result, error) {
+		api.extraComments++
+		return mockedReport(ctx, pin, snapshot)
+	}
+	if got, err := deliverPRInvestigationReport(ctx, api, cfg, state, reportSnapshot, fillDuringRun); got != ReportNotDelivered || !errors.Is(err, errReportCapacity) || api.posts != 0 {
+		t.Fatalf("capacity changed before POST = %q, %v; posts=%d", got, err, api.posts)
+	}
+	api.extraComments--
+	if got, err := deliverPRInvestigationReport(ctx, api, cfg, state, reportSnapshot, nil); got != ReportDelivered || err != nil || api.posts != 1 {
+		t.Fatalf("resuming when room is available = %q, %v; posts=%d", got, err, api.posts)
+	}
+}
+
 func TestPRInvestigationConflictingReport(t *testing.T) {
 	state, api, cfg := prReportFixture(t)
 	_ = api.record("unmatched report\n" + markerFor(reportMarkerPrefix+"-pr:"+cfg.Request.Head, strings.Repeat("d", 32)))
@@ -162,6 +221,7 @@ func TestIsolatedPRInvestigationReportDelivery(t *testing.T) {
 		t.Skip("run the disposable investigation VM check for kernel isolation")
 	}
 	state, api, cfg := prReportFixture(t)
+	api.extraComments = github.PRInvestigationCommentLimit - 2
 	cfg.Backend.Bubblewrap, cfg.Backend.Worker = bwrap, os.Getenv("IDD_TEST_WORKER")
 	got, err := DeliverPRInvestigationReport(context.Background(), api, cfg, state, reportSnapshot)
 	if got != ReportDelivered || err != nil || api.posts != 1 || len(api.comments) != 1 {

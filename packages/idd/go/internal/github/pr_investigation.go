@@ -10,7 +10,10 @@ import (
 	"time"
 )
 
-const PRInvestigationScope = "synthetic-projection-v1"
+const (
+	PRInvestigationScope        = "synthetic-projection-v1"
+	PRInvestigationCommentLimit = 100 // one complete GraphQL comments page
+)
 
 var (
 	investigationOID    = regexp.MustCompile(`^[a-f0-9]{40}$`)
@@ -70,20 +73,21 @@ type prInvestigationComment struct {
 
 // VerifyPRInvestigation reads one bounded, complete snapshot. It verifies the
 // authenticated owner, exact PR, current default base and original comment
-// together, independent of the implementation/review/repair classifiers.
-func (c Client) VerifyPRInvestigation(ctx context.Context, r PRInvestigationRequest) error {
+// together, independent of the implementation/review/repair classifiers. The
+// verified comment count is returned even at capacity for read-only recovery.
+func (c Client) VerifyPRInvestigation(ctx context.Context, r PRInvestigationRequest) (int, error) {
 	if r.Repo != c.repo || !r.Valid() || ctx.Err() != nil {
-		return errPRInvestigation
+		return 0, errPRInvestigation
 	}
 	owner, name, _ := strings.Cut(c.repo, "/")
 	raw, err := c.gh(ctx, "graphql", "-f", "query="+prInvestigationQuery, "-f", "owner="+owner, "-f", "name="+name, "-F", "number="+r.Number.String())
 	if err != nil || ctx.Err() != nil {
-		return errPRInvestigation
+		return 0, errPRInvestigation
 	}
 	return verifyPRInvestigation(r, raw)
 }
 
-func verifyPRInvestigation(r PRInvestigationRequest, raw string) error {
+func verifyPRInvestigation(r PRInvestigationRequest, raw string) (int, error) {
 	var response struct {
 		Errors json.RawMessage
 		Data   struct {
@@ -107,12 +111,12 @@ func verifyPRInvestigation(r PRInvestigationRequest, raw string) error {
 		}
 	}
 	if json.Unmarshal([]byte(raw), &response) != nil {
-		return errPRInvestigation
+		return 0, errPRInvestigation
 	}
 	if len(response.Errors) != 0 {
 		var errs []json.RawMessage
 		if json.Unmarshal(response.Errors, &errs) != nil || errs == nil || len(errs) != 0 {
-			return errPRInvestigation
+			return 0, errPRInvestigation
 		}
 	}
 	repo := response.Data.Repository
@@ -122,14 +126,14 @@ func verifyPRInvestigation(r PRInvestigationRequest, raw string) error {
 		p.Number != r.Number || p.ID != r.PRID || p.State != "OPEN" || p.IsCrossRepository == nil || *p.IsCrossRepository ||
 		p.HeadRepository != repo.completionRepoKey || p.HeadRefOID != r.Head || p.BaseRefName != r.BaseRef ||
 		p.BaseRefOID != r.Base || repo.DefaultBranchRef.Name != r.BaseRef || repo.DefaultBranchRef.Target.OID != r.Base ||
-		!p.Comments.complete() || len(p.Comments.Nodes) > 100 {
-		return errPRInvestigation
+		!p.Comments.complete() || len(p.Comments.Nodes) > PRInvestigationCommentLimit {
+		return 0, errPRInvestigation
 	}
 	seen := make(map[string]bool)
 	command, found := r.comment(), false
 	for _, comment := range p.Comments.Nodes {
 		if !investigationNodeID.MatchString(comment.ID) || comment.Body == nil || seen[comment.ID] {
-			return errPRInvestigation
+			return 0, errPRInvestigation
 		}
 		seen[comment.ID] = true
 		if comment.ID != r.RequestID && (comment.Author != owner || *comment.Body != command) {
@@ -138,12 +142,12 @@ func verifyPRInvestigation(r PRInvestigationRequest, raw string) error {
 		if comment.ID != r.RequestID || comment.Author != owner || *comment.Body != command || comment.CreatedAt.IsZero() ||
 			comment.IsMinimized == nil || *comment.IsMinimized || comment.IncludesCreatedEdit == nil || *comment.IncludesCreatedEdit ||
 			string(comment.LastEditedAt) != "null" {
-			return errPRInvestigation
+			return 0, errPRInvestigation
 		}
 		found = true
 	}
 	if !found {
-		return errPRInvestigation
+		return 0, errPRInvestigation
 	}
-	return nil
+	return len(p.Comments.Nodes), nil
 }

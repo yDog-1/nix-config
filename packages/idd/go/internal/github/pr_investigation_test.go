@@ -3,6 +3,7 @@ package github
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,8 +41,8 @@ func prInvestigationFixture(t *testing.T) (PRInvestigationRequest, string) {
 
 func TestVerifyPRInvestigation(t *testing.T) {
 	r, raw := prInvestigationFixture(t)
-	if err := verifyPRInvestigation(r, raw); err != nil {
-		t.Fatal(err)
+	if count, err := verifyPRInvestigation(r, raw); err != nil || count != 1 {
+		t.Fatalf("verified count = %d, %v", count, err)
 	}
 	for _, tc := range []struct{ name, from, to string }{
 		{"wrong authenticated user", `"viewer": {"login":"yDog-1","id":"U_owner"}`, `"viewer": {"login":"yDog-1","id":"U_other"}`},
@@ -64,7 +65,7 @@ func TestVerifyPRInvestigation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			changed := strings.Replace(raw, tc.from, tc.to, 1)
-			if changed == raw || !json.Valid([]byte(changed)) || verifyPRInvestigation(r, changed) == nil {
+			if count, err := verifyPRInvestigation(r, changed); changed == raw || !json.Valid([]byte(changed)) || err == nil || count != 0 {
 				t.Fatal("fixture did not fail closed")
 			}
 		})
@@ -72,8 +73,25 @@ func TestVerifyPRInvestigation(t *testing.T) {
 	const nodes = `"nodes":[`
 	start, end := strings.Index(raw, nodes)+len(nodes), strings.Index(raw, "}]}")
 	duplicate := strings.Replace(raw[:end+1]+","+strings.Replace(raw[start:end+1], r.RequestID, "IC_repeat", 1)+raw[end+1:], `"totalCount":1`, `"totalCount":2`, 1)
-	if !json.Valid([]byte(duplicate)) || verifyPRInvestigation(r, duplicate) == nil {
+	if count, err := verifyPRInvestigation(r, duplicate); !json.Valid([]byte(duplicate)) || err == nil || count != 0 {
 		t.Fatal("conflicting owner request did not fail closed")
+	}
+}
+
+func TestVerifyPRInvestigationCommentLimit(t *testing.T) {
+	r, raw := prInvestigationFixture(t)
+	end := strings.Index(raw, `}]}`) + 1
+	var comments strings.Builder
+	for i := 1; i < PRInvestigationCommentLimit; i++ {
+		fmt.Fprintf(&comments, `,{"id":"IC_other_%d","body":"ordinary comment","author":null}`, i)
+	}
+	full := strings.Replace(raw[:end]+comments.String()+raw[end:], `"totalCount":1`, `"totalCount":100`, 1)
+	if count, err := verifyPRInvestigation(r, full); err != nil || count != PRInvestigationCommentLimit {
+		t.Fatalf("full but complete page = %d, %v", count, err)
+	}
+	incomplete := strings.NewReplacer(`"totalCount":100`, `"totalCount":101`, `"hasNextPage":false`, `"hasNextPage":true`).Replace(full)
+	if count, err := verifyPRInvestigation(r, incomplete); err == nil || count != 0 {
+		t.Fatalf("over-capacity conversation admitted: %d, %v", count, err)
 	}
 }
 
@@ -96,7 +114,7 @@ exec cat "$FIXTURE_RESPONSE"
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.VerifyPRInvestigation(context.Background(), r); err != nil {
-		t.Fatal(err)
+	if count, err := c.VerifyPRInvestigation(context.Background(), r); err != nil || count != 1 {
+		t.Fatalf("adapter verification = %d, %v", count, err)
 	}
 }
