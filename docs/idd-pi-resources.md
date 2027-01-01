@@ -1,6 +1,6 @@
 # Managed Pi resource assessment (#137)
 
-**#137 assessment outcome:** keep all three candidates disabled. The shipped lists are still empty. #161 adds one implementation-only opt-in for a local pstack adaptation (below); the launcher still rejects other nonempty lists before dispatch. Investigation remains `status-only`. Neither standalone IDD nor ordinary Pi settings are changed.
+**#137 assessment outcome:** keep all three candidates disabled. The shipped lists are still empty. #161 adds one implementation-only opt-in for a local pstack adaptation (below); the launcher still rejects other nonempty lists before dispatch. #162 keeps rate waiting unsupported. Investigation remains `status-only`. Neither standalone IDD nor ordinary Pi settings are changed.
 
 The [owner-approved scope of #137](https://github.com/yDog-1/nix-config/issues/137) is limited to assessment and fail-closed safeguards. [PR #144](https://github.com/yDog-1/nix-config/pull/144) delivered that work with `Refs #137`. It did not close the issue or enable an integration.
 
@@ -41,6 +41,16 @@ The matched task was to update a two-file limit validator and its caller. With t
 The Home Manager integration check runs the installed launcher against both an isolated default-off snapshot and an opt-in snapshot. It also checks rejection of missing or mismatched approval links, without dispatching work.
 
 `enablePstackRouting` in `modules/home/ai/issue-dev/default.nix` ships `false`. Actual opt-in requires separate owner confirmation; start with implementation only, merge disabled, and a disposable target through normal generation handover. Do not install upstream pstack on the host. To roll back, stop fresh dispatch, settle old jobs, then adopt a compatible generation with the switch off. Preserve journals, sessions and GC roots until normal handover reconciles them. No rollout or live provider validation was performed.
+
+## #162: managed rate waiting stays disabled
+
+The reviewed candidate was npm `oira666_pi-limits-wait@0.6.29` (`sha512-4VSyff9A8fjx9m4nK822gfdDScoPd84XUuQ1towcpcRGo/jZMCUmk44IbkL7IlBwYX76B9MIaaI08c/VCBZedQ==`), targeting the generation's Pi 1.11.0. It is not a runtime dependency. Its `src/settings.ts` reads `limits-wait.json` from the home and agent directories and can layer in trusted project settings. `prefer-the-same-model` is **not** a same-provider guarantee: it can try the startup model on a fallback provider. In `src/stream.ts`, clearing the fallback list leaves a rate-limit wait followed by another attempt with no count or elapsed-time cap in that branch. The generic error attempt limit is not a rate-limit budget, and disabling waiting alone does not disable fallback. The extension intercepts `ModelRuntime.streamSimple` and can layer its attempts over Pi's own retries.
+
+The managed launcher rejects any rate-wait selection at evaluation. Its only accepted rate-wait policy is `enable = false`, `fallback-models = []`, and `prefer-the-same-model = false`; it does not pass a settings file to the unsupported extension, install it, or read its defaults or ambient settings. Putting an extension path in a manifest does not bypass the generation's existing pstack-only approval. No managed or ordinary Pi retry settings, role flags, dispatch rules, holds, or review/merge rules changed.
+
+The offline `idd-rate-wait` check puts fallback settings and discovery fixtures in disposable home and project paths. With stock retries disabled **in the fixture only**, synthetic `429` and revoked-auth `401` terminate after one dispatch to the selected provider/model, even with alternatives available. A separate control enables one stock Pi agent retry: it receives `Retry-After: 120` but issues a second request within the 10-second test deadline. Interrupting a stock backoff produces no second request. The Home Manager integration check separately rejects activation, fallback settings and an unapproved store-backed extension path, and still verifies the approved pstack selection. These checks do not test an enabled rate waiter or make live provider calls.
+
+Do not opt in or install the candidate. A future integration needs separately approved and verified generation-bound policy: an exact approved provider/model, fallback disabled with no ambient overrides, one retry layer with finite attempt and elapsed budgets, and reliable evidence of an HTTP rejection before any model output or tool effects. It must stop on unknown/started streams, revoked auth, interruption or budget exhaustion rather than substitute or replay a turn. [#150](https://github.com/yDog-1/nix-config/issues/150) remains open; this disabled result is not feature completion.
 
 ## Reservation diagnosis (#149)
 
