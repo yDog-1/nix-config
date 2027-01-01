@@ -75,7 +75,7 @@ func runAction(ctx context.Context, e controller.Engine, args []string) int {
 	}
 	action := arg(0)
 	if !e.Enabled() {
-		if action == "retry-issue" || action == "verify-autopilot" {
+		if action == "retry-issue" || action == "verify-autopilot" || action == "verify-evidence" {
 			e.Log("automation is disabled")
 			return 1
 		}
@@ -94,6 +94,8 @@ func runAction(ctx context.Context, e controller.Engine, args []string) int {
 			return 2
 		}
 		return e.RetryInitial(ctx, n)
+	case "verify-evidence":
+		return verifyEvidence(ctx, e, args, allowed)
 	case "verify-autopilot":
 		p, n := number(arg(2)), number(arg(3))
 		if !allowed || !p.Valid() || !n.Valid() {

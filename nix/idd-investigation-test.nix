@@ -14,7 +14,7 @@
   '';
   test = pkgs.writeShellScript "test-idd-investigation" ''
     set -euo pipefail
-    export PATH=${pkgs.lib.makeBinPath [pkgs.bash pkgs.coreutils pkgs.gnugrep]}
+    export PATH=${pkgs.lib.makeBinPath [pkgs.bash pkgs.coreutils pkgs.git pkgs.gnugrep]}
     export IDD_TEST_BWRAP=${pkgs.lib.getExe pkgs.bubblewrap}
     export IDD_TEST_WORKER=${idd}/libexec/idd-investigator-worker
     export IDD_TEST_PROBE=${fixtures}/probe

@@ -2,6 +2,7 @@
   lib,
   buildGoModule,
   bash,
+  bubblewrap,
   coreutils,
   gnugrep,
   jq,
@@ -26,6 +27,7 @@ buildGoModule {
   '';
   postInstall = ''
     install -Dm755 idd-investigator-worker "$out/libexec/idd-investigator-worker"
+    ln -s ${lib.getExe bubblewrap} "$out/libexec/idd-bwrap"
     data="$out/share/issue-dev"
     mkdir -p "$data"
     cp --no-preserve=mode ${./runtime}/*.graphql \

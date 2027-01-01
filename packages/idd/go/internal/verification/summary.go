@@ -1,18 +1,19 @@
-// Package verification defines the closed vocabulary of the reviewed synthetic
-// test profile. It neither runs repository code nor has an adapter for commands.
+// Package verification defines the reviewed synthetic protocol checks. The
+// fixture transport is in-memory: it never makes a real request or runs source.
 package verification
 
 import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"strings"
 )
 
 const (
-	Profile = "synthetic-fixtures-v1"
-	// V1 supports exactly this pair. A request for any other evidence is manual.
+	Profile      = "synthetic-fixtures-v1"
 	Categories   = "fixture-coverage,refusal-behavior"
 	FixtureCount = 18
+	deadline     = 2 // synthetic ticks; no waiting or wall-clock dependency
 )
 
 type Outcome string
@@ -24,13 +25,18 @@ const (
 	EnvironmentFailure Outcome = "environment-failure"
 )
 
-// Projection is the approved synthetic input, not logs or instructions. Every
-// position names a fixed test (fixture-01 through fixture-18) whose positive
-// control expects "allowed". The negative control expects an explicit refusal.
-// A missing observation must be represented explicitly, not omitted.
-type Projection struct {
-	Fixtures []string `json:"fixtures"`
-	Refusal  string   `json:"refusal"`
+// Fixture supplies simulated wire responses, not verdicts. Position i is the
+// reply to fixture-(i+1); null means no response fixture was supplied. Replies
+// after the synthetic deadline are ambiguous, regardless of their contents.
+type Fixture struct {
+	Replies []*Reply `json:"replies"`
+	Refusal *Reply   `json:"refusal"`
+}
+
+type Reply struct {
+	AfterTicks uint8  `json:"after_ticks"`
+	Status     int    `json:"status"`
+	Body       string `json:"body"`
 }
 
 type Summary struct {
@@ -42,53 +48,93 @@ type Summary struct {
 	Outcome    Outcome               `json:"outcome"`
 }
 
-func Evaluate(projection string) (Summary, bool) {
-	var input Projection
-	if json.Unmarshal([]byte(projection), &input) != nil || len(input.Fixtures) != FixtureCount {
-		return Summary{}, false
+func FixtureID(index int) string { return fmt.Sprintf("fixture-%02d", index+1) }
+
+func ParseFixture(raw string) (Fixture, bool) {
+	var fixture Fixture
+	if json.Unmarshal([]byte(raw), &fixture) != nil || len(fixture.Replies) != FixtureCount {
+		return Fixture{}, false
 	}
-	// Reject unknown, duplicate and noncanonical input, including trailing data.
-	canonical, err := json.Marshal(input)
-	if err != nil || string(canonical) != projection {
-		return Summary{}, false
+	// Canonical encoding rejects duplicate and unknown keys. Permit one final
+	// newline in a committed fixture; the approved digest still covers it.
+	canonical, err := json.Marshal(fixture)
+	if err != nil || string(canonical) != strings.TrimSuffix(raw, "\n") {
+		return Fixture{}, false
 	}
-	s := Summary{Profile: Profile, Categories: Categories, Digest: fmt.Sprintf("%x", sha256.Sum256(canonical)), Outcome: Passed}
-	for i, got := range input.Fixtures {
-		switch got {
-		case "allowed":
-			s.Fixtures[i] = Passed
-		case "denied":
-			s.Fixtures[i], s.Outcome = Defect, Defect
-		case "missing":
-			s.Fixtures[i] = Incomplete
-			if s.Outcome == Passed {
-				s.Outcome = Incomplete
-			}
-		default:
-			return Summary{}, false
+	for _, reply := range append(fixture.Replies, fixture.Refusal) {
+		if reply != nil && (reply.Status < 100 || reply.Status > 599 || len(reply.Body) > 512) {
+			return Fixture{}, false
 		}
 	}
-	switch input.Refusal {
-	case "explicit-refusal":
-		s.Refusal = "known-refusal"
-	case "accepted":
-		s.Refusal, s.Outcome = "unexpected-acceptance", Defect
-	case "timeout", "missing":
-		s.Refusal = "ambiguous"
-		if input.Refusal == "missing" {
-			s.Refusal = "missing"
-		}
-		if s.Outcome == Passed {
-			s.Outcome = Incomplete
-		}
+	return fixture, true
+}
+
+// probe runs a fixed synthetic request against the fixture transport. Only a
+// correlated response with the expected status and wire schema proves an
+// acceptance or a refusal. A late, mismatched or malformed reply proves neither.
+func probe(id string, reply *Reply) string {
+	if reply == nil {
+		return "missing"
+	}
+	if reply.AfterTicks > deadline {
+		return "ambiguous"
+	}
+	var payload struct {
+		RequestID string `json:"request_id"`
+		Lease     string `json:"lease,omitempty"`
+		Error     string `json:"error,omitempty"`
+	}
+	if json.Unmarshal([]byte(reply.Body), &payload) != nil || payload.RequestID != id {
+		return "ambiguous"
+	}
+	canonical, err := json.Marshal(payload)
+	if err != nil || string(canonical) != reply.Body {
+		return "ambiguous"
+	}
+	switch {
+	case reply.Status == 200 && payload.Lease == "synthetic-lease" && payload.Error == "":
+		return "accepted"
+	case reply.Status == 403 && payload.Error == "policy_denied" && payload.Lease == "":
+		return "known-refusal"
 	default:
+		return "ambiguous"
+	}
+}
+
+func Evaluate(raw string) (Summary, bool) {
+	fixture, ok := ParseFixture(raw)
+	if !ok {
 		return Summary{}, false
+	}
+	s := Summary{Profile: Profile, Categories: Categories, Digest: fmt.Sprintf("%x", sha256.Sum256([]byte(raw))), Outcome: Passed}
+	for i, reply := range fixture.Replies {
+		s.Fixtures[i] = Incomplete
+		switch probe(FixtureID(i), reply) {
+		case "accepted":
+			s.Fixtures[i] = Passed
+		case "known-refusal":
+			s.Fixtures[i] = Defect
+		}
+		s.note(s.Fixtures[i])
+	}
+	s.Refusal = probe("refusal-control", fixture.Refusal)
+	switch s.Refusal {
+	case "accepted":
+		s.Refusal = "unexpected-acceptance"
+		s.note(Defect)
+	case "known-refusal":
+	default:
+		s.note(Incomplete)
 	}
 	return s, true
 }
 
-// WorkerOutput is the only output accepted for the approved projection. The
-// controller independently evaluates the predicates and compares these bytes.
+func (s *Summary) note(outcome Outcome) {
+	if outcome == Defect || (s.Outcome == Passed && outcome == Incomplete) {
+		s.Outcome = outcome
+	}
+}
+
 func WorkerOutput(projection string) string {
 	s, ok := Evaluate(projection)
 	if !ok {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"idd/internal/verification"
@@ -12,7 +13,10 @@ import (
 
 const VerificationCommentLimit = PRInvestigationCommentLimit
 
-var errVerificationRequest = errors.New("verification target or request not verified")
+var (
+	errVerificationRequest = errors.New("verification target or request not verified")
+	verificationAttemptKey = regexp.MustCompile(`^[a-f0-9]{32}$`)
+)
 
 type VerificationTarget string
 
@@ -25,12 +29,17 @@ const (
 // of the original owner comment. For Issues, Revision is the default tip and
 // Base must be empty; for PRs, Revision is HEAD and Base pins the default tip.
 type VerificationRequest struct {
-	Kind                    VerificationTarget
-	Repo                    string
-	Number                  Number
-	TargetID, RequestID     string
-	Revision, BaseRef, Base string
-	Profile, Categories     string
+	Kind       VerificationTarget `json:"kind"`
+	Repo       string             `json:"repo"`
+	Number     Number             `json:"number"`
+	TargetID   string             `json:"target_id"`
+	RequestID  string             `json:"request_id"`
+	AttemptKey string             `json:"attempt_key"`
+	Revision   string             `json:"revision"`
+	BaseRef    string             `json:"base_ref"`
+	Base       string             `json:"base,omitempty"`
+	Profile    string             `json:"profile"`
+	Categories string             `json:"categories"`
 }
 
 func validVerificationOID(oid string) bool {
@@ -40,7 +49,7 @@ func validVerificationOID(oid string) bool {
 func (r VerificationRequest) Valid() bool {
 	return ValidRepo(r.Repo) && r.Number.Valid() && r.Number <= 2147483647 &&
 		investigationNodeID.MatchString(r.TargetID) && investigationNodeID.MatchString(r.RequestID) && r.TargetID != r.RequestID &&
-		validVerificationOID(r.Revision) && r.BaseRef != "" && len(r.BaseRef) <= 256 &&
+		verificationAttemptKey.MatchString(r.AttemptKey) && validVerificationOID(r.Revision) && r.BaseRef != "" && len(r.BaseRef) <= 256 &&
 		((r.Kind == VerifyIssue && r.Base == "") || (r.Kind == VerifyPR && validVerificationOID(r.Base))) &&
 		r.Profile == verification.Profile && r.Categories == verification.Categories
 }
@@ -50,7 +59,7 @@ func (r VerificationRequest) comment() string {
 	if r.Kind == VerifyPR {
 		pin += " " + r.Base
 	}
-	return fmt.Sprintf("/agent verify-%s %s #%s %s %s %s", r.Kind, r.Repo, r.Number, pin, r.Profile, r.Categories)
+	return fmt.Sprintf("/agent verify-%s %s #%s %s %s %s %s", r.Kind, r.Repo, r.Number, pin, r.Profile, r.Categories, r.AttemptKey)
 }
 
 const issueVerificationQuery = `query IssueVerification($owner: String!, $name: String!, $number: Int!) {

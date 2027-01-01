@@ -15,6 +15,7 @@ func TestVerifyEvidenceOnIssueOrPR(t *testing.T) {
 			r := VerificationRequest{
 				Kind: kind, Repo: pr.Repo, Number: pr.Number, TargetID: pr.PRID, RequestID: pr.RequestID,
 				Revision: pr.Head, BaseRef: pr.BaseRef, Base: pr.Base, Profile: verification.Profile, Categories: verification.Categories,
+				AttemptKey: strings.Repeat("a", 32),
 			}
 			input := raw
 			command := "/agent verify-pr yDog-1/fixture #81 " + pr.Head + " " + pr.Base
@@ -23,7 +24,7 @@ func TestVerifyEvidenceOnIssueOrPR(t *testing.T) {
 				input = strings.NewReplacer(`"pullRequest":`, `"issue":`, pr.PRID, r.TargetID, `"target":{"oid":"`+pr.Base, `"target":{"oid":"`+pr.Head).Replace(raw)
 				command = "/agent verify-issue yDog-1/fixture #81 " + pr.Head
 			}
-			command += " synthetic-fixtures-v1 fixture-coverage,refusal-behavior"
+			command += " synthetic-fixtures-v1 fixture-coverage,refusal-behavior " + r.AttemptKey
 			input = strings.Replace(input, pr.comment(), command, 1)
 			if count, err := verifyEvidenceRequest(r, input); err != nil || count != 1 {
 				t.Fatalf("valid request = %d, %v", count, err)
@@ -64,6 +65,12 @@ func TestVerifyEvidenceOnIssueOrPR(t *testing.T) {
 			}
 			if count, err := verifyEvidenceRequest(r, withReply(owner)); err == nil || count != 0 {
 				t.Fatal("duplicate owner authorization admitted")
+			}
+			replacement := r
+			replacement.RequestID, replacement.AttemptKey = "IC_duplicate", strings.Repeat("b", 32)
+			replaced := strings.Replace(owner, command, replacement.comment(), 1)
+			if count, err := verifyEvidenceRequest(replacement, withReply(replaced)); err != nil || count != 2 {
+				t.Fatalf("new authorization on the same revision = %d, %v", count, err)
 			}
 			if count, err := verifyEvidenceRequest(r, strings.Replace(input, reply, strings.ReplaceAll(reply, "U_owner", "U_untrusted"), 1)); err == nil || count != 0 {
 				t.Fatal("untrusted comment authorized verification")

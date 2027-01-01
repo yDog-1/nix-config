@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,23 +38,38 @@ func (f *verificationGitHub) DependenciesReady(context.Context, github.Number) (
 
 func verificationProjection(t *testing.T, missing int, defect bool, refusal string) string {
 	t.Helper()
-	var p verification.Projection
-	p.Refusal = refusal
-	for i := 0; i < verification.FixtureCount; i++ {
-		switch {
-		case i < missing:
-			p.Fixtures = append(p.Fixtures, "missing")
-		case i == verification.FixtureCount-1 && defect:
-			p.Fixtures = append(p.Fixtures, "denied")
-		default:
-			p.Fixtures = append(p.Fixtures, "allowed")
+	p := verification.Fixture{Replies: make([]*verification.Reply, verification.FixtureCount)}
+	allow := func(id string) *verification.Reply {
+		return &verification.Reply{Status: 200, Body: fmt.Sprintf(`{"request_id":%q,"lease":"synthetic-lease"}`, id)}
+	}
+	refuse := func(id string) *verification.Reply {
+		return &verification.Reply{Status: 403, Body: fmt.Sprintf(`{"request_id":%q,"error":"policy_denied"}`, id)}
+	}
+	for i := missing; i < verification.FixtureCount; i++ {
+		p.Replies[i] = allow(verification.FixtureID(i))
+		if i == verification.FixtureCount-1 && defect {
+			p.Replies[i] = refuse(verification.FixtureID(i))
 		}
+	}
+	switch refusal {
+	case "explicit-refusal":
+		p.Refusal = refuse("refusal-control")
+	case "timeout":
+		p.Refusal = refuse("refusal-control")
+		p.Refusal.AfterTicks = 3
+	case "wrong-request":
+		p.Refusal = refuse("unrelated-request")
+	case "accepted":
+		p.Refusal = allow("refusal-control")
+	case "missing":
+	default:
+		t.Fatalf("unsupported test case %q", refusal)
 	}
 	data, err := json.Marshal(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return string(data)
+	return string(data) + "\n"
 }
 
 func verificationFixture(t *testing.T, kind github.VerificationTarget, projection string) (string, *verificationGitHub, VerificationConfig) {
@@ -61,7 +77,7 @@ func verificationFixture(t *testing.T, kind github.VerificationTarget, projectio
 	state, api, report := reportFixture(t)
 	r := github.VerificationRequest{
 		Kind: kind, Repo: report.Approval.Repo, Number: executionIssue,
-		TargetID: "TARGET_fixture", RequestID: "IC_fixture", Revision: report.Approval.Revision, BaseRef: "main",
+		TargetID: "TARGET_fixture", RequestID: "IC_fixture", AttemptKey: strings.Repeat("a", 32), Revision: report.Approval.Revision, BaseRef: "main",
 		Profile: verification.Profile, Categories: verification.Categories,
 	}
 	if kind == github.VerifyPR {
@@ -88,7 +104,8 @@ func TestVerificationSyntheticOutcomes(t *testing.T) {
 	}{
 		{"eighteen tests and known refusal", 0, false, "explicit-refusal", "known-refusal", verification.Passed},
 		{"eighteen test identities but missing proof", 18, false, "explicit-refusal", "known-refusal", verification.Incomplete},
-		{"all positives pass but negative is ambiguous", 0, false, "timeout", "ambiguous", verification.Incomplete},
+		{"all positives pass but late refusal is ambiguous", 0, false, "timeout", "ambiguous", verification.Incomplete},
+		{"refusal for another request is ambiguous", 0, false, "wrong-request", "ambiguous", verification.Incomplete},
 		{"missing refusal observation", 0, false, "missing", "missing", verification.Incomplete},
 		{"synthetic defect despite missing evidence", 1, true, "timeout", "ambiguous", verification.Defect},
 		{"unexpected acceptance", 0, false, "accepted", "unexpected-acceptance", verification.Defect},
@@ -114,11 +131,10 @@ func TestVerificationSyntheticOutcomes(t *testing.T) {
 	}
 }
 
-func TestVerificationDurableReceiptWithoutSourceCommit(t *testing.T) {
-	ctx := context.Background()
-	projection := verificationProjection(t, 0, false, "explicit-refusal")
-	state, api, cfg := verificationFixture(t, github.VerifyPR, projection)
-	// Local synthetic repository only. Its commit is the actual approved target.
+// The helper creates a local synthetic repository whose commit really contains
+// the approved fixture. Neither the test API nor the worker has a remote.
+func verificationRepo(t *testing.T, cfg *VerificationConfig, api *verificationGitHub, projection string) func(...string) string {
+	t.Helper()
 	repo := t.TempDir()
 	git := func(args ...string) string {
 		t.Helper()
@@ -141,7 +157,17 @@ func TestVerificationDurableReceiptWithoutSourceCommit(t *testing.T) {
 	git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture")
 	head := git("rev-parse", "HEAD")
 	cfg.Request.Revision, cfg.Approval.Revision = head, head
+	cfg.GitDir = filepath.Join(repo, ".git")
 	api.current = cfg.Request
+	return git
+}
+
+func TestVerificationDurableReceiptWithoutSourceCommit(t *testing.T) {
+	ctx := context.Background()
+	projection := verificationProjection(t, 0, false, "explicit-refusal")
+	state, api, cfg := verificationFixture(t, github.VerifyPR, projection)
+	git := verificationRepo(t, &cfg, api, projection)
+	head := cfg.Request.Revision
 	var attempted string
 	api.post = func(body string) error { attempted = body; return fakeReportFailure }
 	runs := 0
@@ -166,10 +192,18 @@ func TestVerificationDurableReceiptWithoutSourceCommit(t *testing.T) {
 			t.Fatalf("receipt/repeat = %+v, %v; runs=%d posts=%d", got, err, runs, api.posts)
 		}
 	}
+	oldBody := api.comments[0].Body
 	api.current.RequestID = "IC_new"
+	api.current.AttemptKey = strings.Repeat("b", 32)
 	cfg.Request = api.current
-	if _, err := call(); !errors.Is(err, errReportState) || api.posts != 1 || runs != 1 {
-		t.Fatalf("same revision new request was not blocked: %v", err)
+	api.post = api.record
+	for i := 0; i < 2; i++ {
+		if got, err := call(); got.Delivery != ReportDelivered || got.Outcome != verification.Passed || err != nil || api.posts != 2 || runs != 2 {
+			t.Fatalf("new request on the same revision = %+v, %v; runs=%d posts=%d", got, err, runs, api.posts)
+		}
+	}
+	if oldBody == api.comments[1].Body || !strings.Contains(api.comments[1].Body, verificationMarkerScope(cfg.Request)) {
+		t.Fatal("replacement request did not get an independent receipt")
 	}
 	if git("rev-parse", "HEAD") != head || git("status", "--porcelain") != "" {
 		t.Fatal("verification changed the source repository")
@@ -179,8 +213,53 @@ func TestVerificationDurableReceiptWithoutSourceCommit(t *testing.T) {
 			t.Fatalf("unexpected state directory %s: %v", dir, err)
 		}
 	}
-	if files, err := filepath.Glob(filepath.Join(state, "verification-reports", "*.json")); err != nil || len(files) != 1 {
-		t.Fatalf("expected one separate durable attempt: %v, %v", files, err)
+	if files, err := filepath.Glob(filepath.Join(state, "verification-reports", "*.json")); err != nil || len(files) != 2 {
+		t.Fatalf("expected two separate durable attempts: %v, %v", files, err)
+	}
+}
+
+func TestVerificationFixtureReallyComesFromPinnedRevision(t *testing.T) {
+	ctx := context.Background()
+	projection := verificationProjection(t, 0, false, "explicit-refusal")
+	state, api, cfg := verificationFixture(t, github.VerifyIssue, projection)
+	git := verificationRepo(t, &cfg, api, projection)
+	path := filepath.Join(filepath.Dir(cfg.GitDir), cfg.EvidencePath)
+	if err := os.WriteFile(path, []byte("uncommitted contents\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readVerificationFixture(ctx, cfg); err != nil || got != projection {
+		t.Fatalf("read dirty worktree instead of the pinned blob: %v", err)
+	}
+	missing := cfg
+	missing.EvidencePath = "tests/missing-at-pin.json"
+	if err := os.WriteFile(filepath.Join(filepath.Dir(cfg.GitDir), missing.EvidencePath), []byte(projection), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mismatch := cfg
+	mismatch.Approval.Digest = sha256.Sum256([]byte("uncommitted contents\n"))
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("missing-at-pin.json", path); err != nil {
+		t.Fatal(err)
+	}
+	git("add", cfg.EvidencePath)
+	git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "symlink is not a fixture")
+	symlink := cfg
+	symlink.Request.Revision = git("rev-parse", "HEAD")
+	symlink.Approval.Revision = symlink.Request.Revision
+	symlink.Approval.Digest = sha256.Sum256([]byte("missing-at-pin.json"))
+	for name, test := range map[string]VerificationConfig{"missing": missing, "mismatch": mismatch, "symlink": symlink} {
+		t.Run(name, func(t *testing.T) {
+			api.current = test.Request
+			got, err := DeliverVerification(ctx, api, test, state)
+			if !errors.Is(err, errVerificationManual) || got.Summary != nil || got.Outcome != "" || api.posts != 0 {
+				t.Fatalf("unverified blob = %+v, %v; posts=%d", got, err, api.posts)
+			}
+		})
+	}
+	if _, err := os.Stat(filepath.Join(state, "verification-reports")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unverified fixture claimed an attempt: %v", err)
 	}
 }
 
@@ -222,6 +301,14 @@ func TestVerificationExecutionFailuresNeverRerun(t *testing.T) {
 					t.Fatalf("failed run = %+v, %v; runs=%d posts=%d", got, err, runs, api.posts)
 				}
 			}
+			if tc.want == errReportEnvironment {
+				cfg.Request.RequestID, cfg.Request.AttemptKey = "IC_after_environment_failure", strings.Repeat("c", 32)
+				api.current = cfg.Request
+				got, err := deliverVerification(context.Background(), api, cfg, state, projection, mockVerification)
+				if err != nil || got.Delivery != ReportDelivered || got.Outcome != verification.Passed || api.posts != 1 {
+					t.Fatalf("fresh authorization could not collect evidence after failure: %+v, %v", got, err)
+				}
+			}
 		})
 	}
 }
@@ -250,7 +337,7 @@ func TestVerificationDeniedOrStale(t *testing.T) {
 		})
 	}
 	state, api, cfg := verificationFixture(t, github.VerifyIssue, projection)
-	_ = api.record(markerFor("<!-- issue-dev:verification-report:v1:issue:"+cfg.Request.Revision, strings.Repeat("a", 32)))
+	_ = api.record(markerFor(verificationMarkerScope(cfg.Request), strings.Repeat("a", 32)))
 	if _, err := deliverVerification(context.Background(), api, cfg, state, projection, nil); !errors.Is(err, errReportReceipt) || api.posts != 0 {
 		t.Fatalf("preexisting comment was not rejected: %v", err)
 	}
@@ -269,12 +356,24 @@ func TestIsolatedVerificationDelivery(t *testing.T) {
 	if bwrap == "" {
 		t.Skip("run the disposable investigation VM check for kernel isolation")
 	}
-	projection := verificationProjection(t, 0, false, "timeout")
-	state, api, cfg := verificationFixture(t, github.VerifyPR, projection)
-	api.extraComments = github.VerificationCommentLimit - 2
-	cfg.Backend.Bubblewrap, cfg.Backend.Worker = bwrap, os.Getenv("IDD_TEST_WORKER")
-	got, err := DeliverVerification(context.Background(), api, cfg, state, projection)
-	if err != nil || got.Delivery != ReportDelivered || got.Outcome != verification.Incomplete || api.posts != 1 {
-		t.Fatalf("isolated verification = %+v, %v; posts=%d", got, err, api.posts)
+	for _, tc := range []struct {
+		kind    github.VerificationTarget
+		refusal string
+		want    verification.Outcome
+	}{
+		{github.VerifyIssue, "explicit-refusal", verification.Passed},
+		{github.VerifyPR, "timeout", verification.Incomplete},
+	} {
+		t.Run(string(tc.kind), func(t *testing.T) {
+			projection := verificationProjection(t, 0, false, tc.refusal)
+			state, api, cfg := verificationFixture(t, tc.kind, projection)
+			verificationRepo(t, &cfg, api, projection)
+			api.extraComments = github.VerificationCommentLimit - 2
+			cfg.Backend.Bubblewrap, cfg.Backend.Worker = bwrap, os.Getenv("IDD_TEST_WORKER")
+			got, err := DeliverVerification(context.Background(), api, cfg, state)
+			if err != nil || got.Delivery != ReportDelivered || got.Outcome != tc.want || api.posts != 1 {
+				t.Fatalf("isolated verification = %+v, %v; posts=%d", got, err, api.posts)
+			}
+		})
 	}
 }

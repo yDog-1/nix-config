@@ -252,6 +252,20 @@ func (d Deployment) inspect(l *statedir.Locked, prior, key string) error {
 	return nil
 }
 
+// RequireCurrent checks the enrolled launcher without adopting a generation or
+// modifying worker claims. Call with the dispatch lock held.
+func (d Deployment) RequireCurrent() error {
+	l, err := statedir.OpenClaimed(d.dir())
+	if err != nil {
+		return err
+	}
+	defer l.Close()
+	if root, err := current(l); err != nil || root != d.Root {
+		return errSchema
+	}
+	return nil
+}
+
 // Prepare reconciles compatible lifecycle records before any dispatch effect.
 // The dispatch lock must already be held; workers do not adopt generations.
 func (d Deployment) Prepare(adopt bool) error {

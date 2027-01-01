@@ -48,10 +48,10 @@ func (j reportJournal) delivery() ReportDelivery {
 }
 
 func lockReportJournal(state, repo string, n github.Number) (*statedir.Locked, string, error) {
-	return lockPinnedReportJournal(state, repo, n, "", "")
+	return lockPinnedReportJournal(state, repo, n, "", "", "")
 }
 
-func lockPinnedReportJournal(state, repo string, n github.Number, revision string, kind github.VerificationTarget) (*statedir.Locked, string, error) {
+func lockPinnedReportJournal(state, repo string, n github.Number, revision string, kind github.VerificationTarget, requestKey string) (*statedir.Locked, string, error) {
 	dirName, prefix := "investigation-reports", ""
 	if kind != "" {
 		dirName, prefix = "verification-reports", string(kind)+"#"
@@ -76,6 +76,9 @@ func lockPinnedReportJournal(state, repo string, n github.Number, revision strin
 	lock, err := statedir.TryLock(dir, stem+".lock")
 	if revision != "" {
 		stem += "#" + revision
+	}
+	if requestKey != "" {
+		stem += "#" + requestKey
 	}
 	return lock, stem + ".json", err
 }

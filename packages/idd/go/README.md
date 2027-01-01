@@ -257,40 +257,79 @@ An owner can request verification on an open owner-authored Issue or same-reposi
 PR with one original, unedited conversation comment (no code fence or extra text):
 
 ```text
-/agent verify-issue OWNER/REPO #ISSUE DEFAULT_SHA synthetic-fixtures-v1 fixture-coverage,refusal-behavior
-/agent verify-pr OWNER/REPO #PR HEAD_SHA BASE_SHA synthetic-fixtures-v1 fixture-coverage,refusal-behavior
+/agent verify-issue OWNER/REPO #ISSUE DEFAULT_SHA synthetic-fixtures-v1 fixture-coverage,refusal-behavior ATTEMPT_KEY
+/agent verify-pr OWNER/REPO #PR HEAD_SHA BASE_SHA synthetic-fixtures-v1 fixture-coverage,refusal-behavior ATTEMPT_KEY
 ```
 
-All SHAs are full lowercase commit IDs. An Issue pins the current default branch
-tip; its dependencies must be verified complete. A PR pins its current HEAD and
-its base, which must be the current default branch and tip. The author of the
-request, repository owner, and authenticated account must all be `yDog-1`.
-Neither investigation nor implementation commands authorize verification.
-A missing, edited, minimized, or duplicate owner request, stale target, or
-incomplete comment listing blocks admission. At most 100 comments can be
-verified, and there must be room for the report before launch and POST.
+All SHAs are full lowercase commit IDs. Choose a fresh 32-digit lowercase hex
+`ATTEMPT_KEY` for each independently authorized request, even on the same SHA.
+An Issue pins the current default branch tip; its dependencies must be verified
+complete. A PR pins its current HEAD and its base, which must be the current
+default branch and tip. The request author, repository owner, and authenticated
+account must all be `yDog-1`. A missing, edited, minimized, or duplicate owner
+request with the same key, stale target, or incomplete comment listing blocks
+admission. At most 100 comments can be verified, and there must be room for the
+report before launch and POST.
 
-The comment alone is not authority to run. A trusted caller must explicitly opt
-in to `controller.DeliverVerification` and supply the repository allowlist,
-target and original comment node IDs, exact ref and SHA pins, reviewed profile
-and categories, approved projection digest, and a fixture provenance path under
-`tests/` at the pinned revision. The caller supplies the exact canonical synthetic
-projection bytes from that approved source; the controller does not resolve
-URLs, access a checkout, or trust a path or command in a comment. Supply the
-packaged Bubblewrap and worker from the isolation setup above, with no model.
-This is an internal, default-off entry point, not a CLI or a scheduler action.
+The comment alone does not start anything. As the operator, review the fixture
+at the exact GitHub revision, prepare an owner-owned private JSON file (mode
+`0600` or `0400`), and call the packaged launcher explicitly:
 
-The only supported profile evaluates 18 named positive controls against pinned
-synthetic observations and one refusal control. The projection is canonical JSON
-with `fixtures` (18 entries, each `allowed`, `denied`, or `missing`) and `refusal`
-(`explicit-refusal`, `accepted`, `timeout`, or `missing`), in that order. It is
-not a way to run repository code or to claim that product tests ran. All 18
-positive controls plus a known refusal are required for a synthetic pass. A
-missing observation or timeout is incomplete evidence, not a known refusal; a
-contradictory observation is a synthetic code-defect result. Unsupported evidence
-or prerequisites require manual work. Missing isolation or a worker execution
-failure is recorded as an environment failure, never a code defect or pass.
-Invalid output and interruption do not publish results.
+```sh
+issue-dev verify-evidence yDog-1/example /absolute/private/approval.json
+```
+
+For example (replace all IDs, SHAs, paths, and keys with the actual pins):
+
+```json
+{
+  "version": 1,
+  "enabled": true,
+  "request": {
+    "kind": "pr",
+    "repo": "yDog-1/example",
+    "number": 42,
+    "target_id": "PR_example",
+    "request_id": "IC_example",
+    "attempt_key": "0123456789abcdef0123456789abcdef",
+    "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "base_ref": "main",
+    "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "profile": "synthetic-fixtures-v1",
+    "categories": "fixture-coverage,refusal-behavior"
+  },
+  "git_dir": "/absolute/local/example/.git",
+  "evidence_path": "tests/verification-fixture.json",
+  "fixture_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+}
+```
+
+For an Issue, set `kind` to `issue`, use the Issue's number and node ID and its
+original comment's node ID, use the default tip as `revision`, and omit `base`.
+Use a trusted local Git object database that already contains the commit. The
+controller reads a regular `tests/` blob at that SHA, not a worktree file, checks
+its exact bytes against `fixture_sha256` (including any final newline), and
+never fetches a missing object, checks out source, or follows a fixture symlink.
+The repository allowlist, automation enable switch, and managed generation still
+apply. The launcher supplies the packaged worker and Bubblewrap; the approval
+cannot specify a command, tool, provider, or executable path. The command is
+not wired to the scheduler or GitHub events.
+
+The reviewed profile calls 18 fixed positive controls (`fixture-01` through
+`fixture-18`) and one `refusal-control` using an in-memory simulated protocol.
+The fixture is compact canonical JSON with `replies` (18 positions) and `refusal`,
+in that order. Each reply is `null` (missing) or an object with `after_ticks`,
+`status`, and `body` in that order. For example, the wire body for an accepted
+`fixture-01` response is `{"request_id":"fixture-01","lease":"synthetic-lease"}`
+(encoded as the JSON string `body`, with status 200). A known refusal requires
+status 403 and a body such as
+`{"request_id":"refusal-control","error":"policy_denied"}` for the matching
+control. Replies after two simulated ticks, with the wrong request ID, or with
+unrecognized bodies or statuses cannot prove an outcome. A synthetic pass needs
+all 18 acceptances plus a known refusal; missing or ambiguous evidence is
+incomplete, and a known contradictory reply is a synthetic code defect. This
+runs no product code or real service requests. Missing isolation or worker
+failure is an environment failure. Invalid output is not published.
 
 The same disposable sandbox bounds execution and has no host checkout, credentials,
 network, or external actions. The controller validates the fixed summary against
@@ -299,16 +338,21 @@ identities, outcomes, pins, and a commit-pinned provenance link are published; n
 raw inputs, logs, or worker text. Delivery and outcome are distinct: a confirmed
 report can still say `incomplete-evidence` or `code-defect`.
 
-`STATE/verification-reports/` stores independent attempt journals per target kind,
-repository, number, and revision, with a lock shared across revisions of a target.
-Each binds the exact request, profile, categories, and input. Admission is
-rechecked before launch, before the comment POST, and after reading the receipt.
-The controller confirms only an exact owner comment matching its durable POST
-intent. GitHub POST is not conditional on the revision; any concurrent change
-that prevents confirmation leaves the intent unresolved. A duplicate does not
-rerun the profile or repost. For an uncertain POST, use the recovery rules above
-with the original, still-current verification pin and this journal's attempt
-number. A failed or interrupted run is not automatically retried. Nothing here
+`STATE/verification-reports/` stores independent journals per target kind,
+repository, number, revision, and original request comment, with a lock shared
+across all requests and revisions of a target. Each binds the exact request,
+profile, categories, and fixture. Admission is rechecked before launch, before
+POST, and after reading the receipt. The controller confirms only an exact owner
+comment matching that request's durable POST intent. GitHub POST is not
+conditional on the revision; a concurrent change can leave delivery uncertain.
+Reinvoking the same request does not rerun the profile or repost. A distinct
+owner request with a fresh key can collect new evidence on the same SHA with its
+own journal and receipt; it does not settle an older attempt. For an uncertain
+POST, use the recovery rules above with the original, still-current pin and set
+`confirm_absent_attempt` in its approval only with independent proof of no
+comment creation. A failed or interrupted run is not automatically retried. A
+CLI exit of zero means the report was delivered, not that the profile passed.
+Nothing here
 changes the source, pushes a branch, opens a PR, dispatches CI, satisfies a
 required check, lifts a hold, or changes review or merge authorization.
 

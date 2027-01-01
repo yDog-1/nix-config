@@ -99,7 +99,9 @@ type reportTarget struct {
 	prefix, body          string
 	revision, fingerprint string // pinned conversation requests (PR investigation or verification)
 	verificationKind      github.VerificationTarget
+	requestKey            string                         // verification only; part of the journal filename, not the lock
 	validate              func(investigator.Result) bool // nil for investigation
+	verifiedBody          func() (string, bool)          // rendered only after worker validation
 }
 
 func deliverReport(ctx context.Context, api reportAPI, cfg InvestigationReportConfig, state string, number github.Number, snapshot string, run reportRunner, target reportTarget) (ReportDelivery, error) {
@@ -112,7 +114,7 @@ func deliverReport(ctx context.Context, api reportAPI, cfg InvestigationReportCo
 		pin.Repo != repo || pin.Issue != int64(number) || !pin.Matches(snapshot) {
 		return "", errInvestigationNotAdmitted
 	}
-	job, file, err := lockPinnedReportJournal(state, repo, number, target.revision, target.verificationKind)
+	job, file, err := lockPinnedReportJournal(state, repo, number, target.revision, target.verificationKind, target.requestKey)
 	if err != nil {
 		return "", errReportState
 	}
@@ -161,8 +163,8 @@ func deliverReport(ctx context.Context, api reportAPI, cfg InvestigationReportCo
 			return j.delivery(), errReportReceipt
 		}
 		if target.revision != "" {
-			// A remote same-revision report with no matching local intent is a conflict,
-			// not evidence of completion or permission to run again.
+			// A report with our marker scope but no matching local intent is a
+			// conflict, not evidence of completion or permission to run again.
 			comments, readErr := api.Comments(ctx, number)
 			if _, receiptErr := findReportReceipt(comments, target.body, "", target.prefix); readErr != nil || receiptErr != nil || ctx.Err() != nil {
 				return j.delivery(), errReportReceipt
@@ -222,6 +224,12 @@ func deliverReport(ctx context.Context, api reportAPI, cfg InvestigationReportCo
 		return j.delivery(), errReportFailed // includes an interrupted attempt
 	}
 
+	if target.verifiedBody != nil {
+		var ok bool
+		if target.body, ok = target.verifiedBody(); !ok {
+			return j.delivery(), errReportInvalid
+		}
+	}
 	readReceipt := func() (int64, error) {
 		if target.revision == "" {
 			targetID, err := target.receiptIdentity(ctx)
