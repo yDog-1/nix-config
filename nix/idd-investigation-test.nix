@@ -39,11 +39,13 @@ in
     # Allow emulation on CI without changing the guest isolation requirements.
     requiredFeatures.kvm = false;
     nodes.machine = {lib, ...}: {
-      virtualisation.memorySize = 1024;
-      virtualisation.vlans = [];
-      virtualisation.additionalPaths = [test];
-      # An empty argument list makes QEMU add its default NIC.
-      virtualisation.qemu.networkingOptions = lib.mkForce ["-nic none"];
+      virtualisation = {
+        memorySize = 1024;
+        vlans = [];
+        additionalPaths = [test];
+        # An empty argument list makes QEMU add its default NIC.
+        qemu.networkingOptions = lib.mkForce ["-nic none"];
+      };
       networking.useDHCP = false;
       users.users.investigator = {
         isNormalUser = true;
