@@ -1,6 +1,11 @@
 # Operator-owned input. Home Manager freezes this as managed.json; it is not
 # loaded from the repository being worked on or from a mutable XDG file.
-{pi}: let
+{
+  pi,
+  pstackExtension,
+}: let
+  # Leave off until the owner separately confirms an implementation-only rollout.
+  enablePstackRouting = false;
   defaultPi = {
     driver = "pi";
     executable = pi;
@@ -17,7 +22,14 @@ in {
     "yDog-1/nix-config"
   ];
   profiles = {
-    implementation = defaultPi;
+    implementation =
+      defaultPi
+      // {
+        extensions =
+          if enablePstackRouting
+          then [pstackExtension]
+          else [];
+      };
     # Example: defaultPi // { args = [ "--thinking" "high" ]; }
     repair = defaultPi;
     review = defaultPi;

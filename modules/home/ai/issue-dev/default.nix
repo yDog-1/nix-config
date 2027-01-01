@@ -10,9 +10,14 @@
   stateDir = "${config.xdg.stateHome}/issue-dev-managed";
   projectConfig = "${config.xdg.configHome}/issue-dev/project.json";
   projectReadCredential = "${config.xdg.configHome}/issue-dev/project-read-token";
-  managedConfig = import ./managed-config.nix {
-    pi = lib.getExe config.programs.pi-coding-agent.package;
+  piPackage = config.programs.pi-coding-agent.package;
+  pi = lib.getExe piPackage;
+  pstackBundle = import ../../../../packages/idd/pstack-routing.nix {
+    inherit pkgs;
+    pi = piPackage.iddRoutingPi or (throw "managed pstack requires the reviewed Pi wrapper");
   };
+  pstackExtension = "${pstackBundle}/pstack-routing.mjs";
+  managedConfig = import ./managed-config.nix {inherit pi pstackExtension;};
   inherit (managedConfig) repos;
   manifest = import ../../../../packages/idd/managed-manifest.nix {inherit pkgs;} managedConfig;
   repoFile = pkgs.writeText "issue-dev-repos" (lib.concatLines repos);
@@ -22,6 +27,10 @@
     cp ${repoFile} "$out/repos"
     cp ${./implement.md} "$out/prompts/implement.md"
     cp ${./review.md} "$out/prompts/review.md"
+    ${lib.optionalString (managedConfig.profiles.implementation.extensions == [pstackExtension]) ''
+      ln -s ${pstackExtension} "$out/pstack-routing.mjs"
+      ln -s ${pi} "$out/pstack-pi"
+    ''}
   '';
 
   runner =

@@ -133,6 +133,9 @@ func (e Engine) piArgv(w piWork, sessions string, profile workerprofile.Command)
 		"-p", "--no-approve", "--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files",
 		"--session-dir", sessions, "--session-id", session, "--name", e.Repo + "/" + w.Role + "#" + w.ID.String(),
 		"--append-system-prompt", filepath.Join(e.Prompts, rolePrompt)}
+	if profile.Extension != "" {
+		argv = append(argv, "--extension", profile.Extension)
+	}
 	argv = append(argv, profile.Options...)
 	return append(argv, "--", prompt)
 }

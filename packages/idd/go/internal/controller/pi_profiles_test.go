@@ -10,7 +10,7 @@ import (
 
 func TestManagedPiRoleKeepsRequiredInputs(t *testing.T) {
 	e := Engine{Repo: "yDog-1/widget", Prompts: "/fixture/prompts", WorkerProfiles: workerprofile.Profiles{
-		workerprofile.Implementation: {Executable: "/implementation-pi"},
+		workerprofile.Implementation: {Executable: "/implementation-pi", Extension: "/approved/pstack-routing.mjs"},
 		workerprofile.Repair:         {Executable: "/repair-pi", Options: []string{"--provider", "reviewed-provider"}},
 		workerprofile.Review:         {Executable: "/review-pi", Options: []string{"--model", "review model; $(false)"}},
 	}}
@@ -18,7 +18,7 @@ func TestManagedPiRoleKeepsRequiredInputs(t *testing.T) {
 		kind, role, executable, promptFile, promptMatch string
 		options                                         []string
 	}{
-		{"issue", "issue", "/implementation-pi", "implement.md", "Initial authorization: autopilot parent #8.", nil},
+		{"issue", "issue", "/implementation-pi", "implement.md", "Initial authorization: autopilot parent #8.", []string{"--extension", "/approved/pstack-routing.mjs"}},
 		{"pr", "issue", "/repair-pi", "implement.md", "Resume work for PR #6", []string{"--provider", "reviewed-provider"}},
 		{"pr", "pr", "/review-pi", "review.md", "Review yDog-1/widget PR #6 at HEAD revision", []string{"--model", "review model; $(false)"}},
 	} {

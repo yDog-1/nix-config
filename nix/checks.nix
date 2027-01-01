@@ -168,6 +168,11 @@ in {
       touch "$out"
     '';
 
+  idd-pstack-routing = import ../packages/idd/pstack-routing.nix {
+    inherit pkgs;
+    pi = pkgs.llm-agents.pi;
+  };
+
   issue-dev = let
     inherit (self.homeConfigurations.ydog-1) config;
     inherit (config.xdg) configFile;
@@ -229,6 +234,9 @@ in {
         managed = json.loads((snapshot / "managed.json").read_text())
         assert managed["version"] == 1 and managed["repos"] == repos, managed
         assert managed["profiles"]["investigation"] == "status-only", managed
+        for role in ("implementation", "repair", "review"):
+            profile = managed["profiles"][role]
+            assert profile["skills"] == profile["extensions"] == [], profile
         assert exports["ISSUE_DEV_PROMPTS"] == str(snapshot / "prompts"), runner
         # Validate the installed snapshot with the real parser, but give the
         # binary a disposable disabled state and no credentials or tool PATH.

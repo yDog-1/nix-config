@@ -32,6 +32,7 @@ type Profiles map[Role]Command
 type Command struct {
 	Executable string
 	Options    []string
+	Extension  string // the generation-approved inline pstack hook, if selected
 }
 
 // Load binds the snapshot to the same store root that identifies and pins the
@@ -58,7 +59,13 @@ func Load(root, snapshot string) (Profiles, error) {
 	if err != nil {
 		return nil, err
 	}
-	return parse(raw, string(projection), immutableExecutable)
+	return parse(raw, string(projection), immutableExecutable, func(executable, extension string) bool {
+		// Neither a store path nor a manifest selection alone approves code.
+		// These two links are emitted together by the trusted snapshot build.
+		pi, piErr := os.Readlink(filepath.Join(snapshot, "pstack-pi"))
+		hook, hookErr := os.Readlink(filepath.Join(snapshot, "pstack-routing.mjs"))
+		return piErr == nil && hookErr == nil && pi == executable && hook == extension && immutableFile(hook, 0)
+	})
 }
 
 // object accepts precisely the named fields, rejecting duplicate keys as well
@@ -91,7 +98,7 @@ func object(raw []byte, names ...string) (map[string]json.RawMessage, error) {
 	return fields, nil
 }
 
-func parse(raw []byte, projection string, checkExecutable func(string) bool) (Profiles, error) {
+func parse(raw []byte, projection string, checkExecutable func(string) bool, approvePstack func(string, string) bool) (Profiles, error) {
 	if len(raw) > maxManifest || !utf8.Valid(raw) {
 		return nil, errors.New("invalid managed.json encoding or size")
 	}
@@ -125,7 +132,7 @@ func parse(raw []byte, projection string, checkExecutable func(string) bool) (Pr
 	}
 	profiles := make(Profiles, 3)
 	for _, role := range []Role{Implementation, Repair, Review} {
-		profile, err := parseCommand(roles[string(role)], checkExecutable)
+		profile, err := parseCommand(roles[string(role)], role, checkExecutable, approvePstack)
 		if err != nil {
 			return nil, fmt.Errorf("%s profile: %w", role, err)
 		}
@@ -134,7 +141,7 @@ func parse(raw []byte, projection string, checkExecutable func(string) bool) (Pr
 	return profiles, nil
 }
 
-func parseCommand(raw []byte, checkExecutable func(string) bool) (Command, error) {
+func parseCommand(raw []byte, role Role, checkExecutable func(string) bool, approvePstack func(string, string) bool) (Command, error) {
 	fields, err := object(raw, "driver", "executable", "args", "skills", "extensions")
 	if err != nil {
 		return Command{}, err
@@ -167,19 +174,22 @@ func parseCommand(raw []byte, checkExecutable func(string) bool) (Command, error
 		}
 		seen[flag] = true
 	}
-	// Store membership pins bytes, not behavior. None of the candidate
-	// bundles has met the managed role's runtime boundaries. Keep the v1
-	// fields, but reject selections before admitting work or launching Pi.
+	command := Command{Executable: executable, Options: args}
 	for _, key := range []string{"skills", "extensions"} {
 		var paths []string
 		if json.Unmarshal(fields[key], &paths) != nil || paths == nil {
 			return Command{}, fmt.Errorf("%s must be an array", key)
 		}
-		if len(paths) != 0 {
-			return Command{}, fmt.Errorf("%s: no managed Pi bundles are approved; set %s = [] in managed-config.nix and rebuild", key, key)
+		if len(paths) == 0 {
+			continue
 		}
+		if key != "extensions" || role != Implementation || len(paths) != 1 ||
+			approvePstack == nil || !approvePstack(executable, paths[0]) {
+			return Command{}, fmt.Errorf("%s: no managed Pi bundles are approved for this selection; set %s = [] in managed-config.nix and rebuild", key, key)
+		}
+		command.Extension = paths[0]
 	}
-	return Command{Executable: executable, Options: args}, nil
+	return command, nil
 }
 
 func storeFilePath(path string) bool {
@@ -192,6 +202,10 @@ func storeFilePath(path string) bool {
 }
 
 func immutableExecutable(path string) bool {
+	return immutableFile(path, 0111)
+}
+
+func immutableFile(path string, requiredAny os.FileMode) bool {
 	if !storeFilePath(path) {
 		return false
 	}
@@ -200,5 +214,5 @@ func immutableExecutable(path string) bool {
 		return false
 	}
 	info, err := os.Stat(resolved)
-	return err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0111 != 0
+	return err == nil && info.Mode().IsRegular() && (requiredAny == 0 || info.Mode().Perm()&requiredAny != 0)
 }
