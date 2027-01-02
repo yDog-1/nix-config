@@ -1378,7 +1378,8 @@ test_ordinary_review_ignores_identified_rehearsal_failure() {
   pr_candidate_fixture ordinary-review-ci
   local policy="$ISSUE_DEV_STATE/review-check-policy/$TEST_REPO.tsv"
   mkdir -p -- "${policy%/*}"
-  printf 'required\tW_ci\tpull_request\t%s\n' build jvm-core ssh-e2e android-ssh > "$policy"
+  printf 'required\tW_ci\tpull_request\t%s\n' build jvm-core ssh-e2e > "$policy"
+  printf 'required\tW_android\tpull_request\tandroid-ssh\n' >> "$policy"
   printf 'supplemental\tW_rehearsal\tpush\t%s\n' 'Rehearsal JVM Core' 'Rehearsal Android' report >> "$policy"
   update_pr_node '
     .createdAt = "2026-01-01T00:00:00Z" | {id,number,headRefOid,repository,headRefName} as $pr
@@ -1389,7 +1390,8 @@ test_ordinary_review_ignores_identified_rehearsal_failure() {
           workflowRun:{id:("run-" + $workflow),runAttempt:1,createdAt:"2026-01-01T00:01:00Z",event:$event,workflow:{id:$workflow}},
           matchingPullRequests:{totalCount:1,pageInfo:{hasNextPage:false},nodes:[$pr]}}};
     .commits.nodes[0].commit.statusCheckRollup |= (.state="SUCCESS" | .contexts |= (
-      .nodes = ["build","jvm-core","ssh-e2e","android-ssh" | job("W_ci";"pull_request";.;"SUCCESS")]
+      .nodes = (["build","jvm-core","ssh-e2e" | job("W_ci";"pull_request";.;"SUCCESS")]
+        + [job("W_android";"pull_request";"android-ssh";"SUCCESS")])
       | .totalCount = (.nodes | length)))
     | . as $green
     | .mergeStateStatus="BLOCKED"
@@ -1405,8 +1407,10 @@ test_ordinary_review_ignores_identified_rehearsal_failure() {
   count pi 1
   assert_pi_worktree 0 "pr-$TEST_PR" "$head1"
 
-  jq '.mixed | .commits.nodes[0].commit.statusCheckRollup.contexts.nodes[:4] |=
-    map(.checkSuite.workflowRun.runAttempt = 2)' "$TEST_LOG/rollups.json" > "$ISSUE_DEV_CONFIG/pr-node.json"
+  jq '.mixed | .commits.nodes[0].commit.statusCheckRollup.contexts.nodes |= (
+    .[:3] |= map(.checkSuite.workflowRun.runAttempt = 2) | .[0].conclusion = "FAILURE"
+  )' "$TEST_LOG/rollups.json" > "$TEST_LOG/partial-rerun.json"
+  cp "$TEST_LOG/partial-rerun.json" "$ISSUE_DEV_CONFIG/pr-node.json"
   detect_pr
   count hc 1
   count pi 1
@@ -1422,11 +1426,19 @@ test_ordinary_review_ignores_identified_rehearsal_failure() {
   local -a reservations=("$(issue_job)/repair-pass-$TEST_PR-"*.json)
   [[ ! -e ${reservations[0]} ]] || fail 'rehearsal consumed repair budget'
 
-  # A real required failure on the same HEAD still admits source repair.
-  update_pr_node '.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[0].conclusion = "FAILURE"'
+  # A required failure in the independent first-attempt workflow still admits
+  # repair. Neither the stale failure nor the queued job in the rerun counts.
+  cp "$TEST_LOG/partial-rerun.json" "$ISSUE_DEV_CONFIG/pr-node.json"
+  update_pr_node '.commits.nodes[0].commit.statusCheckRollup.contexts.nodes |= (
+    .[1] |= (.status="QUEUED" | .conclusion=null) | .[3].conclusion = "FAILURE"
+  )'
   detect_pr
   count pi 3
   assert_pi_worktree 2 "issue-$TEST_ISSUE" "$head1"
+  reservations=("$(issue_job)/repair-pass-$TEST_PR-"*.json)
+  jq -se 'length == 1 and .[0].evidence == {
+    failedChecks: [(["RequiredActionsJob","W_android","pull_request","android-ssh"] | tojson)], passedChecks:[]
+  }' "${reservations[@]}" >/dev/null || fail 'repair evidence must contain only the independent required failure'
 }
 
 test_evidence_review_retries_confirmed_prelaunch_failure() {

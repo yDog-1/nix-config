@@ -213,8 +213,10 @@ def classify_check($result; $rules):
          then "pr-association-unverified"
        else null end)};
 
+def workflow_key: .key[:2];
+def outside_reruns($reruns): workflow_key as $workflow | all($reruns[]; . != $workflow);
 def unambiguous_run:
-  group_by(.key[:2]) | all(.[]; (unique_by(.run) | length) == 1);
+  group_by(workflow_key) | all(.[]; (unique_by(.run) | length) == 1);
 
 def ordinary_ci($result; $rollup; $contexts; $legacy):
   if $checkPolicy.Rules == null then
@@ -235,24 +237,27 @@ def ordinary_ci($result; $rollup; $contexts; $legacy):
     | ([$checkPolicy.Rules[] | select(.Class == "release") | rule_key]) as $expected_release
     # runAttempt is the workflow's current attempt, not each check's attempt.
     # A partial rerun can retain older jobs while reporting the latest attempt
-    # on every row. Without attempt-specific job membership, hold those results.
-    | (any($rows[]; .class == "required" and .problem == null and .run[1] > 1)) as $required_rerun
+    # on every row. Hold review, and keep that workflow's unverified failures
+    # and pending jobs out of repair decisions for independent workflows.
+    | ([$rows[] | select(.class == "required" and .problem == null and .run[1] > 1) | workflow_key] | unique) as $required_reruns
+    | ($required | map(select(outside_reruns($required_reruns)))) as $verified_required
     | ([ $rows[].problem | select(. != null) ]
        + [select(any($groups[]; length != 1) or ($rows | map(.id) | map(select(. != null)) | length != (unique | length))) | "duplicate-check"]
        + [select($required | unambiguous_run | not) | "ambiguous-required-run"]
-       + [select($required_rerun) | "required-rerun-attempt-unverified"]
        + [select($missing != []) | "required-check-missing"]
        + [select($rollup.state != "SUCCESS" and all($rows[]; .outcome == "success" or .outcome == "neutral"))
           | "rollup-disagreement"] | unique) as $unverified
-    | ($rows | map(select(.problem != null or .class == "required") | .context)) as $eligible
-    | {ci: {success: ($unverified == [] and all($required[]; .outcome == "success")),
-            failure: (($required_rerun | not) and any($eligible[]; check == "failure") and all($eligible[]; check != "pending"))},
+    | ($rows | map(select(outside_reruns($required_reruns) and (.problem != null or .class == "required")) | .context)) as $eligible
+    | {ci: {success: ($unverified == [] and $required_reruns == [] and all($required[]; .outcome == "success")),
+            failure: (any($eligible[]; check == "failure") and all($eligible[]; check != "pending"))},
        contexts: $eligible,
        # Do not credit a legacy display-name match as exact workflow/job progress.
-       evidence: {failedChecks: [select($unverified == []) | $required[] | select(.context.conclusion == "FAILURE") | required_evidence_id] | sort,
-                  passedChecks: [select($unverified == []) | $required[] | select(.outcome == "success") | required_evidence_id] | sort,
-                  cancelledChecks: [select($unverified == []) | $required[] | select(.context.conclusion == "CANCELLED") | required_evidence_id] | sort},
-       report: {blockers: ($unverified + [$required[] | select(.outcome != "success") | "required-check-\(.outcome)"] | unique),
+       evidence: {failedChecks: [select($unverified == []) | $verified_required[] | select(.context.conclusion == "FAILURE") | required_evidence_id] | sort,
+                  passedChecks: [select($unverified == []) | $verified_required[] | select(.outcome == "success") | required_evidence_id] | sort,
+                  cancelledChecks: [select($unverified == []) | $verified_required[] | select(.context.conclusion == "CANCELLED") | required_evidence_id] | sort},
+       report: {blockers: ($unverified
+                 + [select($required_reruns != []) | "required-rerun-attempt-unverified"]
+                 + [$verified_required[] | select(.outcome != "success") | "required-check-\(.outcome)"] | unique),
                 release: (if $expected_release == [] then "not-configured"
                   elif any($release[]; .run[1] > 1) then "rerun-attempt-unverified"
                   elif ($expected_release - [$release[] | select(.outcome == "success") | .key]) == []

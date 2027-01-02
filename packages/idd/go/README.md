@@ -463,7 +463,8 @@ current PR at its exact HEAD. It requires a complete check inventory, and does
 not combine required jobs from different runs of one workflow. The rollup gives
 the workflow's current attempt, not each job's attempt. IDD therefore does not
 use required or release jobs from reruns as passing evidence. Unverifiable
-required reruns also do not trigger CI source repair or earn repair progress.
+required reruns neither trigger CI source repair nor earn repair progress, but a
+verified required failure in an independent workflow can still trigger repair.
 There are no wildcards or workflow display-name matches. A skipped, pending,
 missing, duplicate, or unassociated required check cannot pass this gate.
 
