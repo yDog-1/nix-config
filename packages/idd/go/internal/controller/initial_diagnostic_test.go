@@ -19,13 +19,15 @@ func TestInitialAttemptDiagnostics(t *testing.T) {
 		atExit, displayed   initialPR
 		state               journal.InitialState
 		reason              journal.StopReason
+		lookupFailsOnPoll   bool
 	}{
-		{"reported-check-failure", "exit 0", "none", 0, processZero, prAbsent, prAbsent, journal.Blocked, journal.NoAssociatedPR},
-		{"nonzero-no-pr", "exit 143", "none", 143, processNonzero, prUnknown, prAbsent, journal.Started, ""},
-		{"external-termination", "kill -TERM $$", "none", 143, processSignaled, prUnknown, prAbsent, journal.Started, ""},
-		{"lookup-unavailable", "exit 0", "unavailable", 0, processZero, prUnknown, prUnknown, journal.Blocked, journal.GitHubUnavailable},
-		{"verified-pr", "exit 0", "open", 0, processZero, prFound, prFound, journal.Done, ""},
-		{"not-started", "", "none", 127, processNotStarted, prUnknown, prAbsent, journal.Blocked, journal.AttemptLimit},
+		{"reported-check-failure", "exit 0", "none", 0, processZero, prAbsent, prAbsent, journal.Blocked, journal.NoAssociatedPR, false},
+		{"nonzero-no-pr", "exit 143", "none", 143, processNonzero, prUnknown, prAbsent, journal.Started, "", false},
+		{"external-termination", "kill -TERM $$", "none", 143, processSignaled, prUnknown, prAbsent, journal.Started, "", false},
+		{"lookup-unavailable", "exit 0", "unavailable", 0, processZero, prUnknown, prUnknown, journal.Blocked, journal.GitHubUnavailable, false},
+		{"lookup-fails-before-blocked-notice", "exit 0", "none", 0, processZero, prAbsent, prUnknown, journal.Blocked, journal.NoAssociatedPR, true},
+		{"verified-pr", "exit 0", "open", 0, processZero, prFound, prFound, journal.Done, "", false},
+		{"not-started", "", "none", 127, processNotStarted, prUnknown, prAbsent, journal.Blocked, journal.AttemptLimit, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -112,6 +114,9 @@ esac
 				t.Fatalf("worker code: got %d, want %d", code, tc.code)
 			}
 			writeManualCompletionFile(t, filepath.Join(root, "reconciling"), "")
+			if tc.lookupFailsOnPoll {
+				t.Setenv("LOOKUP", "unavailable")
+			}
 			if code := e.ReconcileInitial(ctx); code != 0 {
 				t.Fatalf("reconcile code: %d", code)
 			}
@@ -152,6 +157,14 @@ esac
 				t.Fatal("worker output was copied or mistaken for a verified checkpoint")
 			}
 			writes := read(filepath.Join(root, "writes"))
+			if tc.lookupFailsOnPoll {
+				if strings.Contains(status, "対応するPRがまだありません。") {
+					t.Error("blocked notice presents the old stop reason as a current lookup")
+				}
+				if d.ReconciledPR != "" || writes != "post_issue_comment\nupdate_issue_comment\n" {
+					t.Fatalf("lookup failure must leave history intact and update the existing notice once: %+v, writes %q", d, writes)
+				}
+			}
 			e.RunWorker(ctx, "issue", 7, "issue", "7", plan.Dispatch, 0)
 			if code := e.ReconcileInitial(ctx); code != 0 {
 				t.Fatalf("duplicate reconcile code: %d", code)

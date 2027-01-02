@@ -100,12 +100,15 @@ func (e Engine) reconcileOneInitial(ctx context.Context, n github.Number) error 
 	if r.State != journal.Complete {
 		_, s, snapshotErr := e.initialSnapshot(ctx, n)
 		if snapshotErr != nil {
+			// A blocked notice can still be delivered during a snapshot outage.
+			// Do not present a historical PR observation as the current lookup.
+			pr = prUnknown
 			if normal {
 				return fmt.Errorf("normal-session completion: %w", snapshotErr)
 			}
 			if r.State != journal.Blocked {
 				if r.Attempts > 0 {
-					message := "**自動初回実装: GitHubで実行結果の確認待ち**" + initialDiagnosticStatus(job, r, prUnknown)
+					message := "**自動初回実装: GitHubで実行結果の確認待ち**" + initialDiagnosticStatus(job, r, pr)
 					if err := e.publishStatus(ctx, n, "initial", message, "", statusCreate, "", false); err != nil {
 						return err
 					}
@@ -222,6 +225,9 @@ func (e Engine) deliverInitialBlocked(ctx context.Context, n github.Number, job 
 		message = "初回実装が試行上限に達したため停止しました。"
 	case journal.NoAssociatedPR:
 		message = "初回実装を停止しました。対応するPRがまだありません。"
+		if pr == prUnknown {
+			message = "初回実装の終了時点で対応するPRが確認されなかったため停止しました。"
+		}
 	case journal.PRClosed:
 		message = "対応する実装PRがマージされずに終了したため停止しました。"
 	case journal.WorkerInterrupted:
