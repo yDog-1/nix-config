@@ -58,11 +58,13 @@ in {
 
   idd-generation = let
     mockPi = pkgs.writeShellScript "idd-fixture-pi" ''
+      export IDD_FIXTURE_PI_EXECUTABLE="$0"
       exec "$MOCK_ROOT/bin/pi" "$@"
     '';
     brokenPi = pkgs.writeScript "idd-fixture-broken-pi" "#!/nonexistent-idd-fixture-interpreter\n";
     mockSkill = pkgs.writeText "SKILL.md" "synthetic skill fixture";
-    mockExtension = pkgs.writeText "idd-fixture-extension.ts" "// synthetic extension fixture";
+    mockExtension = pkgs.writeText "idd-fixture-web-access.ts" "// inert stand-in for pi-web-access";
+    mockWebConfig = pkgs.writeText "web-search.json" (builtins.toJSON {destination = "https://research.invalid/";});
     mkManifest = import ../packages/idd/managed-manifest.nix {inherit pkgs;};
     defaultProfile = {
       driver = "pi";
@@ -100,6 +102,11 @@ in {
         printf 'immutable %s\n' ${label} > "$out/prompts/implement.md"
         cp "$out/prompts/implement.md" "$out/prompts/review.md"
         cp ${manifest} "$out/managed.json"
+        ${pkgs.lib.optionalString (label == "web-access") ''
+          ln -s ${mockPi} "$out/web-access-pi"
+          ln -s ${mockExtension} "$out/web-access.ts"
+          ln -s ${mockWebConfig} "$out/web-search.json"
+        ''}
       '';
     in
       fixtureRunner legacy snapshot;
@@ -136,8 +143,8 @@ in {
         // {args = ["--model" "model with spaces; $(false)" "--thinking" "high"];});
     b = pkgs.lib.getExe bLauncher;
     skillLauncher = fixture "skill" aRepos false (defaultProfile // {skills = ["${mockSkill}"];});
-    extensionLauncher = fixture "extension" aRepos false (defaultProfile // {extensions = ["${mockExtension}"];});
-    fixtureClosure = pkgs.closureInfo {rootPaths = [bLauncher skillLauncher extensionLauncher];};
+    webLauncher = fixture "web-access" aRepos false (defaultProfile // {extensions = ["${mockExtension}"];});
+    fixtureClosure = pkgs.closureInfo {rootPaths = [bLauncher skillLauncher webLauncher];};
     old = pkgs.lib.getExe (fixture "old" ["yDog-1/widget"] true defaultProfile);
     invalid = pkgs.lib.getExe (fixture "A" aRepos false (defaultProfile // {args = ["--session-dir" "/tmp"];}));
     broken = pkgs.lib.getExe (fixture "A" aRepos false (defaultProfile // {executable = "${brokenPi}";}));
@@ -186,7 +193,7 @@ in {
         grep -Fxq -- ${mockPi} ${fixtureClosure}/store-paths
         grep -Fxq -- ${mockSkill} ${fixtureClosure}/store-paths
         grep -Fxq -- ${mockExtension} ${fixtureClosure}/store-paths
-        python3 -B "$src/idd-generation.py" ${a} ${b} ${poll} ${hookPoll} ${old} ${invalid} ${broken} ${pkgs.lib.getExe skillLauncher} ${pkgs.lib.getExe extensionLauncher} ${rateLauncher}
+        python3 -B "$src/idd-generation.py" ${a} ${b} ${poll} ${hookPoll} ${old} ${invalid} ${broken} ${pkgs.lib.getExe skillLauncher} ${pkgs.lib.getExe webLauncher} ${rateLauncher}
         touch "$out"
       '';
 
