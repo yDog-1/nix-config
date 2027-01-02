@@ -59,6 +59,8 @@ def mock(tool, args):
         prompt = Path(args[args.index("--append-system-prompt") + 1])
         fixture.log("prompt-snapshots", prompt.read_text().strip())
         fixture.log("pi-argv", args)
+        fixture.log("pi-launch", {"executable": os.environ.get("IDD_FIXTURE_PI_EXECUTABLE"),
+                                  "agent_dir": os.environ.get("PI_CODING_AGENT_DIR")})
         try:
             fixture.mock(tool, args)
         finally:
@@ -155,7 +157,7 @@ def test_enrolled_legacy(root, old, new, poll):
     assert not (root / "starts").exists() and not (root / "writes").exists()
 
 
-def test(root, a, b, poll, invalid, skill_launcher, extension_launcher):
+def test(root, a, b, poll, invalid, skill_launcher, web_launcher):
     os.environ["ISSUE_DEV_BIN"] = a
     legacy, _, git = fixture.setup(root)
     state = legacy.with_name("issue-dev-managed")
@@ -210,12 +212,14 @@ def test(root, a, b, poll, invalid, skill_launcher, extension_launcher):
     assert f"worktree {tree}" in worktrees.splitlines(), worktrees
     enabled.touch()
     assert "unsupported profile argument" in run(invalid, "schedule-initial", fixture.REPO, status=1).stderr
-    for launcher, field in ((skill_launcher, "skills"), (extension_launcher, "extensions")):
+    # A store-backed web extension, executable and config in the same
+    # snapshot do not grant a managed web capability.
+    for launcher, field in ((skill_launcher, "skills"), (web_launcher, "extensions")):
         for args in (("_poll", poll), ("schedule-initial", fixture.REPO)):
             err = run(launcher, *args, status=1).stderr
             assert f"implementation profile: {field}: no managed Pi bundles are approved" in err, err
             assert f"set {field} = [] in managed-config.nix and rebuild" in err, err
-    for effect in ("gh-argv", "queued", "starts", "writes"):
+    for effect in ("gh-argv", "queued", "starts", "writes", "pi-launch"):
         assert not logs(effect), effect
     assert not list(gen.glob("root-*"))
     assert str(Path(a).parent.parent) in run(a, "generation-status").stdout
@@ -296,12 +300,17 @@ def test(root, a, b, poll, invalid, skill_launcher, extension_launcher):
     (live / "repos").unlink()
     (live / "implement.md").write_text("mutable activation config: never use")
     (live / "managed.json").write_text("mutable activation config: never use")
+    ambient_agent = root / "ambient-agent"
+    ambient_agent.mkdir()
+    web_snapshot = (Path(web_launcher).parent.parent / "config").readlink()
+    shutil.copyfile(web_snapshot / "web-search.json", ambient_agent / "web-search.json")
     with socket.socket(socket.AF_UNIX) as gate:
         gate.settimeout(15)
         gate.bind(str(root / "gate"))
         gate.listen()
         with subprocess.Popen(argv, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              env=os.environ | {"DELAY_FINALIZATION": "1"}) as worker:
+                              env=os.environ | {"DELAY_FINALIZATION": "1",
+                                                "PI_CODING_AGENT_DIR": str(ambient_agent)}) as worker:
             with gate.accept()[0] as waiting:
                 assert "generation busy" in run(b, "_poll", poll).stderr
                 assert a_root.is_symlink() and logs("queued") == queued
@@ -322,6 +331,12 @@ def test(root, a, b, poll, invalid, skill_launcher, extension_launcher):
     run(*next_argv)
     assert logs("prompt-snapshots") == ["immutable A", "immutable B"]
     old_args, new_args = logs("pi-argv")
+    # Ambient settings remain available to ordinary Pi; they do not cause
+    # IDD to select a web adapter or pass a web configuration to the worker.
+    snapshot = (Path(a).parent.parent / "config").readlink()
+    profile = json.loads((snapshot / "managed.json").read_text())["profiles"]["implementation"]
+    assert logs("pi-launch")[0] == {"executable": profile["executable"], "agent_dir": str(ambient_agent)}
+    assert old_args[14:16] == ["--append-system-prompt", str(snapshot / "prompts/implement.md")], old_args
     isolation = ["-p", "--no-approve", "--no-extensions", "--no-mcp", "--no-skills",
                  "--no-prompt-templates", "--no-themes", "--no-context-files"]
     configured = ["--model", "model with spaces; $(false)", "--thinking", "high"]
@@ -624,13 +639,13 @@ if __name__ == "__main__":
     if sys.argv[1] in {"gh", "git", "pi", "rate-pi", "nix-store"}:
         mock(sys.argv[1], sys.argv[2:])
     else:
-        a, b, poll, hook_poll, old, invalid, broken, skill_launcher, extension_launcher, rate_launcher = sys.argv[1:]
+        a, b, poll, hook_poll, old, invalid, broken, skill_launcher, web_launcher, rate_launcher = sys.argv[1:]
         path = os.environ["PATH"]
         with tempfile.TemporaryDirectory(prefix="idd-enrolled-", dir="/tmp") as directory:
             test_enrolled_legacy(Path(directory), old, a, poll)
         os.environ["PATH"] = path
         with tempfile.TemporaryDirectory(prefix="idd-gen-", dir="/tmp") as directory:
-            test(Path(directory), a, b, poll, invalid, skill_launcher, extension_launcher)
+            test(Path(directory), a, b, poll, invalid, skill_launcher, web_launcher)
         for cancelled in (False, True):
             os.environ["PATH"] = path
             with tempfile.TemporaryDirectory(prefix="idd-rate-", dir="/tmp") as directory:
