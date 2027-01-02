@@ -359,10 +359,14 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 		}
 		persistDiagnostic() // preserve the child result even if GitHub is unavailable
 		if diagnostic.Launch == "confirmed" {
-			e.observeRepairOutcome(ctx, p, before, &diagnostic)
-			if diagnostic.ResultHead != "" {
-				persistDiagnostic()
-			}
+			// The optional GitHub read must not interrupt the worker's existing
+			// exit classification. Observe only after the event has been handled.
+			defer func() {
+				e.observeRepairOutcome(ctx, p, before, &diagnostic)
+				if diagnostic.ResultHead != "" {
+					persistDiagnostic()
+				}
+			}()
 		}
 	}
 	if ctx.Err() != nil || launch == piUnconfirmed {

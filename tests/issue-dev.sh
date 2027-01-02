@@ -279,6 +279,15 @@ if [[ ${1:-} == graphql ]]; then
           nodes:.comments.nodes[$start:$start+100]})})}}] | if $incomplete == "1" then .[:-1] else . end' \
       "$ISSUE_DEV_CONFIG/pr-node.json"
   else
+    if [[ ${TEST_CANCEL_REPAIR_PID:-} =~ ^[1-9][0-9]*$ && -p $TEST_LOG/repair-lookup.fifo ]] &&
+      jq -e '.ProcessEvidence == "child-wait"' \
+        "$ISSUE_DEV_STATE/jobs/$TEST_REPO/pr-$TEST_PR"/repair-diagnostic-*.json >/dev/null 2>&1; then
+      : > "$TEST_LOG/repair-lookup-started"
+      kill -TERM "$TEST_CANCEL_REPAIR_PID"
+      # The controller cancels this in-flight snapshot and kills its command group.
+      read -r < "$TEST_LOG/repair-lookup.fifo"
+      exit 2
+    fi
     jq 'if (.comments.nodes | length) > 100 then
            .comments |= {totalCount:(.nodes | length),pageInfo:{hasNextPage:true},nodes:.nodes[:100]}
         else . end | {data:{repository:{defaultBranchRef:.repository.defaultBranchRef,pullRequest:.}}}' \
@@ -1652,6 +1661,30 @@ test_repair_completion_and_no_progress() {
     "$TEST_LOG/review-writes.jsonl" >/dev/null || fail 'the same stop on a new HEAD must patch its existing notice once'
 }
 
+check_repair_cancelled_outcome() {
+  local pi_exit=$1 phase=$2 process=$3 rc=0 journal
+  pr_candidate_fixture "repair-cancelled-outcome-$pi_exit"
+  set_ci FAILURE
+  mkfifo "$TEST_LOG/repair-lookup.fifo"
+  TEST_FAIL_REVIEW="$pi_exit" timeout 25 bash -c '
+    export TEST_CANCEL_REPAIR_PID=$$
+    exec bash "$CONTROLLER" run pr "$TEST_REPO" "$TEST_PR"
+  ' || rc=$?
+  [[ -f $TEST_LOG/repair-lookup-started ]] || fail 'the post-exit lookup did not start'
+  count pi 1
+  journal=$(compgen -G "$(issue_job)/repair-*.event")
+  assert_eq "1 $phase $head1" "$(<"$journal")" 'cancelling the lookup must preserve the terminal phase'
+  assert_eq "$pi_exit" "$rc" 'cancelling the lookup must preserve the repair exit status'
+  jq -e --arg process "$process" '.Process == $process and .Outcome == "unverified" and .ResultHead == ""' \
+    "$ISSUE_DEV_STATE/jobs/$TEST_REPO/pr-$TEST_PR"/repair-diagnostic-*.json >/dev/null || fail 'process and outcome receipts must stay separate'
+}
+
+test_repair_cancellation_during_outcome_lookup() {
+  [[ -n ${IDD_GO_EXECUTABLE:-} ]] || return 0
+  check_repair_cancelled_outcome 0 'done result' exited-zero
+  check_repair_cancelled_outcome 1 'started exited' exited-nonzero
+}
+
 test_repair_verified_ci_progress() {
   pr_candidate_fixture repair-verified-ci-progress
   update_pr_node '.commits.nodes[0].commit.statusCheckRollup |=
@@ -2356,7 +2389,7 @@ for test in test_live_issue_status test_live_review_status test_live_start_retri
   test_evidence_review_retries_confirmed_prelaunch_failure test_review_result_skips_failed_or_unknown test_review_result_revalidates_target \
   test_merge_disabled test_revision_race test_dirty_completion test_merge_final_nonempty_line \
   test_merge_reconciles_without_pi test_pause_during_merge test_outstanding_repair_blocks_merge \
-  test_reap_unseen_merge test_repair_same_account_closure_no_progress test_repair_completion_and_no_progress test_repair_verified_ci_progress test_repair_queued_worker_replay test_repair_blocked_head_rerun_is_not_progress test_repair_hosted_runner_cancellation \
+  test_reap_unseen_merge test_repair_same_account_closure_no_progress test_repair_completion_and_no_progress test_repair_cancellation_during_outcome_lookup test_repair_verified_ci_progress test_repair_queued_worker_replay test_repair_blocked_head_rerun_is_not_progress test_repair_hosted_runner_cancellation \
   test_repair_legacy_recovery test_repair_legacy_notice_patch_retry test_repair_legacy_issue_closes_during_checkout \
   test_abnormal_exit test_retry_limit \
   test_pr_stop_review_reconciliation test_pr_stop_prepare test_pr_stop_result_staging test_pr_stop_manual_and_stale; do
