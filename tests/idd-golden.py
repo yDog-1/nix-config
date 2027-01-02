@@ -20,6 +20,12 @@ spec.loader.exec_module(fixture)
 REPO, OWNER = fixture.REPO, fixture.OWNER
 conn, issue, label = fixture.conn, fixture.issue, fixture.label
 INITIAL_EVENT = hashlib.sha256(b"initial").hexdigest() + ".event"
+INITIAL_DIAGNOSTIC = re.compile(
+    r"\n\n- Piの終了状況: `(?:unobserved|not-started|exited-zero|exited-nonzero|externally-terminated)`"
+    r"\n- 観測した工程: `(?:unobserved|fetch|prepare|launch|pi-exec)`"
+    r"\n- 検証済みチェックポイント: `(?:none-verified|worktree-prepared)`"
+    r"\n- 対応PRの照合結果: `(?:unverifiable|not-found|confirmed)`(?=\n\n)"
+)
 
 
 class Case:
@@ -52,6 +58,13 @@ class Case:
         text = text.replace(str(self.root), "$FIXTURE").replace(self.base, "$BASE").replace(self.head, "$HEAD")
         text = re.sub(r"(?<=起動確認 \(UTC\): )\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", "$START", text)
         return re.sub(r"(?<=issue-dev:blocked:)[0-9a-f]{32}(?= -->)", lambda m: self.nonce(m[0]), text)
+
+    def normalize_write(self, body):
+        # Bash and Go share the frozen delivery contract. Only Go adds this
+        # bounded diagnostic block; its exact values are tested by Go fixtures.
+        if body.endswith("\n<!-- issue-dev:status:initial -->"):
+            body = INITIAL_DIAGNOSTIC.sub("", body, count=1)
+        return self.normalize(body)
 
     def nonce(self, value):
         return self.nonces.setdefault(value, f"$NONCE{len(self.nonces) + 1}")
@@ -139,7 +152,7 @@ class Case:
         # Keep the actual write target, payload and outcome; a sent merge
         # receipt is not the same thing as confirmed delivery.
         for key, values in {
-            "writes": [[method, endpoint, self.normalize(body)] for method, endpoint, body in self.delta("writes")],
+            "writes": [[method, endpoint, self.normalize_write(body)] for method, endpoint, body in self.delta("writes")],
             "delivered": [[repo, n] for repo, n, _ in self.delta("status")],
             "pr reads": self.delta("pr-reads"),
             "changed PR reads": [[repo, n, self.normalize(head)] for repo, n, head in self.delta("changed-pr-reads")],

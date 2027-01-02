@@ -133,6 +133,23 @@ func (e Engine) runInitial(ctx context.Context, n github.Number, role, id, dispa
 		// cannot start Pi. Leave retry eligibility to the issue journal.
 		e.confirmExit(ctx)
 	}
+	diagnostic := newInitialDiagnostic(state)
+	diagnostic.Stage, diagnostic.Process = "prepare", processNotStarted
+	if fetchFailed {
+		diagnostic.Stage = "fetch"
+	} else if preflightErr == nil {
+		diagnostic.Checkpoint = "worktree-prepared"
+	}
+	diagnosticID, err := startInitialDiagnostic(job, diagnostic)
+	if err != nil {
+		e.Log("initial diagnostic: could not record attempt")
+	}
+	persistDiagnostic := func() error {
+		if diagnosticID == "" {
+			return nil
+		}
+		return saveInitialDiagnostic(job, diagnosticID, diagnostic)
+	}
 	e, log, err := e.attemptLog(p.Job, p.Event, state.Attempts)
 	if err != nil {
 		e.confirmExit(ctx)
@@ -150,7 +167,18 @@ func (e Engine) runInitial(ctx context.Context, n github.Number, role, id, dispa
 	}
 	w := piWork{Kind: "issue", Role: "issue", Event: p.Event, Tree: tree, Job: p.Job,
 		Number: n, ID: n, Parent: parent, Base: base.Base, BaseHead: fetched.BaseHead, Attempts: state.Attempts}
-	code, launch := e.runPi(ctx, w, workerDuration(), startReceipt{job.ReplaceReceipt, job.ReadReceipt}, nil)
+	diagnostic.Stage, diagnostic.Process = "launch", processUnknown
+	if err := persistDiagnostic(); err != nil {
+		e.Log("initial diagnostic: could not record launch stage")
+	}
+	code, launch, process := e.runPiObserved(ctx, w, workerDuration(), startReceipt{job.ReplaceReceipt, job.ReadReceipt}, nil, func() error {
+		diagnostic.Stage = "pi-exec"
+		return persistDiagnostic()
+	})
+	diagnostic.Process = process
+	if err := persistDiagnostic(); err != nil {
+		e.Log("initial diagnostic: could not record process outcome")
+	}
 	if ctx.Err() != nil || launch == piUnconfirmed {
 		return max(1, code)
 	}
@@ -163,6 +191,12 @@ func (e Engine) runInitial(ctx context.Context, n github.Number, role, id, dispa
 		return code
 	}
 	fresh, _ = e.Legacy(ctx, "", "issue_snapshot", n.String())
+	if observed, err := parseInitialSnapshot(fresh); err == nil {
+		diagnostic.PRAtExit = observedInitialPR(state, observed)
+		if err := persistDiagnostic(); err != nil {
+			e.Log("initial diagnostic: could not record exit-time PR outcome")
+		}
+	}
 	finished, err := FinishInitial(job, state, fresh)
 	if err != nil {
 		return 1

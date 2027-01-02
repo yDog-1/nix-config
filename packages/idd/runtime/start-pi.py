@@ -13,8 +13,10 @@ try:
 except OSError:
     pass
 
+report_exit = sys.argv[1] == "--report-exit"
+argv = sys.argv[2:] if report_exit else sys.argv[1:]
 try:
-    child = subprocess.Popen([os.path.abspath(sys.argv[1]), *sys.argv[2:]], close_fds=False)
+    child = subprocess.Popen([os.path.abspath(argv[0]), *argv[1:]], close_fds=False)
 except OSError as exc:
     try:
         os.write(3, b"not-started\n")
@@ -32,6 +34,13 @@ except OSError:
     pass
 
 status = child.wait()
+if report_exit:
+    # Report the child's wait result, not GNU timeout's numeric status.
+    # An ordinary exit(143), for instance, is not proof of a signal.
+    try:
+        os.write(3, b"signaled\n" if status < 0 else f"exited {status}\n".encode("ascii"))
+    except OSError:
+        pass
 if status < 0:
     sys.exit(128 - status)
 sys.exit(status)

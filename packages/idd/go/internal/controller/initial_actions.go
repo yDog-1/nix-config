@@ -183,6 +183,9 @@ func (e Engine) retryInitialLocked(ctx context.Context, n github.Number, job *jo
 	if err := WriteInitial(job, r); err != nil {
 		return 2
 	}
+	if err := removeInitialReceipt(e.initialJob(n), initialDiagnosticCurrent); err != nil {
+		e.Log("initial diagnostic: could not clear previous attempt reference")
+	}
 	e.Log("%s Issue #%s scheduled for retry on the next poll", e.Repo, n)
 	return 0
 }

@@ -135,7 +135,7 @@ func (e Engine) verifyNormalCompletion(ctx context.Context, n github.Number, job
 			return errors.New("initial journal or start receipt changed before stopped status delivery")
 		}
 		if candidate.State == journal.Blocked {
-			delivered, _, err := e.deliverInitialBlocked(ctx, n, job, candidate.Initial, comments)
+			delivered, _, err := e.deliverInitialBlocked(ctx, n, job, candidate.Initial, comments, "")
 			if err != nil {
 				return err
 			}
@@ -151,7 +151,7 @@ func (e Engine) verifyNormalCompletion(ctx context.Context, n github.Number, job
 			if notice != nil && notice.ID <= 0 {
 				return errors.New("invalid stopped status comment ID")
 			}
-			body := initialStoppedStatus + "\n\n" + taskStatusMarker("initial")
+			body := initialStoppedStatus + initialDiagnosticStatus(job, candidate.Initial, "") + "\n\n" + taskStatusMarker("initial")
 			if err := e.writeTaskStatus(ctx, n, notice, body, false); err != nil {
 				return err
 			}

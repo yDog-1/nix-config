@@ -79,18 +79,19 @@ func TestRunPiDistinguishesSetupFailureFromMissingAcknowledgement(t *testing.T) 
 	t.Setenv("PATH", bin)
 	e := Engine{State: root, Repo: "yDog-1/example", Stdout: io.Discard, Stderr: io.Discard}
 	w := piWork{Kind: "issue", Role: "issue", ID: github.Number(7), Job: root, Tree: root}
-	code, launch := e.runPi(t.Context(), w, "1s", startReceipt{}, nil)
-	if code != 127 || launch != piNotLaunched {
-		t.Fatalf("missing executable: code=%d launch=%v", code, launch)
+	onExec := func() error { t.Error("unexpected exec acknowledgement"); return nil }
+	code, launch, process := e.runPiObserved(t.Context(), w, "1s", startReceipt{}, nil, onExec)
+	if code != 127 || launch != piNotLaunched || process != processNotStarted {
+		t.Fatalf("missing executable: code=%d launch=%v process=%v", code, launch, process)
 	}
 	for _, name := range []string{"pi", "timeout"} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!"+bash+"\nexit 0\n"), 0700); err != nil {
 			t.Fatal(err)
 		}
 	}
-	code, launch = e.runPi(t.Context(), w, "1s", startReceipt{}, nil)
-	if code != 0 || launch != piUnconfirmed {
-		t.Fatalf("helper without acknowledgement: code=%d launch=%v", code, launch)
+	code, launch, process = e.runPiObserved(t.Context(), w, "1s", startReceipt{}, nil, onExec)
+	if code != 0 || launch != piUnconfirmed || process != processUnknown {
+		t.Fatalf("helper without acknowledgement: code=%d launch=%v process=%v", code, launch, process)
 	}
 }
 
