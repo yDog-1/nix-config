@@ -18,7 +18,7 @@ type diagnosisEntry struct {
 
 type diagnosisLocal struct {
 	stamps                        map[string]diagnosisEntry
-	readError, conflict           bool
+	readError, conflict, changed  bool
 	schema, generation, operator  DiagnosisValue
 	event, eventInvalid           bool
 	initial                       journal.Initial
@@ -71,6 +71,18 @@ func (d diagnosisDir) ReadReceipt(name string, limit int64) (string, error) {
 func (d diagnosisDir) present(name string) bool {
 	_, err := d.ReadReceipt(name, 0)
 	return err == nil
+}
+
+// verifyInventory brackets enumeration and entry inspection with the stamp
+// captured when this exact directory was opened. A disappearing journal must
+// not be interpreted as a complete inventory just because it wasn't listed.
+func (d diagnosisDir) verifyInventory() {
+	after, err := d.d.Stamp()
+	if err != nil {
+		d.l.readError = true
+	} else if d.l.stamps[d.path+"/"].stamp != after {
+		d.l.changed = true
+	}
 }
 
 func (e Engine) observeDiagnosis(t DiagnosisTarget, root string, ev DiagnosisEvidence) diagnosisLocal {
@@ -165,15 +177,24 @@ func (e Engine) observeDiagnosis(t DiagnosisTarget, root string, ev DiagnosisEvi
 				}
 			}
 		}
+		dir.verifyInventory()
 	}
 	// Only verified related PR directories are eligible to read. A normal
-	// completion proof carries the complete verified PR inventory. A managed
-	// PR alone can reveal an outstanding record but not rule out others.
+	// completion proof supplies a remote inventory, which must also cover the
+	// journal's historical PRs. Never fill a gap by reading an unverified PR.
+	// A managed PR alone can reveal an outstanding record but not rule out others.
 	l.inventory = ev.Normal != nil && !issueRepairHistory
 	var prs []string
 	if ev.Normal != nil {
 		for _, pr := range ev.Normal.RelatedPRs {
 			prs = append(prs, pr.String())
+		}
+		for _, closed := range l.initial.ClosedPRs {
+			pr, _, _ := strings.Cut(closed, "@") // validated by DecodeInitial
+			if !slices.Contains(prs, pr) {
+				l.inventory = false
+				break
+			}
 		}
 	} else if ev.ManagedPR == DiagnosisConfirmed {
 		prs = append(prs, ev.ManagedPRNumber.String())
@@ -207,6 +228,7 @@ func (e Engine) observeDiagnosis(t DiagnosisTarget, root string, ev DiagnosisEvi
 			}
 			l.pending = true
 		}
+		dir.verifyInventory()
 		d.Close()
 	}
 	return l

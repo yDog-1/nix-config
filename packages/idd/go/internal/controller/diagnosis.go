@@ -158,20 +158,20 @@ func unknownDiagnosis(issue github.Number) Diagnosis {
 	}
 }
 
+func (r Diagnosis) deferWith(why DiagnosisReason) Diagnosis {
+	r.Reasons = append(r.Reasons, why)
+	return r
+}
+
 // Diagnose samples only against an already-authorized Engine repository. It
 // never invokes the Engine's adapter, scheduler, or reconciliation. root is
 // the independently known controller generation (empty if unavailable).
 func (e Engine) Diagnose(ctx context.Context, t DiagnosisTarget, root string, source DiagnosisSource) Diagnosis {
 	r := unknownDiagnosis(0)
 	if e.Repo != t.Repo || !github.ValidRepo(e.Repo) || !t.Issue.Valid() || e.State == "" {
-		r.Reasons = append(r.Reasons, diagnosisInvalidTarget)
-		return r
+		return r.deferWith(diagnosisInvalidTarget)
 	}
 	r.Issue = t.Issue
-	deferReason := func(why DiagnosisReason) Diagnosis {
-		r.Reasons = append(r.Reasons, why)
-		return r
-	}
 	if source == nil {
 		source = func(_ context.Context, t DiagnosisTarget) (DiagnosisEvidence, error) {
 			return DiagnosisEvidence{Target: t}, nil
@@ -179,37 +179,44 @@ func (e Engine) Diagnose(ctx context.Context, t DiagnosisTarget, root string, so
 	}
 	a, err := source(ctx, t)
 	if err != nil || ctx.Err() != nil {
-		return deferReason(diagnosisObservationLost)
+		return r.deferWith(diagnosisObservationLost)
 	}
 	if !a.valid(t) {
-		return deferReason(diagnosisConflict)
+		return r.deferWith(diagnosisConflict)
 	}
 	a = a.clone()
 	before := e.observeDiagnosis(t, root, a)
 	b, err := source(ctx, t)
 	if err != nil || ctx.Err() != nil {
-		return deferReason(diagnosisObservationLost)
+		return r.deferWith(diagnosisObservationLost)
 	}
 	if !b.valid(t) {
-		return deferReason(diagnosisConflict)
+		return r.deferWith(diagnosisConflict)
 	}
 	if !a.equal(b) {
-		return deferReason(diagnosisChanged)
+		return r.deferWith(diagnosisChanged)
 	}
 	after := e.observeDiagnosis(t, root, a)
 	if ctx.Err() != nil {
-		return deferReason(diagnosisObservationLost)
+		return r.deferWith(diagnosisObservationLost)
+	}
+	return finishDiagnosis(r, before, after, a)
+}
+
+func finishDiagnosis(r Diagnosis, before, after diagnosisLocal, evidence DiagnosisEvidence) Diagnosis {
+	if before.changed || after.changed {
+		return r.deferWith(diagnosisChanged)
 	}
 	if before.readError || after.readError {
-		return deferReason(diagnosisObservationLost)
+		return r.deferWith(diagnosisObservationLost)
 	}
-	if !maps.Equal(before.stamps, after.stamps) {
-		return deferReason(diagnosisChanged)
+	if before.inventory != after.inventory || before.pending != after.pending || !maps.Equal(before.stamps, after.stamps) {
+		return r.deferWith(diagnosisChanged)
 	}
 	if before.conflict || after.conflict {
-		return deferReason(diagnosisConflict)
+		return r.deferWith(diagnosisConflict)
 	}
-	return evaluateDiagnosis(r, after, a)
+	return evaluateDiagnosis(r, after, evidence)
 }
 
 func evaluateDiagnosis(r Diagnosis, l diagnosisLocal, e DiagnosisEvidence) Diagnosis {

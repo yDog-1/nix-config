@@ -15,6 +15,7 @@ import (
 
 	"idd/internal/github"
 	"idd/internal/journal"
+	"idd/internal/statedir"
 )
 
 const diagnosisRoot = "/nix/store/00000000000000000000000000000000-private-fixture"
@@ -160,6 +161,74 @@ func TestDiagnosisRemoteCompletionIsNotSettlement(t *testing.T) {
 				t.Fatalf("diagnosis: %+v", r)
 			}
 		})
+	}
+}
+
+func TestDiagnosisDoesNotReadMissingHistoricalPR(t *testing.T) {
+	e, target, job, put := diagnosisFixture(t)
+	put(job+journal.InitialName(), "1 started exited - - 0 - [\"42@2026-12-31T03:13:43Z\"] ordinary\n")
+	prs := "jobs/" + target.Repo + "/"
+	if err := os.MkdirAll(filepath.Join(e.State, prs, "pr-23"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	put(prs+"pr-42/repair-start", "outstanding")
+	// If the observer opens this unverified directory, it will either report
+	// the handoff or fail when checking the nonregular entry.
+	if err := os.Mkdir(filepath.Join(e.State, prs, "pr-42", "invalid.event.merge"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	r := diagnosisStable(t, e, target, DiagnosisEvidence{Target: target, Revision: "verified-revision", Normal: diagnosisProof(target)})
+	if r.Observation != DiagnosisConfirmed || r.NormalCompletion != DiagnosisConfirmed || r.ExecutionRecords != DiagnosisUnknown ||
+		!slices.Contains(r.Reasons, diagnosisLocalUnknown) {
+		t.Fatalf("diagnosis trusted an incomplete PR inventory: %+v", r)
+	}
+}
+
+func TestDiagnosisDefersDirectoryChangeAtEnumeration(t *testing.T) {
+	for _, journalName := range []string{"unclassified.event", "repair-journal"} {
+		t.Run(journalName, func(t *testing.T) {
+			path := t.TempDir()
+			entry := filepath.Join(path, journalName)
+			if err := os.WriteFile(entry, []byte("unclassified"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			// Make the pre-mutation mtime distinct even on a coarse filesystem.
+			old := time.Unix(10, 0)
+			if err := os.Chtimes(path, old, old); err != nil {
+				t.Fatal(err)
+			}
+			d, err := statedir.Observe(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer d.Close()
+			l := diagnosisLocal{stamps: map[string]diagnosisEntry{}, inventory: true}
+			l.trackDir("job", d, true)
+			// Remove the journal after the pre-enumeration stamp, exactly
+			// when the resulting inventory could incorrectly look complete.
+			if err := os.Remove(entry); err != nil {
+				t.Fatal(err)
+			}
+			if names, err := d.Names(4096); err != nil || len(names) != 0 {
+				t.Fatalf("expected empty inventory after removal: %v, %v", names, err)
+			}
+			before := l
+			(diagnosisDir{&l, d, "job"}).verifyInventory()
+			r := finishDiagnosis(unknownDiagnosis(119), before, l, DiagnosisEvidence{})
+			if r.Observation != DiagnosisDeferred || !slices.Equal(r.Reasons, []DiagnosisReason{diagnosisChanged}) || r.ExecutionRecords != DiagnosisUnknown {
+				t.Fatalf("diagnosis accepted a changed directory: %+v", r)
+			}
+		})
+	}
+}
+
+func TestDiagnosisDefersInventoryClassificationChange(t *testing.T) {
+	before := diagnosisLocal{inventory: false}
+	after := before
+	after.inventory = true
+	r := finishDiagnosis(unknownDiagnosis(119), before, after, DiagnosisEvidence{})
+	if r.Observation != DiagnosisDeferred || !slices.Equal(r.Reasons, []DiagnosisReason{diagnosisChanged}) {
+		t.Fatalf("diagnosis accepted a changed inventory classification: %+v", r)
 	}
 }
 

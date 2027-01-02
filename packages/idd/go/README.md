@@ -58,8 +58,10 @@ independently of the on-disk operator switch. A missing enable marker in an
 existing readable state root means disabled, not that the controller is down.
 
 The evaluator compares two external samples and two local samples, including
-file identities, change times and the bytes of parsed entries. A change or
-conflict defers the result; matching samples are observations, not a lock,
+file identities, change times, the bytes of parsed entries, and inventory
+classifications. It checks exact Issue and PR directory metadata before and
+after enumerating and inspecting entries. A change or conflict defers the
+result; matching samples are observations, not a lock,
 transaction, or guarantee that nothing will change afterward. The output
 contains only version, Issue number and bounded codes, not source revisions,
 identities, hashes, paths, raw errors, worker output, or credentials.
@@ -82,7 +84,9 @@ pointer. The observer neither clears that pointer nor rewrites history. The
 current `managed_pr` and `normal_session_completion` are separate facts.
 `execution_records: pending` describes an observed marker, not a live worker;
 `none-observed` covers only supported markers in the verified inventory and
-never proves settlement. `reservation: blocked` or `reservation-recorded`
+never proves settlement. If the proof omits a PR recorded in the Issue journal,
+the observer does not read that directory or treat the inventory as complete.
+`reservation: blocked` or `reservation-recorded`
 reports the target's own journal, not whether another Issue owns the repository
 slot. A normal-completion or abandonment marker is not verified local
 settlement. In all cases this result supplies no authority to reconcile or retry.
