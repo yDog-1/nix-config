@@ -229,6 +229,9 @@ def signals($result):
   | [$threads[] | select(.isResolved and (.comments[0].body // "" | contains("<!-- issue-dev:review -->") | not)) | .id] as $resolved
   | ($contexts | check_evidence) as $evidence
   | $result + {
+      reviewChecks: [$contexts[] | {workflow: (if .checkSuite.app.databaseId == 15368 and
+          .checkSuite.app.slug == "github-actions" then .checkSuite.workflowRun.workflow.id else null end),
+          job: .name, outcome: check}],
       repairEvidence: ($evidence | del(.cancelledChecks)),
       repairNonPassingChecks: $evidence.cancelledChecks,
       repairOwnerComments: ($conversation | repair_owner_comments),

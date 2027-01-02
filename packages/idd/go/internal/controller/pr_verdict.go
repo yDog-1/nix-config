@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"idd/internal/github"
 )
 
 // VerdictIO is the network and policy boundary. Callers hold the existing PR job
@@ -272,6 +274,10 @@ func RenderReviewResult(head, line string) string {
 
 // StageReviewResult atomically persists a rendered outcome for later delivery.
 func (t ReviewTransaction) StageReviewResult(snapshot json.RawMessage, event string, attempts int, head, line string) error {
+	return t.stageReviewResult(snapshot, event, attempts, head, line, nil)
+}
+
+func (t ReviewTransaction) stageReviewResult(snapshot json.RawMessage, event string, attempts int, head, line string, hold *reviewHold) error {
 	body := RenderReviewResult(head, line)
 	if body == "" {
 		return nil
@@ -289,6 +295,15 @@ func (t ReviewTransaction) StageReviewResult(snapshot json.RawMessage, event str
 			out[k] = v
 		} else {
 			out[k] = json.RawMessage("null")
+		}
+	}
+	if hold != nil {
+		// Store data, not rendered prose. Revalidate it before publishing.
+		delete(out, "body")
+		out["line"], _ = json.Marshal(line)
+		out["hold"], _ = json.Marshal(hold)
+		for _, k := range []string{"number", "issue", "linkedIssue"} {
+			out[k] = s[k]
 		}
 	}
 	b, e := json.Marshal(out)
@@ -380,8 +395,32 @@ func (t ReviewTransaction) publishReviewResult(ctx context.Context, raw []byte) 
 		return e
 	}
 	head := fieldString(s, "head")
+	if !headRE.MatchString(head) {
+		return fmt.Errorf("invalid review result")
+	}
 	var body string
-	if !headRE.MatchString(head) || len(s["body"]) == 0 || s["body"][0] != '"' || json.Unmarshal(s["body"], &body) != nil {
+	if rawHold, bound := s["hold"]; bound {
+		var h reviewHold
+		var snapshot prIntakeSnapshot
+		var attempts int
+		line := fieldString(s, "line")
+		if json.Unmarshal(rawHold, &h) != nil || json.Unmarshal(raw, &snapshot) != nil || json.Unmarshal(s["attempts"], &attempts) != nil ||
+			!h.matches(t.Repo, snapshot, fieldString(s, "event"), attempts) || snapshot.Number != github.Number(t.Number) ||
+			!strings.HasPrefix(line, "REVIEW-RESULT "+head+" WITHHELD ") {
+			return fmt.Errorf("invalid review hold result")
+		}
+		body = RenderReviewResult(head, line)
+		if body == "" {
+			return fmt.Errorf("invalid held verdict")
+		}
+		// Rebuild the public diagnosis, including the fallback, from exact
+		// allowlisted tokens. Invalid state cannot be turned into authority.
+		detail := "REVIEW-EVIDENCE " + head + " " + h.Criterion + " " + h.Observation
+		h = newReviewHold(t.Repo, snapshot, h.Event, h.Attempt, line, detail, h.Reason == "budget-used", publicPolicyReason(h.Reason))
+		marker := "\n\n<!-- issue-dev:review-result:"
+		i := strings.LastIndex(body, marker)
+		body = body[:i] + h.publicExplanation() + body[i:]
+	} else if len(s["body"]) == 0 || s["body"][0] != '"' || json.Unmarshal(s["body"], &body) != nil {
 		return fmt.Errorf("invalid review result")
 	}
 	if !t.IO.Enabled() {
@@ -401,6 +440,9 @@ func (t ReviewTransaction) publishReviewResult(ctx context.Context, raw []byte) 
 	}
 	fresh, e := parseObject(snapshot)
 	if e != nil || !is(fresh, "trusted", "true") || !is(fresh, "state", `"OPEN"`) || !sameFields(fresh, s, "head", "base", "baseOid", "headRef") {
+		return nil
+	}
+	if _, bound := s["number"]; bound && (!is(s, "number", strconv.Itoa(t.Number)) || !sameFields(fresh, s, "number", "issue", "linkedIssue")) {
 		return nil
 	}
 	body += "\n\n<!-- issue-dev:status:review -->"

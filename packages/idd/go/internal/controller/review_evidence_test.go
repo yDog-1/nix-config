@@ -1,0 +1,216 @@
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"idd/internal/github"
+	"idd/internal/investigator"
+	"idd/internal/verification"
+)
+
+func TestReviewHoldPublishesOnlyRevisionBoundCatalogData(t *testing.T) {
+	tx, fake := setup(t)
+	tx.Repo = "yDog-1/fixture"
+	var snapshot prIntakeSnapshot
+	raw := strings.Replace(snap(), `"trusted":true`, `"number":42,"linkedIssue":7,"trusted":true`, 1)
+	raw = strings.Replace(raw, `"baseOid":"base"`, `"baseOid":"`+strings.Repeat("b", 40)+`"`, 1)
+	fake.snapshot = raw
+	if err := json.Unmarshal([]byte(raw), &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	const secret = "ghp_secret-fixture-value"
+	for _, tc := range []struct{ gap, detail, want string }{
+		{"end-to-end", "verification-cli-delivery missing", "Issue and PR delivery, readback and durable receipt"},
+		{"tests", "synthetic-refusal-control incomplete", "refusal-control returns known-refusal"},
+		{"tests", "synthetic-refusal-control " + secret, "expected check identity: unavailable"},
+		{"tests", "synthetic-refusal-control missing " + secret, "expected check identity: unavailable"},
+		{"tests", "", "expected check identity: unavailable"},
+	} {
+		line := "REVIEW-RESULT " + testHead + " WITHHELD " + tc.gap
+		h := newReviewHold(tx.Repo, snapshot, testEvent, 2, line, "REVIEW-EVIDENCE "+testHead+" "+tc.detail, false, "check-policy")
+		if err := tx.stageReviewResult(json.RawMessage(raw), testEvent, 2, testHead, line, &h); err != nil {
+			t.Fatal(err)
+		}
+		if h.Status != evidenceManual {
+			t.Fatalf("unexpected execution authority: %+v", h)
+		}
+		data, _ := os.ReadFile(tx.ResultFile)
+		if err := tx.publishReviewResult(context.Background(), data); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(fake.lastBody, tc.want) || !strings.Contains(fake.lastBody, testEvent) || strings.Contains(fake.lastBody, secret) || strings.Contains(string(data), secret) {
+			t.Fatalf("unsafe or unactionable result: %s", fake.lastBody)
+		}
+	}
+	fake.snapshot = strings.Replace(raw, testHead, strings.Repeat("e", 40), 1)
+	writes := fake.writes
+	if err := tx.DeliverReviewResult(context.Background()); err != nil || fake.writes != writes {
+		t.Fatal("old HEAD result was delivered", err)
+	}
+	stale := newReviewHold(tx.Repo, snapshot, testEvent, 2, "REVIEW-RESULT "+testHead+" WITHHELD tests",
+		"REVIEW-EVIDENCE "+strings.Repeat("e", 40)+" synthetic-refusal-control missing", false, "")
+	if stale.Criterion != "" || stale.Status != evidenceManual {
+		t.Fatal("accepted a stale diagnosis")
+	}
+}
+
+func TestConfirmedEvidenceSchedulesOneIndependentReview(t *testing.T) {
+	for _, scenario := range []string{"pass", "incomplete", "wrong-attempt", "wrong-revision", "wrong-criterion", "wrong-target", "unsupported-policy", "unverified-request", "required-failed", "supplemental-and-release", "duplicate-check", "interrupted"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := context.Background()
+			refusal := "explicit-refusal"
+			if scenario == "incomplete" {
+				refusal = "missing"
+			}
+			projection := verificationProjection(t, 0, false, refusal)
+			state, api, cfg := verificationFixture(t, github.VerifyPR, projection)
+			r := &cfg.Request
+			r.ReviewEvent, r.ReviewAttempt, r.Criterion = eventDigest("review:fixture-signal"), 2, "synthetic-refusal-control"
+			api.current = *r
+			e := Engine{State: state, Repo: r.Repo}
+			job := filepath.Join(state, "jobs", r.Repo, "pr-"+r.Number.String())
+			if err := os.MkdirAll(job, 0700); err != nil {
+				t.Fatal(err)
+			}
+			policy := filepath.Join(state, "review-check-policy", r.Repo+".tsv")
+			if err := os.MkdirAll(filepath.Dir(policy), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(policy, []byte("required\tW_ci\tbuild\nsupplemental\tW_rehearsal\trehearsal\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			source := fmt.Sprintf(`{"number":%d,"trusted":true,"state":"OPEN","draft":false,"head":%q,"headRef":"topic","base":"main","baseOid":%q,"review":"fixture-signal","repair":null,"reviewChecks":[{"workflow":"W_ci","job":"build","outcome":"success"}]}`, r.Number, r.Revision, r.Base)
+			var s prIntakeSnapshot
+			if err := json.Unmarshal([]byte(source), &s); err != nil || reviewCheckPolicy(state, r.Repo, s) != "" {
+				t.Fatalf("fixture invalid: %+v %v", s, err)
+			}
+			hold := newReviewHold(e.Repo, s, r.ReviewEvent, r.ReviewAttempt, "REVIEW-RESULT "+r.Revision+" WITHHELD tests",
+				"REVIEW-EVIDENCE "+r.Revision+" "+r.Criterion+" missing", false, "")
+			record := filepath.Join(job, r.ReviewEvent+".event")
+			if err := writeEvidenceState(record+".hold", hold); err != nil {
+				t.Fatal(err)
+			}
+			if err := atomicFile(record, []byte("2 done result "+r.Revision+"\n")); err != nil {
+				t.Fatal(err)
+			}
+			cfg.ReviewSnapshot = func(context.Context, github.Number) (string, error) { return source, nil }
+			plan := func() (PRPlan, int) { return e.planPR(ctx, s.Number, source, nil) }
+			if _, code := plan(); code != 1 {
+				t.Fatal("review was scheduled without a confirmed receipt", code)
+			}
+			switch scenario {
+			case "wrong-attempt":
+				r.ReviewAttempt = 1
+			case "wrong-revision":
+				r.Revision = strings.Repeat("e", 40)
+			case "wrong-criterion":
+				r.Criterion = "synthetic-fixture-coverage"
+			case "wrong-target":
+				r.Number++
+			case "unsupported-policy":
+				if err := os.Remove(policy); err != nil {
+					t.Fatal(err)
+				}
+			case "required-failed":
+				source = strings.Replace(source, `"success"`, `"failure"`, 1)
+			case "supplemental-and-release":
+				if err := os.WriteFile(policy, []byte("required\tW_ci\tbuild\nsupplemental\tW_rehearsal\trehearsal\nrelease\tW_release\tvalidate\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				source = strings.Replace(source, `"success"}]`, `"success"},{"workflow":"W_rehearsal","job":"rehearsal","outcome":"failure"}]`, 1)
+				if json.Unmarshal([]byte(source), &s) != nil || reviewCheckPolicy(state, r.Repo, s) != "release-check" {
+					t.Fatal("rehearsal substituted for separate release validation")
+				}
+			case "duplicate-check":
+				source = strings.Replace(source, `"success"}]`, `"success"},{"workflow":"W_ci","job":"build","outcome":"success"}]`, 1)
+			case "interrupted":
+				api.post = func(string) error { return fakeReportFailure }
+			}
+			api.current = *r
+			if scenario == "unverified-request" {
+				api.current.RequestID = "IC_different"
+			}
+			runs := 0
+			run := func(ctx context.Context, pin investigator.Approval, in string) (investigator.Result, error) {
+				runs++
+				return mockVerification(ctx, pin, in)
+			}
+			call := func() (VerificationResult, error) { return deliverVerification(ctx, api, cfg, state, projection, run) }
+			got, err := call()
+			switch scenario {
+			case "pass":
+				if got.Outcome != verification.Passed || err != nil || runs != 1 {
+					t.Fatalf("verification: %+v %v; runs=%d", got, err, runs)
+				}
+				p, code := plan()
+				if code != 0 || !p.EvidenceReview || p.DeliveryOnly || p.Event == r.ReviewEvent || p.Attempts != 0 {
+					t.Fatalf("not an independent review plan: %+v (%d)", p, code)
+				}
+				if _, err := call(); err != nil || runs != 1 || api.posts != 1 {
+					t.Fatalf("duplicate receipt reran verification: %d runs %d posts %v", runs, api.posts, err)
+				}
+				original := source
+				source = strings.Replace(source, `"success"`, `"failure"`, 1)
+				if _, code := plan(); code != 1 {
+					t.Fatal("receipt bypassed a newly failed required check", code)
+				}
+				source = original
+				receipt, err := readEvidenceState[reviewEvidenceReceipt](record + ".receipt")
+				if err != nil {
+					t.Fatal(err)
+				}
+				stale := receipt
+				stale.Hold.Attempt--
+				if err := writeEvidenceState(record+".receipt", stale); err != nil {
+					t.Fatal(err)
+				}
+				if _, code := plan(); code != 1 {
+					t.Fatal("stale receipt scheduled review", code)
+				}
+				if err := writeEvidenceState(record+".receipt", receipt); err != nil {
+					t.Fatal(err)
+				}
+				if err := atomicFile(p.Record, []byte("1 started pi "+r.Revision+"\n")); err != nil {
+					t.Fatal(err)
+				}
+				if _, code := plan(); code != 1 {
+					t.Fatal("interrupted re-review replayed", code)
+				}
+			case "incomplete":
+				if got.Outcome != verification.Incomplete || err != nil || runs != 1 {
+					t.Fatalf("incomplete: %+v %v; runs=%d", got, err, runs)
+				}
+			case "interrupted":
+				if !errors.Is(err, errReportReceipt) || got.Delivery != ReportUncertain || runs != 1 {
+					t.Fatalf("interrupted: %+v %v; runs=%d", got, err, runs)
+				}
+			default:
+				if err == nil || runs != 0 || api.posts != 0 {
+					t.Fatalf("unadmitted verification: %+v %v; runs=%d posts=%d", got, err, runs, api.posts)
+				}
+			}
+			if _, code := plan(); code != 1 {
+				t.Fatal("unexpected further review", code)
+			}
+		})
+	}
+}
+
+func TestReviewEvidenceNeverMergesOnReceiptOrWithheld(t *testing.T) {
+	merge := "MERGE " + testHead
+	withheld := "REVIEW-RESULT " + testHead + " WITHHELD tests"
+	clear := "REVIEW-RESULT " + testHead + " NO-FINDINGS"
+	if line, allowed := reviewSignals(testHead, merge, withheld, false); line != withheld || allowed {
+		t.Fatal("WITHHELD became approval")
+	}
+	if line, allowed := reviewSignals(testHead, merge, clear, true); line != clear || allowed {
+		t.Fatal("evidence review admitted automatic merge")
+	}
+}

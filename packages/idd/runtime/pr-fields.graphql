@@ -67,6 +67,7 @@ fragment IssueDevPullRequest on PullRequest {
                 detailsUrl
                 resourcePath
                 checkSuite {
+                  workflowRun { workflow { id } }
                   app {
                     id
                     databaseId

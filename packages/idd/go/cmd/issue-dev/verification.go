@@ -99,6 +99,7 @@ func verifyEvidence(ctx context.Context, e controller.Engine, args []string, all
 	}
 	root := filepath.Dir(filepath.Dir(e.Runtime))
 	cfg.Backend.Worker = filepath.Join(root, "libexec", "idd-investigator-worker")
+	cfg.ReviewSnapshot = e.VerificationReviewSnapshot
 	cfg.Backend.Bubblewrap, _ = filepath.EvalSymlinks(filepath.Join(root, "libexec", "idd-bwrap"))
 	api, err := github.New(e.Repo, e.Runtime, e.State, e.Config)
 	if err != nil {

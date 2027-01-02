@@ -45,6 +45,19 @@ type VerificationRequest struct {
 	Categories    string             `json:"categories"`
 	EvidencePath  string             `json:"evidence_path"`
 	FixtureSHA256 string             `json:"fixture_sha256"`
+	ReviewEvent   string             `json:"review_event,omitempty"`
+	ReviewAttempt int                `json:"review_attempt,omitempty"`
+	Criterion     string             `json:"criterion,omitempty"`
+}
+
+func (r VerificationRequest) ReviewBound() bool { return r.ReviewEvent != "" }
+
+func (r VerificationRequest) validReviewBinding() bool {
+	if !r.ReviewBound() {
+		return r.ReviewAttempt == 0 && r.Criterion == ""
+	}
+	return r.Kind == VerifyPR && verificationFixtureSHA.MatchString(r.ReviewEvent) && r.ReviewAttempt >= 1 && r.ReviewAttempt <= 3 &&
+		(r.Criterion == "synthetic-fixture-coverage" || r.Criterion == "synthetic-refusal-control")
 }
 
 func validVerificationOID(oid string) bool {
@@ -52,7 +65,7 @@ func validVerificationOID(oid string) bool {
 }
 
 func (r VerificationRequest) Valid() bool {
-	return ValidRepo(r.Repo) && r.Number.Valid() && r.Number <= 2147483647 &&
+	return r.validReviewBinding() && ValidRepo(r.Repo) && r.Number.Valid() && r.Number <= 2147483647 &&
 		investigationNodeID.MatchString(r.TargetID) && investigationNodeID.MatchString(r.RequestID) && r.TargetID != r.RequestID &&
 		verificationAttemptKey.MatchString(r.AttemptKey) && validVerificationOID(r.Revision) && r.BaseRef != "" && len(r.BaseRef) <= 256 &&
 		((r.Kind == VerifyIssue && r.Base == "") || (r.Kind == VerifyPR && validVerificationOID(r.Base))) &&
@@ -66,8 +79,12 @@ func (r VerificationRequest) comment() string {
 	if r.Kind == VerifyPR {
 		pin += " " + r.Base
 	}
-	return fmt.Sprintf("/agent verify-%s %s #%s %s %s %s %s %s %s",
+	line := fmt.Sprintf("/agent verify-%s %s #%s %s %s %s %s %s %s",
 		r.Kind, r.Repo, r.Number, pin, r.Profile, r.Categories, r.AttemptKey, r.EvidencePath, r.FixtureSHA256)
+	if r.ReviewBound() {
+		line += fmt.Sprintf(" %s %d %s", r.ReviewEvent, r.ReviewAttempt, r.Criterion)
+	}
+	return line
 }
 
 const issueVerificationQuery = `query IssueVerification($owner: String!, $name: String!, $number: Int!) {

@@ -22,6 +22,7 @@ type verdictFake struct {
 	writeErr    error
 	writes      int
 	calls       []string
+	lastBody    string
 }
 
 func (f *verdictFake) Enabled() bool { return f.enabled }
@@ -41,7 +42,8 @@ func (f *verdictFake) Comments(context.Context, int) (json.RawMessage, error) {
 	f.calls = append(f.calls, "comments")
 	return json.RawMessage(`[]`), nil
 }
-func (f *verdictFake) PostComment(_ context.Context, _ int, _ string) error {
+func (f *verdictFake) PostComment(_ context.Context, _ int, body string) error {
+	f.lastBody = body
 	f.calls = append(f.calls, "write")
 	f.writes++
 	return f.writeErr

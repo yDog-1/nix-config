@@ -18,14 +18,17 @@ type PRPlan struct {
 	Number, ID                                                                          github.Number
 	Job, Event, Record, Dispatch, Role, Snapshot, Repair, RepairGeneration, RepairOwner string
 	Attempts                                                                            int
-	DeliveryOnly                                                                        bool
+	DeliveryOnly, EvidenceReview                                                        bool
 }
 
 type prIntakeSnapshot struct {
-	Number                       github.Number `json:"number"`
-	Issue                        github.Number `json:"issue"`
-	Trusted                      bool          `json:"trusted"`
-	State                        string        `json:"state"`
+	Number                       github.Number   `json:"number"`
+	Issue                        github.Number   `json:"issue"`
+	LinkedIssue                  github.Number   `json:"linkedIssue"`
+	Draft                        *bool           `json:"draft"`
+	ReviewChecks                 []evidenceCheck `json:"reviewChecks"`
+	Trusted                      bool            `json:"trusted"`
+	State                        string          `json:"state"`
 	Head, HeadRef, Base, BaseOid string
 	Repair, Review               *string
 	MergeReady                   bool `json:"mergeReady"`
@@ -196,12 +199,22 @@ func (e Engine) planPR(ctx context.Context, number github.Number, snapshot strin
 	if review != "" {
 		selectRecord("pr", number, "review:"+review, "")
 		if !mergeRecord && pending() && p.Event != saved.Event {
+			// A hold without a staged result may be an interrupted write.
+			if _, err := os.Lstat(p.Record + ".hold"); !errors.Is(err, os.ErrNotExist) {
+				return p, 2
+			}
 			return finish()
 		}
 	}
 	if saved.Event != "" && s.Head == saved.Head && s.HeadRef == saved.HeadRef && s.Base == saved.Base && s.BaseOid == saved.BaseOid {
 		selectRecord("pr", number, "deliver-review:"+saved.Event, "")
 		p.DeliveryOnly = true
+		return finish()
+	}
+	if review != "" && !mergeRecord && saved.Event == "" && e.evidencePlan(s, p) {
+		p.Event = evidenceReviewEvent(s.Head)
+		p.Record = filepath.Join(p.Job, p.Event+".event")
+		p.Attempts, p.EvidenceReview = 0, true
 		return finish()
 	}
 	return p, 1

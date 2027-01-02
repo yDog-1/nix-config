@@ -25,7 +25,7 @@ type piWork struct {
 	Base, BaseHead, LinkedIssue                  string
 	Number, ID, Parent                           github.Number
 	Attempts                                     int
-	InfrastructureFailure                        bool
+	InfrastructureFailure, EvidenceReview        bool
 }
 
 func (w piWork) task() (key, label string) {
@@ -43,6 +43,9 @@ func (w piWork) prompt(repo string) (file, body string) {
 	if w.Role == "pr" {
 		file = "review.md"
 		body = fmt.Sprintf("Review %s PR #%s at HEAD %s against base %s at %s. Linked Issue: %s. Review only this revision.", repo, w.Number, w.Head, w.Base, w.BaseHead, w.LinkedIssue)
+		if w.EvidenceReview {
+			body += " This is the one independent same-HEAD review prompted by a confirmed synthetic verification receipt. Assess the report and its limited scope independently. Do not emit a merge signal or start verification."
+		}
 	} else {
 		file = "implement.md"
 		body = fmt.Sprintf("Work on %s Issue #%s on branch issue-dev/issue-%s; default base is %s at %s.", repo, w.ID, w.ID, w.Base, w.BaseHead)
@@ -129,6 +132,9 @@ func (e Engine) piCommand(w piWork) (workerprofile.Command, error) {
 func (e Engine) piArgv(w piWork, sessions string, profile workerprofile.Command) []string {
 	rolePrompt, prompt := w.prompt(e.Repo)
 	session := strings.ReplaceAll(e.Repo, "/", "-") + "-" + w.Role + "-" + w.ID.String()
+	if w.EvidenceReview {
+		session += "-evidence-" + w.Event
+	}
 	argv := []string{profile.Executable,
 		"-p", "--no-approve", "--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files",
 		"--session-dir", sessions, "--session-id", session, "--name", e.Repo + "/" + w.Role + "#" + w.ID.String(),

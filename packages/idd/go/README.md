@@ -358,9 +358,9 @@ POST, use the recovery rules above with the original, still-current pin and set
 `confirm_absent_attempt` in its local configuration only with independent proof of no
 comment creation. A failed or interrupted run is not automatically retried. A
 CLI exit of zero means the report was delivered, not that the profile passed.
-Nothing here
-changes the source, pushes a branch, opens a PR, dispatches CI, satisfies a
-required check, lifts a hold, or changes review or merge authorization.
+Nothing here changes the source, pushes a branch, opens a PR, dispatches CI,
+satisfies a required check, or changes merge authorization. An unbound report
+never triggers review.
 
 The `investigation-isolation` CI job logs `TestPackagedVerificationCLI/issue`
 and `TestPackagedVerificationCLI/pr` at the tested revision. Both cases use the
@@ -368,6 +368,44 @@ packaged `issue-dev verify-evidence`, a synthetic Git repository, and mock
 GitHub in the offline guest. They verify that delivery succeeds only after a
 separate read finds the report, even when the POST response is lost, and that a
 repeat invocation leaves the durable receipt unchanged.
+
+### Same-HEAD review evidence (opt-in)
+
+The PR's existing review status comment gives a fixed-vocabulary explanation
+when a review withholds approval. It shows the exact HEAD, review event and
+attempt, the criterion, the expected observation and the next responsibility.
+An unknown or malformed explanation is shown as unavailable, not guessed. A
+reviewer's report does not authorize verification. Old results and Issue-only
+verification reports cannot schedule a PR review.
+
+To opt in, the owner maintains `STATE/review-check-policy/OWNER/REPO.tsv` outside
+the checkout. Each line has three tab-separated fields: `required`,
+`supplemental`, or `release`; the GitHub Actions workflow's GraphQL node ID;
+and the exact CheckRun job name. Use separate lines for separate jobs, and
+include the complete required-check inventory. No wildcards or display-name
+matching for workflows. Unrecognized providers/rows, duplicate job identities,
+and incomplete policy hold the review. Required jobs must pass; a supplemental
+rehearsal is not release validation. The ordinary PR CI and repair gates still
+apply, including when a supplemental failure prevents the ordinary gate from
+passing. This file does not configure or override GitHub branch protection.
+
+For an `evidence-needed` PR status, the owner can use the same explicit CLI and
+owner comment described above. Add `review_event`, `review_attempt` (integer),
+and `criterion` to the private config's `request`, and append the same three
+space-separated values, in that order, to the original `/agent verify-pr` line.
+The only supported criteria are `synthetic-fixture-coverage` and
+`synthetic-refusal-control`. Neither proves product behavior or packaged CLI
+integration. For other boundaries, use existing verified evidence where it
+applies or ask for independent human validation.
+
+After admission, local state is `waiting` until the same request's report is
+confirmed and the full synthetic profile passes. Only that exact durable
+receipt can make the scheduler select one independent review at the same HEAD.
+A new comment alone, a partial or unconfirmed report, time passing, a changed
+review attempt or revision, or duplicate evidence does not trigger it. A
+started evidence review consumes the HEAD's slot even if interrupted; it is
+not retried. A remaining hold requires human input. Evidence-triggered review
+never proposes or performs an automatic merge.
 
 ## Offline checks
 
