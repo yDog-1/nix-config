@@ -1192,6 +1192,28 @@ assert_review_write() {
     .[$i] == {method:$method,id:$id,body:$body}' "$TEST_LOG/review-writes.jsonl" >/dev/null || fail 'incorrect result write'
 }
 
+assert_withheld_review_write() {
+  local index=$1 method=$2 id=$3 sha=$4 gaps=$5
+  local expected=$'判定: **指摘なし・承認保留**\n\n不足している検証: '"$gaps"
+  # The same integration scenarios also run against the frozen Bash controller.
+  # Only Go publishes the structured explanation for a missing diagnosis.
+  if [[ -n ${IDD_GO_EXECUTABLE:-} ]]; then
+    local -a holds=("$ISSUE_DEV_STATE/jobs/$TEST_REPO/pr-$TEST_PR/"*.event.hold)
+    [[ ${#holds[@]} == 1 && -f ${holds[0]} ]] || fail 'expected one durable verification hold'
+    local event=${holds[0]##*/}
+    event=${event%.event.hold}
+    [[ $event =~ ^[0-9a-f]{64}$ ]] || fail 'invalid hold event ID'
+    jq -e --arg repo "$TEST_REPO" --argjson pr "$TEST_PR" --arg head "$sha" --arg event "$event" '
+      .Repo == $repo and .PR == $pr and .Head == $head and .Event == $event and .Attempt == 1
+      and .Status == "manual-required" and .Reason == "detail-unavailable"
+    ' "${holds[0]}" >/dev/null || fail 'hold did not match the current review attempt'
+    expected+=$'\n\nVerification: **manual-required**'" · review \`$event\` · attempt 1"
+    expected+=$'\n\n- Unmet criterion and expected check identity: unavailable.\n- Observed: no usable structured evidence explanation for this revision and attempt.'
+    expected+=$'\n\nThe review did not supply a valid structured criterion and observation for this attempt. Ask the reviewer to identify the changed component, exact acceptance criterion and observable evidence.'
+  fi
+  assert_review_write "$index" "$method" "$id" "$sha" "$expected"
+}
+
 test_review_result_without_findings() {
   pr_candidate_fixture review-result-without-findings
   set_ci SUCCESS
@@ -1232,7 +1254,7 @@ test_review_result_withheld() {
   : > "$ISSUE_DEV_STATE/merge-enabled"
   TEST_REVIEW_RESULT="REVIEW-RESULT $head1 WITHHELD deployment,device" detect_pr
   count review-writes 1
-  assert_review_write 0 POST 1 "$head1" $'判定: **指摘なし・承認保留**\n\n不足している検証: デプロイ検証、実機検証'
+  assert_withheld_review_write 0 POST 1 "$head1" 'デプロイ検証、実機検証'
   detect_pr
   count pi 1
   count merged 0
@@ -1294,7 +1316,7 @@ test_review_result_retries_without_pi() {
   count pi 2
   count pr-comments 1
   count review-writes 2
-  assert_review_write 1 PATCH 1 "$head1" $'判定: **指摘なし・承認保留**\n\n不足している検証: 実機検証'
+  assert_withheld_review_write 1 PATCH 1 "$head1" '実機検証'
 }
 
 test_review_result_retry_skips_stale_result() {
@@ -1308,7 +1330,7 @@ test_review_result_retry_skips_stale_result() {
   TEST_REVIEW_RESULT="REVIEW-RESULT $head2 WITHHELD device" detect_pr
   count pi 2
   count review-writes 1
-  assert_review_write 0 POST 1 "$head2" $'判定: **指摘なし・承認保留**\n\n不足している検証: 実機検証'
+  assert_withheld_review_write 0 POST 1 "$head2" '実機検証'
   detect_pr
   count pi 2
   count review-writes 1
@@ -2010,7 +2032,7 @@ test_live_review_status() {
   finish_live_worker
   count pr-comments 1
   count review-writes 2
-  assert_review_write 1 PATCH 1 "$head1" $'判定: **指摘なし・承認保留**\n\n不足している検証: 実機検証'
+  assert_withheld_review_write 1 PATCH 1 "$head1" '実機検証'
 }
 
 test_live_start_retries_notification_only() {
