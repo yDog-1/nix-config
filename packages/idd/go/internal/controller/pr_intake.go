@@ -18,14 +18,17 @@ type PRPlan struct {
 	Number, ID                                                                          github.Number
 	Job, Event, Record, Dispatch, Role, Snapshot, Repair, RepairGeneration, RepairOwner string
 	Attempts                                                                            int
-	DeliveryOnly                                                                        bool
+	DeliveryOnly, EvidenceReview                                                        bool
 }
 
 type prIntakeSnapshot struct {
-	Number                       github.Number `json:"number"`
-	Issue                        github.Number `json:"issue"`
-	Trusted                      bool          `json:"trusted"`
-	State                        string        `json:"state"`
+	Number                       github.Number   `json:"number"`
+	Issue                        github.Number   `json:"issue"`
+	LinkedIssue                  github.Number   `json:"linkedIssue"`
+	Draft                        *bool           `json:"draft"`
+	ReviewChecks                 []evidenceCheck `json:"reviewChecks"`
+	Trusted                      bool            `json:"trusted"`
+	State                        string          `json:"state"`
 	Head, HeadRef, Base, BaseOid string
 	Repair, Review               *string
 	MergeReady                   bool `json:"mergeReady"`
@@ -99,12 +102,16 @@ func (e Engine) planPR(ctx context.Context, number github.Number, snapshot strin
 		p.Attempts = int(fields[0][0] - '0')
 		return p.Attempts < 3 && fields[1] == "started"
 	}
+	evidenceOrigin := ""
 	finish := func() (PRPlan, int) {
 		revision, err := snapshotTuple(snapshot, "head", "headRef", "base", "baseOid")
 		if err != nil {
 			return p, 2
 		}
 		value := p.Event + ":" + revision
+		if evidenceOrigin != "" {
+			value += ":" + evidenceOrigin + ":" + strconv.Itoa(p.Attempts)
+		}
 		if p.RepairGeneration != "" {
 			value += ":" + p.RepairGeneration
 		}
@@ -196,6 +203,10 @@ func (e Engine) planPR(ctx context.Context, number github.Number, snapshot strin
 	if review != "" {
 		selectRecord("pr", number, "review:"+review, "")
 		if !mergeRecord && pending() && p.Event != saved.Event {
+			// A hold without a staged result may be an interrupted write.
+			if _, err := os.Lstat(p.Record + ".hold"); !errors.Is(err, os.ErrNotExist) {
+				return p, 2
+			}
 			return finish()
 		}
 	}
@@ -203,6 +214,15 @@ func (e Engine) planPR(ctx context.Context, number github.Number, snapshot strin
 		selectRecord("pr", number, "deliver-review:"+saved.Event, "")
 		p.DeliveryOnly = true
 		return finish()
+	}
+	if review != "" && !mergeRecord && saved.Event == "" {
+		if attempts, ok := e.evidencePlan(s, p); ok {
+			evidenceOrigin = p.Event
+			p.Event = evidenceReviewEvent(s.Head)
+			p.Record = filepath.Join(p.Job, p.Event+".event")
+			p.Attempts, p.EvidenceReview = attempts, true
+			return finish()
+		}
 	}
 	return p, 1
 }

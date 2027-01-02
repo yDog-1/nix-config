@@ -67,6 +67,24 @@ fragment IssueDevPullRequest on PullRequest {
                 detailsUrl
                 resourcePath
                 checkSuite {
+                  workflowRun {
+                    event
+                    workflow {
+                      id
+                    }
+                  }
+                  matchingPullRequests(first: 2) {
+                    pageInfo {
+                      hasNextPage
+                    }
+                    nodes {
+                      number
+                      headRefOid
+                      repository {
+                        nameWithOwner
+                      }
+                    }
+                  }
                   app {
                     id
                     databaseId

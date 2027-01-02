@@ -11,7 +11,7 @@ func TestPiVerdictPreservesCarriageReturn(t *testing.T) {
 	if err := os.WriteFile(log, []byte("previous\nMERGE head\r\n\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	last, previous, err := lastPiLines(log)
+	last, previous, _, _, err := reviewPiLines(log, "head")
 	if err != nil || last != "MERGE head\r" || previous != "previous" {
 		t.Fatalf("last=%q previous=%q error=%v", last, previous, err)
 	}

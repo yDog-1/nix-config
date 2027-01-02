@@ -174,6 +174,17 @@ func (r *prReconciler) current(task, signal, issue string) (*prStop, error) {
 			return nil, nil
 		}
 	}
+	// This lane can exhaust its pre-launch budget without a review-start
+	// notification. Only report it for the current, confirmed parent receipt.
+	if headRE.MatchString(r.snap.Head) {
+		if attempts, available := evidenceAttempts(r.job, r.snap.Head); !available && attempts == evidenceAttemptLimit {
+			var s prIntakeSnapshot
+			if json.Unmarshal([]byte(r.snapRaw), &s) == nil && s.Number == r.number && r.e.confirmedReviewEvidence(s, r.job, event) {
+				key := prDigest(r.e.Repo + ":" + r.number.String() + ":evidence-review:" + s.Head + ":" + event + ":attempt-limit")
+				return &prStop{key: key, head: s.Head, phase: "prepare", reason: "attempt-limit", count: strconv.Itoa(attempts)}, nil
+			}
+		}
+	}
 	f, err := prRead(filepath.Join(r.job, event+".event"))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil

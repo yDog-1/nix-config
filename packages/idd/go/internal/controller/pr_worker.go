@@ -170,6 +170,9 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 			return 1
 		}
 		if merge {
+			if p.EvidenceReview {
+				return 1
+			}
 			safeToSettle = false
 			log, err := os.OpenFile(filepath.Join(p.Job, p.Event+"-merge.log"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
 			if err != nil {
@@ -205,6 +208,12 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 	if !e.Enabled() || ctx.Err() != nil {
 		return 0
 	}
+	if p.EvidenceReview {
+		fresh, selection := e.PlanPR(ctx, number, "")
+		if selection != 0 || !fresh.EvidenceReview || fresh.Dispatch != p.Dispatch || !e.Enabled() {
+			return selectedExit(selection)
+		}
+	}
 	if p.Role == "pr" {
 		saved, err := pendingReviewResult(tx.ResultFile)
 		if err == nil {
@@ -237,6 +246,17 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 	write := func(state, phase string) error {
 		return job.Replace(filepath.Base(p.Record), fmt.Sprintf("%d %s %s %s\n", attempt, state, phase, s.Head))
 	}
+	confirmNoPi := func() error {
+		if p.EvidenceReview {
+			// Persist positive no-start evidence before settling the dispatch.
+			// An interrupted prepare or ambiguous exec is not retryable.
+			if err := write("started", "not-launched"); err != nil {
+				return err
+			}
+		}
+		e.confirmExit(ctx)
+		return nil
+	}
 	phase := "prepare"
 	if p.Role == "issue" && preflightErr != nil {
 		phase = "prepare-failed"
@@ -245,13 +265,12 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 	if err := write("started", phase); err != nil {
 		return 1
 	}
-	if preflightErr != nil {
-		// The prepare/prepare-failed record is durable and no Pi started.
-		e.confirmExit(ctx)
+	if preflightErr != nil && confirmNoPi() != nil {
+		return 1
 	}
 	e, log, err := e.attemptLog(p.Job, p.Event, attempt)
 	if err != nil {
-		e.confirmExit(ctx)
+		_ = confirmNoPi()
 		return 1
 	}
 	defer log.Close()
@@ -269,7 +288,9 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 		tree, err = e.PrepareTree(preflight, fetched)
 		cancel()
 		if err != nil {
-			e.confirmExit(ctx)
+			if confirmNoPi() != nil {
+				return 1
+			}
 			return processExit(err)
 		}
 	}
@@ -285,7 +306,7 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 		duration = repairDuration(int64(remaining / time.Second))
 	}
 	w := piWork{Kind: "pr", Role: p.Role, Number: number, ID: p.ID, Event: p.Event, Head: s.Head, Tree: tree, Job: p.Job,
-		Base: s.Base, BaseHead: fetched.BaseHead, LinkedIssue: s.linkage(), InfrastructureFailure: s.CIInfraConfirmed, Attempts: attempt, Snapshot: p.Snapshot}
+		Base: s.Base, BaseHead: fetched.BaseHead, LinkedIssue: s.linkage(), InfrastructureFailure: s.CIInfraConfirmed, Attempts: attempt, Snapshot: p.Snapshot, EvidenceReview: p.EvidenceReview}
 	code, launch := e.runPi(ctx, w, duration, startReceipt{reconcile.Replace, reconcile.Read}, func() error { return write("started", "pi") })
 	if ctx.Err() != nil || launch == piUnconfirmed {
 		return max(1, code)
@@ -294,7 +315,9 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 		if code == 0 && p.Role == "issue" && p.RepairOwner == "" && write("started", "prepare-failed") != nil {
 			return 1
 		}
-		e.confirmExit(ctx)
+		if confirmNoPi() != nil {
+			return 1
+		}
 		return code
 	}
 	if code != 0 {
@@ -310,7 +333,7 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 	if err := write("started", "result"); err != nil {
 		return 1
 	}
-	last, previous, err := lastPiLines(filepath.Join(p.Job, "last.log"))
+	last, previous, detail, withheld, err := reviewPiLines(filepath.Join(p.Job, "last.log"), s.Head)
 	if err != nil {
 		return 1
 	}
@@ -320,12 +343,8 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 	tx = e.reviewTransaction(p)
 	proposed := false
 	if p.Role == "pr" {
-		line := last
-		if last == "MERGE "+s.Head {
-			line = ""
-			if previous == "REVIEW-RESULT "+s.Head+" NO-FINDINGS" {
-				line = previous
-			}
+		line, merge := reviewSignals(s.Head, last, previous, p.EvidenceReview)
+		if last == "MERGE "+s.Head && merge && !withheld {
 			if e.mergeEnabled() && s.Issue.Valid() {
 				proposal, err := parseObject([]byte(p.Snapshot))
 				if err != nil || writeVerdict(p.Record+".merge", proposal, "proposed") != nil {
@@ -336,7 +355,23 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 				e.Log("merge proposed but disabled or not linked to a managed Issue")
 			}
 		}
-		if err := tx.StageReviewResult(json.RawMessage(p.Snapshot), p.Event, attempt, s.Head, line); err != nil {
+		var hold *reviewHold
+		if strings.HasPrefix(line, "REVIEW-RESULT "+s.Head+" WITHHELD ") && RenderReviewResult(s.Head, line) != "" {
+			var snapshot prIntakeSnapshot
+			if json.Unmarshal([]byte(p.Snapshot), &snapshot) != nil || snapshot.Number != p.Number {
+				return 1
+			}
+			if last != line { // the detail precedes a contradictory WITHHELD/MERGE pair
+				previous = detail
+			}
+			h := newReviewHold(e.Repo, snapshot, p.Event, attempt, line, previous,
+				p.EvidenceReview || !evidenceSlotAbsent(p.Job, s.Head), reviewCheckPolicy(e.State, e.Repo, snapshot))
+			if err := writeEvidenceState(p.Record+".hold", h); err != nil {
+				return 1
+			}
+			hold = &h
+		}
+		if err := tx.stageReviewResult(json.RawMessage(p.Snapshot), p.Event, attempt, s.Head, line, hold); err != nil {
 			return 1
 		}
 	}
@@ -379,10 +414,23 @@ func (e Engine) cleanupAfterPR(ctx context.Context, n github.Number) error {
 	return nil
 }
 
-func lastPiLines(path string) (last, previous string, err error) {
+func reviewSignals(head, last, previous string, evidence bool) (line string, merge bool) {
+	if last != "MERGE "+head {
+		return last, false
+	}
+	if strings.HasPrefix(previous, "REVIEW-RESULT "+head+" WITHHELD ") {
+		return previous, false
+	}
+	if previous == "REVIEW-RESULT "+head+" NO-FINDINGS" {
+		return previous, !evidence
+	}
+	return "", !evidence // legacy standalone merge signal; never in the evidence lane
+}
+
+func reviewPiLines(path, head string) (last, previous, detail string, withheld bool, err error) {
 	file, err := os.Open(path)
 	if err != nil {
-		return "", "", err
+		return "", "", "", false, err
 	}
 	defer file.Close()
 	lines := bufio.NewScanner(file)
@@ -390,10 +438,15 @@ func lastPiLines(path string) (last, previous string, err error) {
 	lines.Split(splitPiLine)
 	for lines.Scan() {
 		if line := lines.Text(); strings.TrimSpace(line) != "" {
-			last, previous = line, last
+			withheld = withheld || strings.HasPrefix(line, "REVIEW-RESULT "+head+" WITHHELD ")
+			last, previous, detail = line, last, previous
 		}
 	}
-	return last, previous, lines.Err()
+	if withheld && (last == "REVIEW-RESULT "+head+" NO-FINDINGS" ||
+		(last == "MERGE "+head && !strings.HasPrefix(previous, "REVIEW-RESULT "+head+" WITHHELD "))) {
+		last = "" // contradictory or misplaced signals do not become a positive verdict
+	}
+	return last, previous, detail, withheld, lines.Err()
 }
 
 // Treat the verdict as an exact line, not a line with a CR stripped by ScanLines.

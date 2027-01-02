@@ -62,6 +62,25 @@ fixture=$pr
 assert_pr 'managed PR ready' '.trusted and .issue == 42 and .linkedIssue == 42 and .issueState == "OPEN" and .mergeReady and .repair == null and .review != null and
   .repairEvidence == {failedChecks:[],passedChecks:[]}'
 original_review=$(pr_snapshot 87 | jq -r .review)
+
+workflow_pr=$(jq '.data.repository.pullRequest |= (
+  {number,headRefOid,repository} as $pr |
+  .commits.nodes[0].commit.statusCheckRollup.contexts.nodes[0] |= (.name = "build" | .checkSuite = {
+    app:{databaseId:15368,slug:"github-actions"}, workflowRun:{event:"pull_request",workflow:{id:"W_ci"}},
+    matchingPullRequests:{pageInfo:{hasNextPage:false},nodes:[$pr]}
+  })
+)' <<< "$pr")
+fixture=$workflow_pr
+assert_pr 'required check retains exact workflow, mode and PR association' '.reviewChecks == [
+  {workflow:"W_ci",mode:"pull_request",job:"build",outcome:"success",prMatched:true}]'
+fixture=$(jq '.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[0].checkSuite.workflowRun.event = "workflow_dispatch"' <<< "$workflow_pr")
+assert_pr 'success from the same workflow/job in another mode is not PR evidence' '.reviewChecks == [
+  {workflow:"W_ci",mode:"workflow_dispatch",job:"build",outcome:"success",prMatched:false}]'
+fixture=$(jq '.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[0].checkSuite.matchingPullRequests.pageInfo.hasNextPage = true' <<< "$workflow_pr")
+assert_pr 'partially listed associations are not proof' '.reviewChecks[0].prMatched == false'
+fixture=$(jq '.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[0].checkSuite.matchingPullRequests.nodes[0].repository.nameWithOwner = "other/widget"' <<< "$workflow_pr")
+assert_pr 'an unrelated PR is not proof' '.reviewChecks[0].prMatched == false'
+
 fixture=$(jq '.data.repository.pullRequest.headRepository.nameWithOwner = "elsewhere/widget" |
   .data.repository.pullRequest.labels.nodes = [{name:"agent:review"}]' <<< "$pr")
 assert_pr 'fork cannot opt into trusted review' '(.trusted | not) and .review == null and (.mergeReady | not) and (has("repairEvidence") | not)'
