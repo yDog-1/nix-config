@@ -150,63 +150,94 @@ func (e Engine) piArgv(w piWork, sessions string, profile workerprofile.Command)
 // flock descriptor is close-on-exec; only the start notification pipe is
 // inherited by the helper, and the helper closes it on exec of Pi.
 func (e Engine) runPi(ctx context.Context, w piWork, duration string, prReceipt startReceipt, recordStart func() error) (int, piLaunch) {
+	code, launch, _ := e.runPiObserved(ctx, w, duration, prReceipt, recordStart, nil)
+	return code, launch
+}
+
+// onExec opts an initial worker into collecting a separate child wait result.
+// Neither the receipt nor its absence changes the existing worker exit policy.
+func (e Engine) runPiObserved(ctx context.Context, w piWork, duration string, prReceipt startReceipt, recordStart, onExec func() error) (int, piLaunch, initialProcess) {
 	if !e.Enabled() {
-		return 0, piNotLaunched
+		return 0, piNotLaunched, processNotStarted
 	}
 	sessions := filepath.Join(e.State, "sessions", e.Repo, w.Role+"-"+w.ID.String())
 	if err := os.MkdirAll(sessions, 0700); err != nil {
-		return 1, piNotLaunched
+		return 1, piNotLaunched, processNotStarted
 	}
 	profile, err := e.piCommand(w)
 	if err != nil {
-		return 127, piNotLaunched
+		return 127, piNotLaunched, processNotStarted
 	}
 	lastLog, err := openWorkerLog(filepath.Join(w.Job, "last.log"))
 	if err != nil {
-		return 1, piNotLaunched
+		return 1, piNotLaunched, processNotStarted
 	}
 	defer lastLog.Close()
 	ackReader, ackWriter, err := os.Pipe()
 	if err != nil {
-		return 1, piNotLaunched
+		return 1, piNotLaunched, processNotStarted
 	}
 	defer ackReader.Close()
 	argv := []string{"--kill-after=20s", "--", duration, "python3", filepath.Join(e.Runtime, "start-pi.py")}
+	if onExec != nil {
+		argv = append(argv, "--report-exit")
+	}
 	cmd := command.Process(ctx, "timeout", append(argv, e.piArgv(w, sessions, profile)...)...)
 	cmd.Dir, cmd.ExtraFiles = w.Tree, []*os.File{ackWriter}
 	cmd.Stdout, cmd.Stderr = io.MultiWriter(lastLog, e.Stdout), e.Stderr
 	if !e.Enabled() {
 		ackWriter.Close()
-		return 0, piNotLaunched
+		return 0, piNotLaunched, processNotStarted
 	}
 	if err := cmd.Start(); err != nil {
 		ackWriter.Close()
-		return processExit(err), piNotLaunched
+		return processExit(err), piNotLaunched, processNotStarted
 	}
 	ackWriter.Close()
-	joined := make(chan piLaunch, 1)
+	type observation struct {
+		launch  piLaunch
+		process initialProcess
+	}
+	joined := make(chan observation, 1)
 	go func() {
 		reader := bufio.NewReader(ackReader)
 		ack, err := reader.ReadString('\n')
 		switch {
 		case err == nil && ack == "not-started\n":
-			joined <- piNotLaunched
+			joined <- observation{piNotLaunched, processNotStarted}
 		case err == nil && ack == "started\n":
 			finished := make(chan struct{})
+			result := make(chan initialProcess, 1)
 			go func() {
+				process := processUnknown
+				if onExec != nil {
+					if line, err := reader.ReadSlice('\n'); err == nil {
+						process = parseInitialProcess(string(line))
+					}
+				}
 				_, _ = io.Copy(io.Discard, reader)
+				result <- process
 				close(finished)
 			}()
+			if onExec != nil && onExec() != nil {
+				e.Log("initial diagnostic: could not record exec acknowledgement")
+			}
+			launch := piUnconfirmed
 			if e.observePi(ctx, w, prReceipt, recordStart, finished) {
-				joined <- piAcknowledged
+				launch = piAcknowledged
+			}
+			if onExec == nil {
+				joined <- observation{launch, processUnknown}
 			} else {
-				joined <- piUnconfirmed
+				joined <- observation{launch, <-result}
 			}
 		default:
-			joined <- piUnconfirmed
+			joined <- observation{piUnconfirmed, processUnknown}
 		}
 	}()
-	return processExit(cmd.Wait()), <-joined
+	code := processExit(cmd.Wait())
+	observed := <-joined
+	return code, observed.launch, observed.process
 }
 
 func processExit(err error) int {

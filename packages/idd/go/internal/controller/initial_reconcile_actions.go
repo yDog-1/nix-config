@@ -96,15 +96,20 @@ func (e Engine) reconcileOneInitial(ctx context.Context, n github.Number) error 
 	}
 	r := rec.Initial
 	implementation := "unknown"
+	var pr initialPR
 	if r.State != journal.Complete {
 		_, s, snapshotErr := e.initialSnapshot(ctx, n)
 		if snapshotErr != nil {
+			// A blocked notice can still be delivered during a snapshot outage.
+			// Do not present a historical PR observation as the current lookup.
+			pr = prUnknown
 			if normal {
 				return fmt.Errorf("normal-session completion: %w", snapshotErr)
 			}
 			if r.State != journal.Blocked {
 				if r.Attempts > 0 {
-					if err := e.publishStatus(ctx, n, "initial", "**自動初回実装: GitHubで実行結果の確認待ち**", "", statusCreate, "", false); err != nil {
+					message := "**自動初回実装: GitHubで実行結果の確認待ち**" + initialDiagnosticStatus(job, r, pr)
+					if err := e.publishStatus(ctx, n, "initial", message, "", statusCreate, "", false); err != nil {
 						return err
 					}
 				}
@@ -137,6 +142,8 @@ func (e Engine) reconcileOneInitial(ctx context.Context, n github.Number) error 
 			if err != nil {
 				return err
 			}
+			pr = observedInitialPR(r, s)
+			e.recordInitialPR(job, r, pr)
 			obs := &InitialObservation{Owned: true, Open: *s.Open, Implementation: s.Implementation, ClosedPRs: s.ClosedPRs}
 			decision, err := DecideInitial(r, obs)
 			if err != nil {
@@ -173,7 +180,7 @@ func (e Engine) reconcileOneInitial(ctx context.Context, n github.Number) error 
 		return errors.New("initial journal conflicts with recorded normal-session completion")
 	}
 	if r.State == journal.Blocked {
-		return e.reconcileInitialBlocked(ctx, n, job, r)
+		return e.reconcileInitialBlocked(ctx, n, job, r, pr)
 	}
 	var message string
 	switch r.State {
@@ -198,7 +205,7 @@ func (e Engine) reconcileOneInitial(ctx context.Context, n github.Number) error 
 	default:
 		return errors.New("unsupported initial state")
 	}
-	if err = e.publishStatus(ctx, n, "initial", message, "", statusCreate, "", false); err != nil {
+	if err = e.publishStatus(ctx, n, "initial", message+initialDiagnosticStatus(job, r, pr), "", statusCreate, "", false); err != nil {
 		return err
 	}
 	if err = removeInitialReceipt(dir, "initial-start"); err != nil {
@@ -211,13 +218,16 @@ var errInitialNoticeUnconfirmed = errors.New("stopped status comment does not ma
 
 // deliverInitialBlocked only settles notice metadata. Receipt removal and
 // command processing are separate so normal completion cannot rearm a worker.
-func (e Engine) deliverInitialBlocked(ctx context.Context, n github.Number, job *journal.LockedJob, r journal.Initial, comments []taskComment) (journal.Initial, *taskComment, error) {
+func (e Engine) deliverInitialBlocked(ctx context.Context, n github.Number, job *journal.LockedJob, r journal.Initial, comments []taskComment, pr initialPR) (journal.Initial, *taskComment, error) {
 	var message string
 	switch r.Reason {
 	case journal.AttemptLimit:
 		message = "初回実装が試行上限に達したため停止しました。"
 	case journal.NoAssociatedPR:
 		message = "初回実装を停止しました。対応するPRがまだありません。"
+		if pr == prUnknown {
+			message = "初回実装の終了時点で対応するPRが確認されなかったため停止しました。"
+		}
 	case journal.PRClosed:
 		message = "対応する実装PRがマージされずに終了したため停止しました。"
 	case journal.WorkerInterrupted:
@@ -272,6 +282,7 @@ func (e Engine) deliverInitialBlocked(ctx context.Context, n github.Number, job 
 				return r, nil, err
 			}
 		}
+		message += initialDiagnosticStatus(job, r, pr)
 		message += "\n\nIssueがOpenで着手許可（`agent:ready` または親Issueの承認）があり、対応PRがなければ、新しいコメントの先頭行に `/agent retry` と書いて再開できます。"
 		if err := e.writeTaskStatus(ctx, n, notice, message+"\n\n"+marker+"\n"+taskStatusMarker("initial"), false); err != nil {
 			return r, nil, err
@@ -294,12 +305,12 @@ func (e Engine) deliverInitialBlocked(ctx context.Context, n github.Number, job 
 	return r, notice, nil
 }
 
-func (e Engine) reconcileInitialBlocked(ctx context.Context, n github.Number, job *journal.LockedJob, r journal.Initial) error {
+func (e Engine) reconcileInitialBlocked(ctx context.Context, n github.Number, job *journal.LockedJob, r journal.Initial, pr initialPR) error {
 	comments, err := e.readTaskComments(ctx, n, false)
 	if err != nil {
 		return err
 	}
-	r, notice, err := e.deliverInitialBlocked(ctx, n, job, r, comments)
+	r, notice, err := e.deliverInitialBlocked(ctx, n, job, r, comments, pr)
 	if errors.Is(err, errInitialNoticeUnconfirmed) {
 		return nil
 	}

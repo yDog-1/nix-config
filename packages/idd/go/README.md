@@ -17,6 +17,25 @@ left untouched and does not authorize a merge. If you encounter one, keep it
 in place and verify the PR's state on GitHub before deciding how to proceed;
 do not delete it to retry an uncertain merge.
 
+## Initial implementation diagnostics
+
+Go records a separate local diagnostic for each initial attempt, including
+across an explicit retry. The existing initial journal still controls all
+scheduling and stop decisions. Diagnostics distinguish the observed stage, the
+last independently verified checkpoint (worktree preparation), Pi's process
+outcome, and the outcome of matching an implementation PR on GitHub. A zero
+exit does not verify a check, code changes, or a PR. Worker reports and local
+check output are not checkpoint evidence. A missing child wait result is
+`unobserved`, not proof of a crash or a timeout.
+
+The per-attempt `initial-diagnostic-*.json` receipts keep the exit-time PR
+observation separate from the latest verified reconciliation observation.
+Reconciliation can discover a PR later without changing the recorded process
+outcome. New stopped/waiting statuses include only the bounded diagnostic
+codes; they never copy local logs, paths, or worker output. Previously sent
+blocked notices are not reissued to add diagnostics. The Bash controller and
+older journal records do not provide this evidence.
+
 ## Verified normal-session completion
 
 Go can recognize that an issue with a stopped IDD initial attempt was completed
