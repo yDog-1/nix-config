@@ -1,6 +1,6 @@
 # Managed Pi resource assessment (#137)
 
-**#137 assessment outcome:** keep all three candidates disabled. The shipped lists are still empty. #161 adds one implementation-only opt-in for a local pstack adaptation (below); the launcher still rejects other nonempty lists before dispatch. #162 keeps rate waiting unsupported. Investigation remains `status-only`. Neither standalone IDD nor ordinary Pi settings are changed.
+**#137 assessment outcome:** keep all three candidates disabled. The shipped lists are still empty. #161 adds one implementation-only opt-in for a local pstack adaptation (below); the launcher still rejects other nonempty lists before dispatch. #162 and #167 keep rate waiting unsupported. Investigation remains `status-only`. Neither standalone IDD nor ordinary Pi settings are changed.
 
 The [owner-approved scope of #137](https://github.com/yDog-1/nix-config/issues/137) is limited to assessment and fail-closed safeguards. [PR #144](https://github.com/yDog-1/nix-config/pull/144) delivered that work with `Refs #137`. It did not close the issue or enable an integration.
 
@@ -28,7 +28,7 @@ These are the immutable upstream revisions examined for this decision, not runti
 
 - **pstack:** #161 adapts only the root prompt hook. Native pstack and its child runner remain unsupported: inherited credentials, detached processes, user/project overrides and model fallback cannot be contained by the existing managed worker permission model. Review remains unmodified.
 - **pi-web-access:** Restrict the package to a generation-pinned, read-only destination and operation policy, with no ambient sign-in or provider fallbacks. Use synthetic responses to verify permitted reads and denial of unapproved operations and destinations. Keep the separate investigation command unchanged.
-- **pi-limits-wait:** A narrowly scoped follow-up can focus on resuming the existing model after a rate limit. Pin a finite retry and wall-clock budget, honor backoff, and disallow provider/model fallback. Simulate rate limits, expired auth and interruption; verify no duplicate turn and no alternate dispatch.
+- **pi-limits-wait:** Reuse upstream's same-model wait, not a second retry loop. Any opt-in must isolate settings and provider identity, honor provider backoff, and prevent replay on uncertain failures or managed worker exit. See the #167 assessment below.
 
 ## #161: inline routing trial and rollout
 
@@ -50,7 +50,14 @@ The managed launcher rejects any rate-wait selection at evaluation. Its only acc
 
 The offline `idd-rate-wait` check puts fallback settings and discovery fixtures in disposable home and project paths. With stock retries disabled **in the fixture only**, synthetic `429` and revoked-auth `401` terminate after one dispatch to the selected provider/model, even with alternatives available. A separate control enables one stock Pi agent retry: it receives `Retry-After: 120` but issues a second request within the 10-second test deadline. Interrupting a stock backoff produces no second request. The Home Manager integration check separately rejects activation, fallback settings and an unapproved store-backed extension path, and still verifies the approved pstack selection. These checks do not test an enabled rate waiter or make live provider calls.
 
-Do not opt in or install the candidate. A future integration needs separately approved and verified generation-bound policy: an exact approved provider/model, fallback disabled with no ambient overrides, one retry layer with finite attempt and elapsed budgets, and reliable evidence of an HTTP rejection before any model output or tool effects. It must stop on unknown/started streams, revoked auth, interruption or budget exhaustion rather than substitute or replay a turn. [#150](https://github.com/yDog-1/nix-config/issues/150) remains open; this disabled result is not feature completion.
+## #167: as-is integration blocked by uncertain replay
+
+The [pinned v0.6.29 README](https://github.com/gee666/pi-limits-wait/blob/v0.6.29/README.md#optional-fallback-models) confirms that an empty fallback list **does** wait and retry the current model. The npm tarball matched the SHA-512 above. The absence of an internal rate-limit retry count is not the blocker; IDD already has an outer worker deadline. No replacement waiter is needed.
+
+- **Inside the worker:** Even with `fallback-models: []` and `prefer-the-same-model: false`, the pinned `src/stream.ts` retries after a transport failure if no substantive output event has reached the caller. `src/retry-errors.ts` treats body timeouts and connection resets as retryable even without evidence that the provider rejected the request. With waiting enabled and no fallback, that path waits and invokes the same model again. No output reaching Pi does not prove the provider did not process the request. `PI_LIMITS_WAIT_MAX_RETRY` only governs unclassified errors; the package exposes no setting to keep rate-limit waits while excluding these ambiguous transport retries. Even an immutable empty config and complete exclusion of ambient/project overrides would not close this gap.
+- **At worker exit:** [`runPi`](../packages/idd/go/internal/controller/pi_worker.go) uses GNU `timeout` with a kill grace period, and context cancellation kills the command process group. Removing `enabled` stops new dispatch, not a running worker, as documented in the [operator guide](issue-dev.md#実行を開始停止する). Context cancellation or an unconfirmed launch leaves the initial attempt unsettled. By contrast, an acknowledged worker that exits nonzero at the deadline can be recorded as `Exited` by [`runInitial`](../packages/idd/go/internal/controller/initial_worker.go); [`PlanInitial`](../packages/idd/go/internal/controller/initial_intake.go) can then admit another attempt if the issue remains eligible and has attempts left. The deadline bounds one worker, but does not make its exit terminal for the job or distinguish a stopped wait from an effect-bearing turn.
+
+Keep rate waiting disabled in all profiles. No opt-in profile or runtime dependency was added, so the checks exercise refusal and the existing worker/generation paths, not an enabled extension. Ordinary Pi settings and stop, permission, review and merge gates are unchanged. [#150](https://github.com/yDog-1/nix-config/issues/150) remains open; this is not verification of working rate waiting.
 
 ## Reservation diagnosis (#149)
 

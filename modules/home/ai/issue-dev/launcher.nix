@@ -27,7 +27,8 @@
     }) ''
     Managed Pi must keep pi-limits-wait 0.6.29 disabled with fallback-models = []
     and prefer-the-same-model = false. The package reads ambient fallback
-    settings and has no finite rate-limit retry and elapsed-time budget.
+    settings and cannot restrict waiting and retrying to confirmed rate-limit
+    rejections; it also retries uncertain transport failures.
   '';
     import ./managed-config.nix {inherit pi pstackExtension enablePstackRouting;};
   inherit (managedConfig) repos;
