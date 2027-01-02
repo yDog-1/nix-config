@@ -245,7 +245,8 @@ def signals($result):
       repairEvidence: ($evidence | del(.cancelledChecks)),
       repairNonPassingChecks: $evidence.cancelledChecks,
       repairFindingIDs: [$feedback[][0]] | unique,
-      repairReplyTargets: [$threads[].comments[] | select(implementation_reply) | .replyTo.id | select(text)] | unique,
+      repairReplies: [$threads[].comments[] | select(implementation_reply and (.replyTo.id | text))
+                      | {id, target: .replyTo.id}] | unique,
       repairOwnerComments: ($conversation | repair_owner_comments),
       ciInfraCandidate: (if (.isDraft | not) and $ci.failure then ($contexts | ci_infra_candidate) // null else null end),
       repair: (if .isDraft then

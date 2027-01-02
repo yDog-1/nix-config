@@ -125,11 +125,17 @@ def decide(job, pr, event, snap, owner, now, configured_timeout, raw=None):
     streak = 0
     recovered = False
     previous = None
-    for p in passes:
+    def timeline_row(p):
+        return {key: p[key] for key in ("index", "event", "attempt", "head")}
+
+    for offset, p in enumerate(passes):
         count, _, recorded_phase, recorded_head = events.get(p["event"], (0, None, None, None))
         admitted[p["event"]] += 1
         expected = count - counts[p["event"]] + admitted[p["event"]]
         if p["attempt"] != expected or p["head"] != recorded_head or expected < 1:
+            # An unmatched retry may make an earlier attempt of the same
+            # event fail this check. Display the entire unverified suffix.
+            timeline.extend(map(timeline_row, passes[offset:]))
             return stop("unknown-start", count=max(total, len(passes)))
         earned = progress(previous, p) - credited if previous is not None else set()
         if p["credited"] != sorted(earned):
@@ -150,7 +156,7 @@ def decide(job, pr, event, snap, owner, now, configured_timeout, raw=None):
                 timeline[-1]["progress"] = saved
             else:
                 timeline[-1]["progress"] = fallback
-        timeline.append({key: p[key] for key in ("index", "event", "attempt", "head")})
+        timeline.append(timeline_row(p))
         credited.update(earned)
         streak = 1 if earned else streak + 1
         previous = p

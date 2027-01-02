@@ -1164,6 +1164,16 @@ test_repair_fetch_failure_is_logged() {
   attempt_log=$(compgen -G "$(issue_job)/*-attempt-1.log")
   grep -Fq "couldn't find remote ref refs/heads/$TEST_HEAD_REF" "$attempt_log" ||
     fail "fetch diagnostic missing from attempt log; worker output: $output"
+  if [[ -n ${IDD_GO_EXECUTABLE:-} ]]; then
+    # Model a missing event write with the reservation and no-launch receipt intact.
+    rm -- "$journal"
+    detect_pr
+    count launcher 0
+    count pi 0
+    jq -se 'any(.[]; .body | contains("`unknown-start`") and contains("#1") and
+      contains("未起動 / `not-started`") and contains("`not-evaluated`"))' \
+      "$TEST_LOG/review-writes.jsonl" >/dev/null || fail 'the unmatched reservation disappeared from the stop notice'
+  fi
 }
 
 test_repair_handoff_checks_live_base() {
@@ -1625,6 +1635,21 @@ test_repair_completion_and_no_progress() {
     "$job"/repair-diagnostic-*.json >/dev/null || fail 'exit receipts missing or duplicated'
   jq -e '.Decision == "not-adopted" and .Attempt.progress.Credited == 0' \
     "$job"/repair-progress-stop-*.json >/dev/null || fail 'terminal progress decision not recorded'
+
+  # A new still-red HEAD keeps the same stop reason. Edit the existing
+  # comment so earlier results are no longer presented as matching HEAD.
+  advance_repair_head "$head2" 'Unrelated change after repair stop'
+  local moved
+  moved=$(jq -r '.headRefOid' "$ISSUE_DEV_CONFIG/pr-node.json")
+  TEST_RESULT_WRITE_FAILURE=rejected detect_pr
+  detect_pr
+  detect_pr
+  count launcher 3
+  count pi 3
+  jq -se --arg head "$moved" '[.[] | select(.body | contains("`no-progress`"))] as [$posted, $patched] |
+    ($posted.method == "POST" and $patched.method == "PATCH" and $posted.id == $patched.id) and
+    ($patched.body | contains($head) and contains("通知時HEADとは別（関連不明）"))' \
+    "$TEST_LOG/review-writes.jsonl" >/dev/null || fail 'the same stop on a new HEAD must patch its existing notice once'
 }
 
 test_repair_verified_ci_progress() {

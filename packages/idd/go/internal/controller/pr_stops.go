@@ -234,6 +234,7 @@ func (r *prReconciler) stop(task, signal, issue string) error {
 	file := filepath.Join(r.job, name)
 	adopt := filepath.Join(r.job, "repair-stop-adopt")
 	start := filepath.Join(r.job, task+"-start")
+	refresh := false
 	f, err := prRead(file)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -285,8 +286,13 @@ func (r *prReconciler) stop(task, signal, issue string) error {
 				return err
 			}
 		}
-		if same && old.delivery == "sent" && !prExists(start) && (task == "repair" || current.value() == old.value()) {
-			return nil
+		if same && old.delivery == "sent" && !prExists(start) {
+			// Refresh the no-progress timeline against the new HEAD. Do not
+			// refresh legacy retry notices: their timestamp gates owner retries.
+			refresh = task == "repair" && current.reason == "no-progress" && current.head != old.head
+			if !refresh && (task == "repair" || current.value() == old.value()) {
+				return nil
+			}
 		}
 	}
 	if current == nil {
@@ -319,10 +325,16 @@ func (r *prReconciler) stop(task, signal, issue string) error {
 		}
 		legacy = "<!-- issue-dev:pr-stop:" + key + " -->"
 	}
-	if err = prWrite(r.lock, name, current.value()+" pending"); err != nil {
-		return err
+	mode := "existing"
+	if !refresh {
+		mode = "create"
+		if err = prWrite(r.lock, name, current.value()+" pending"); err != nil {
+			return err
+		}
 	}
-	if err = r.publish(task, body+"\n\n"+marker, legacy, "create"); err != nil {
+	// On a failed refresh leave the old sent receipt intact so the next
+	// reconciliation retries the edit, never a new comment.
+	if err = r.publish(task, body+"\n\n"+marker, legacy, mode); err != nil {
 		return err
 	}
 	if err = prWrite(r.lock, name, current.value()+" sent"); err != nil {

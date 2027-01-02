@@ -45,6 +45,27 @@ func TestRepairOutcomeRequiresMatchingTargetAndStart(t *testing.T) {
 	}
 }
 
+func TestRepairOutcomeIgnoresExistingReplyToEditedFinding(t *testing.T) {
+	start, result := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	before := repairObservation{Number: 87, RepositoryID: "R_fixture", PRID: "PR_fixture", IssueID: "I_fixture",
+		workerPRSnapshot: workerPRSnapshot{Trusted: true, State: "OPEN", Head: start, HeadRef: "issue-dev/issue-42", Base: "main", Issue: 42},
+		// Editing a finding after a reply makes it outstanding again.
+		RepairFindingIDs: []string{"finding"}, RepairReplies: []repairReply{{ID: "old", Target: "finding"}}}
+	after := before
+	after.Head = result // an unrelated change, with no new reply to the finding
+	after.RepairReplies = []repairReply{{ID: "old", Target: "finding"}, {ID: "new-unrelated", Target: "other"}}
+	d := repairDiagnostic{Attempt: repairAttempt{Head: start}, Target: before.target(87, 42)}
+	d.observeOutcome(87, 42, before, after)
+	if d.ResultHead != result || d.ReviewReplies != 0 {
+		t.Fatalf("old reply was attributed to this attempt: %+v", d)
+	}
+	after.RepairReplies = append(after.RepairReplies, repairReply{ID: "new", Target: "finding"})
+	d.observeOutcome(87, 42, before, after)
+	if d.ReviewReplies != 1 {
+		t.Fatalf("new reply did not count: %+v", d)
+	}
+}
+
 func TestRepairTimelineKeepsFaultsAndMismatchesSeparate(t *testing.T) {
 	dir, err := statedir.TryLock(t.TempDir(), "reconcile.lock")
 	if err != nil {

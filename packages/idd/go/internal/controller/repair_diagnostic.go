@@ -36,12 +36,15 @@ type repairDiagnostic struct {
 	ReviewReplies            int
 }
 
+type repairReply struct{ ID, Target string }
+
 type repairObservation struct {
 	workerPRSnapshot
-	Number                               github.Number
-	RepositoryID, PRID, IssueID          string
-	RepairFindingIDs, RepairReplyTargets []string
-	RepairEvidence                       *struct{ FailedChecks, PassedChecks []string }
+	Number                      github.Number
+	RepositoryID, PRID, IssueID string
+	RepairFindingIDs            []string
+	RepairReplies               []repairReply
+	RepairEvidence              *struct{ FailedChecks, PassedChecks []string }
 }
 
 var repairNodeID = regexp.MustCompile(`^[A-Za-z0-9_=-]{1,128}$`)
@@ -97,9 +100,19 @@ func (d *repairDiagnostic) observeOutcome(number, issue github.Number, before, a
 	d.Outcome = "same-pr-head"
 	if d.ResultHead != d.Attempt.Head {
 		d.Outcome = "updated-pr-head"
-		// A tagged reply to an outstanding finding is a reported repair, not
-		// independent confirmation that the finding is fixed.
-		d.ReviewReplies = intersectionCount(before.RepairFindingIDs, after.RepairReplyTargets)
+		// A newly observed tagged reply to an outstanding finding is a
+		// reported repair, not independent confirmation of a fix.
+		seen := make(map[string]bool, len(before.RepairReplies))
+		for _, reply := range before.RepairReplies {
+			seen[reply.ID] = true
+		}
+		var targets []string
+		for _, reply := range after.RepairReplies {
+			if reply.ID != "" && !seen[reply.ID] {
+				targets = append(targets, reply.Target)
+			}
+		}
+		d.ReviewReplies = intersectionCount(before.RepairFindingIDs, targets)
 	}
 	d.Recovered, d.NewFailures = -1, -1
 	if before.RepairEvidence != nil && after.RepairEvidence != nil {

@@ -308,6 +308,22 @@ class RepairSafety(unittest.TestCase):
         self.assertEqual(self.decide("1" * 64)["reason"], "unknown-start")
         self.assertEqual(self.decide("2" * 64, owner=1)["reason"], "unknown-start")
 
+    def test_unknown_start_timeline_includes_reservation_without_event(self):
+        event, next_signal = (n * 64 for n in "12")
+        snap = self.snapshot()
+        self.spend_cli(event, snap)
+        self.event(event, f"1 started exited {self.head}\n")
+        self.reserve_cli(self.decide_cli(event, snapshot=snap))
+        before = self.receipts()
+        result = self.decide_cli(next_signal, snapshot=snap)
+        self.assertEqual(result["reason"], "unknown-start")
+        self.assertEqual(result["count"], 2)
+        self.assertEqual(result["timeline"], [
+            {"index": 1, "event": event, "attempt": 1, "head": self.head},
+            {"index": 2, "event": event, "attempt": 2, "head": self.head},
+        ])
+        self.assertEqual(self.receipts(), before)
+
     def test_interruption_after_event_write(self):
         self.record(self.decide("1" * 64), "started prepare")
         self.assertEqual(self.decide("1" * 64)["reason"], "unknown-start")
