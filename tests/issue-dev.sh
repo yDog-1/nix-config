@@ -1370,15 +1370,69 @@ test_review_result_retry_skips_stale_result() {
   count review-writes 1
 }
 
+test_ordinary_review_ignores_identified_rehearsal_failure() {
+  [[ -n ${IDD_GO_EXECUTABLE:-} ]] || return 0
+  pr_candidate_fixture ordinary-review-ci
+  local policy="$ISSUE_DEV_STATE/review-check-policy/$TEST_REPO.tsv"
+  mkdir -p -- "${policy%/*}"
+  printf 'required\tW_ci\tpull_request\t%s\n' build jvm-core ssh-e2e android-ssh > "$policy"
+  printf 'supplemental\tW_rehearsal\tpush\t%s\n' 'Rehearsal JVM Core' 'Rehearsal Android' report >> "$policy"
+  update_pr_node '
+    .createdAt = "2026-01-01T00:00:00Z" | {id,number,headRefOid,repository,headRefName} as $pr
+    | def job($workflow; $event; $name; $result):
+        {__typename:"CheckRun",id:($workflow + $name),name:$name,status:"COMPLETED",conclusion:$result,checkSuite:{
+          app:{id:"A_actions",databaseId:15368,slug:"github-actions"},repository:$pr.repository,
+          commit:{oid:$pr.headRefOid},branch:{name:$pr.headRefName},
+          workflowRun:{id:("run-" + $workflow),runAttempt:1,createdAt:"2026-01-01T00:01:00Z",event:$event,workflow:{id:$workflow}},
+          matchingPullRequests:{totalCount:1,pageInfo:{hasNextPage:false},nodes:[$pr]}}};
+    .commits.nodes[0].commit.statusCheckRollup |= (.state="SUCCESS" | .contexts |= (
+      .nodes = ["build","jvm-core","ssh-e2e","android-ssh" | job("W_ci";"pull_request";.;"SUCCESS")]
+      | .totalCount = (.nodes | length)))
+    | . as $green
+    | .mergeStateStatus="BLOCKED"
+    | .comments.nodes += [{id:"rereview",body:"/agent re-review",createdAt:"2026-01-02T00:00:00Z",lastEditedAt:null,
+                         isMinimized:false,author:{__typename:"User",login:"yDog-1"}}]
+    | .commits.nodes[0].commit.statusCheckRollup |= (.state="FAILURE" | .contexts |= (
+      .nodes += ["Rehearsal JVM Core","Rehearsal Android","report" | job("W_rehearsal";"push";.;"FAILURE")]
+      | .totalCount = (.nodes | length)))
+    | {green:$green,mixed:.}'
+  cp "$ISSUE_DEV_CONFIG/pr-node.json" "$TEST_LOG/rollups.json"
+  jq '.green' "$TEST_LOG/rollups.json" > "$ISSUE_DEV_CONFIG/pr-node.json"
+  TEST_REVIEW_RESULT="REVIEW-RESULT $head1 WITHHELD device" detect_pr
+  count pi 1
+  assert_pi_worktree 0 "pr-$TEST_PR" "$head1"
+
+  jq '.mixed' "$TEST_LOG/rollups.json" > "$ISSUE_DEV_CONFIG/pr-node.json"
+  : > "$ISSUE_DEV_STATE/merge-enabled"
+  TEST_REVIEW_RESULT="REVIEW-RESULT $head1 NO-FINDINGS"$'\n'"MERGE $head1" detect_pr
+  detect_pr
+  count hc 2
+  count pi 2
+  assert_pi_worktree 1 "pr-$TEST_PR" "$head1"
+  count merged 0
+  local -a reservations=("$(issue_job)/repair-pass-$TEST_PR-"*.json)
+  [[ ! -e ${reservations[0]} ]] || fail 'rehearsal consumed repair budget'
+
+  # A real required failure on the same HEAD still admits source repair.
+  update_pr_node '.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[0].conclusion = "FAILURE"'
+  detect_pr
+  count pi 3
+  assert_pi_worktree 2 "issue-$TEST_ISSUE" "$head1"
+}
+
 test_evidence_review_retries_confirmed_prelaunch_failure() {
   [[ -n ${IDD_GO_EXECUTABLE:-} ]] || return 0 # Evidence review is Go-only.
   pr_candidate_fixture evidence-review-prelaunch-retry
   set_ci SUCCESS
-  update_pr_node '.reviewDecision = "APPROVED" | {number,headRefOid,repository} as $pr |
-    .commits.nodes[0].commit.statusCheckRollup.contexts.nodes[0] |= (.name = "build" | .checkSuite = {
-      app:{databaseId:15368,slug:"github-actions"},workflowRun:{event:"pull_request",workflow:{id:"W_ci"}},
-      matchingPullRequests:{pageInfo:{hasNextPage:false},nodes:[$pr]}
-    })'
+  update_pr_node '.reviewDecision = "APPROVED" | .createdAt = "2026-01-01T00:00:00Z"
+    | {id,number,headRefOid,headRefName,repository} as $pr
+    | .commits.nodes[0].commit.statusCheckRollup.contexts |= (.totalCount = 1 | .nodes[0] |= (
+      .id = "CR_build" | .name = "build" | .checkSuite = {
+        app:{databaseId:15368,slug:"github-actions"},repository:$pr.repository,
+        branch:{name:$pr.headRefName},commit:{oid:$pr.headRefOid},
+        workflowRun:{id:"WR_ci",runAttempt:1,createdAt:"2026-01-01T00:01:00Z",event:"pull_request",workflow:{id:"W_ci"}},
+        matchingPullRequests:{totalCount:1,pageInfo:{hasNextPage:false},nodes:[$pr]}
+      }))'
   local policy="$ISSUE_DEV_STATE/review-check-policy/$TEST_REPO.tsv"
   mkdir -p -- "${policy%/*}"
   printf 'required\tW_ci\tpull_request\tbuild\n' > "$policy"
@@ -2386,7 +2440,7 @@ for test in test_live_issue_status test_live_review_status test_live_start_retri
   test_repair_fetch_failure_is_logged test_repair_handoff_checks_live_base test_pr_discovery_rejects_invalid_nodes \
   test_review_result_without_findings test_review_result_withheld \
   test_review_result_retries_without_pi test_review_result_retry_skips_stale_result \
-  test_evidence_review_retries_confirmed_prelaunch_failure test_review_result_skips_failed_or_unknown test_review_result_revalidates_target \
+  test_ordinary_review_ignores_identified_rehearsal_failure test_evidence_review_retries_confirmed_prelaunch_failure test_review_result_skips_failed_or_unknown test_review_result_revalidates_target \
   test_merge_disabled test_revision_race test_dirty_completion test_merge_final_nonempty_line \
   test_merge_reconciles_without_pi test_pause_during_merge test_outstanding_repair_blocks_merge \
   test_reap_unseen_merge test_repair_same_account_closure_no_progress test_repair_completion_and_no_progress test_repair_cancellation_during_outcome_lookup test_repair_verified_ci_progress test_repair_queued_worker_replay test_repair_blocked_head_rerun_is_not_progress test_repair_hosted_runner_cancellation \

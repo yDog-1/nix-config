@@ -19,6 +19,7 @@ fragment IssueDevPullRequest on PullRequest {
   isDraft
   headRefOid
   headRefName
+  createdAt
   baseRefName
   baseRefOid
   headRepository {
@@ -60,30 +61,48 @@ fragment IssueDevPullRequest on PullRequest {
         statusCheckRollup {
           state
           contexts(first: 100) {
+            totalCount
             pageInfo {
               hasNextPage
             }
             nodes {
               __typename
               ... on CheckRun {
+                id
                 name
                 detailsUrl
                 resourcePath
                 checkSuite {
+                  branch {
+                    name
+                  }
+                  commit {
+                    oid
+                  }
+                  repository {
+                    id
+                    nameWithOwner
+                  }
                   workflowRun {
+                    id
+                    runAttempt
+                    createdAt
                     event
                     workflow {
                       id
                     }
                   }
                   matchingPullRequests(first: 2) {
+                    totalCount
                     pageInfo {
                       hasNextPage
                     }
                     nodes {
+                      id
                       number
                       headRefOid
                       repository {
+                        id
                         nameWithOwner
                       }
                     }

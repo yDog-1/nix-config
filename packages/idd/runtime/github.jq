@@ -187,6 +187,73 @@ def review_check($result):
        and $prs.nodes[0].number == $result.number and $prs.nodes[0].headRefOid == $result.head
        and ($prs.nodes[0].repository.nameWithOwner | if type == "string" then same_repo else false end))};
 
+def check_key: [.workflow, .mode, .job];
+def rule_key: [.Workflow, .Mode, .Job];
+def required_evidence_id: (["RequiredActionsJob"] + .key) | tojson;
+
+def classify_check($result; $rules):
+  . as $context | review_check($result) as $row
+  | .checkSuite as $suite | $suite.workflowRun as $run
+  | ($rules[($row | check_key | tojson)] // null) as $class
+  | {key: ($row | check_key), outcome: $row.outcome, class: $class, id: .id,
+     run: [$run.id, $run.runAttempt], context: $context,
+     problem: (if $row.workflow == null then "unknown-provider"
+       elif $class == null then "unclassified-check"
+       elif ((try ((.id | text) and ($run.id | text) and ($run.runAttempt | count and . > 0)
+           and ($run.createdAt | timestamp) and ($result.repositoryId | text)
+           and $suite.repository.id == $result.repositoryId
+           and ($suite.repository.nameWithOwner | if type == "string" then same_repo else false end)
+           and $suite.commit.oid == $result.head) catch false) | not) then "run-association-unverified"
+       elif $row.mode == "pull_request" and ((try ($row.prMatched
+           and $suite.branch.name == $result.headRef and ($result.createdAt | timestamp)
+           and $run.createdAt >= $result.createdAt and ($result.prId | text)
+           and $suite.matchingPullRequests.totalCount == 1
+           and $suite.matchingPullRequests.nodes[0].id == $result.prId
+           and $suite.matchingPullRequests.nodes[0].repository.id == $result.repositoryId) catch false) | not)
+         then "pr-association-unverified"
+       else null end)};
+
+def unambiguous_run:
+  group_by(.key[:2]) | all(.[]; (unique_by(.run) | length) == 1);
+
+def ordinary_ci($result; $rollup; $contexts; $legacy):
+  if $checkPolicy.Rules == null then
+    {ci: $legacy, contexts: $contexts, evidence: ($contexts | check_evidence),
+     report: {blockers: [$checkPolicy.Reason], release: "unavailable"}}
+  elif ($rollup.contexts | .pageInfo.hasNextPage != false or .totalCount != ($contexts | length)
+      or (.nodes | type != "array" or length > 100 or any(.[]; type != "object"))) then
+    {ci: {success: false, failure: false}, contexts: [], evidence: ([] | check_evidence),
+     report: {blockers: ["inventory-incomplete"], release: "unavailable"}}
+  else
+    ($checkPolicy.Rules | map({key: (rule_key | tojson), value: .Class}) | from_entries) as $rules
+    | [$contexts[] | classify_check($result; $rules)] as $rows
+    | ($rows | group_by(.key)) as $groups
+    | ($groups | map(select(length == 1 and .[0].problem == null) | .[0])) as $identified
+    | ([$identified[] | select(.class == "required")]) as $required
+    | ([$identified[] | select(.class == "release")]) as $release
+    | ([$checkPolicy.Rules[] | select(.Class == "required") | rule_key] - [$required[].key]) as $missing
+    | ([$checkPolicy.Rules[] | select(.Class == "release") | rule_key]) as $expected_release
+    | ([ $rows[].problem | select(. != null) ]
+       + [select(any($groups[]; length != 1) or ($rows | map(.id) | map(select(. != null)) | length != (unique | length))) | "duplicate-check"]
+       + [select($required | unambiguous_run | not) | "ambiguous-required-run"]
+       + [select($missing != []) | "required-check-missing"]
+       + [select($rollup.state != "SUCCESS" and all($rows[]; .outcome == "success" or .outcome == "neutral"))
+          | "rollup-disagreement"] | unique) as $unverified
+    | ($rows | map(select(.problem != null or .class == "required") | .context)) as $eligible
+    | {ci: {success: ($unverified == [] and all($required[]; .outcome == "success")),
+            failure: (any($eligible[]; check == "failure") and all($eligible[]; check != "pending"))},
+       contexts: $eligible,
+       # Do not credit a legacy display-name match as exact workflow/job progress.
+       evidence: {failedChecks: [select($unverified == []) | $required[] | select(.context.conclusion == "FAILURE") | required_evidence_id] | sort,
+                  passedChecks: [select($unverified == []) | $required[] | select(.outcome == "success") | required_evidence_id] | sort,
+                  cancelledChecks: [select($unverified == []) | $required[] | select(.context.conclusion == "CANCELLED") | required_evidence_id] | sort},
+       report: {blockers: ($unverified + [$required[] | select(.outcome != "success") | "required-check-\(.outcome)"] | unique),
+                release: (if $expected_release == [] then "not-configured"
+                  elif ($expected_release - [$release[] | select(.outcome == "success") | .key]) == []
+                    and ($release | unambiguous_run) then "passing" else "not-passing" end),
+                supplemental: ([$rows[] | select(.class == "supplemental" and .problem == null) | .outcome] | unique)}}
+  end;
+
 def comment_fields:
   require((.id | text) and (.createdAt | text) and (.body | type == "string")
     and (.isMinimized | bool) and has("lastEditedAt"));
@@ -221,8 +288,17 @@ def signals($result):
     has("reviewDecision") and (.reviewDecision | oneof([null, "APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED"])))
   | (.commits.nodes | require(type == "array" and length == 1) | .[0].commit
     | require(.oid == $result.head and (.committedDate | text) and has("statusCheckRollup"))) as $commit
-  | ($commit.statusCheckRollup | if . == null then [] else .contexts | nodes end) as $contexts
-  | ($commit.statusCheckRollup | ci($contexts)) as $ci
+  | $commit.statusCheckRollup as $rollup
+  | ($rollup | if . == null then []
+      elif $checkPolicy.Rules == null then .contexts | . as $conn | nodes
+        | require(($conn | has("totalCount") | not) or length == $conn.totalCount)
+      else .contexts.nodes | if type == "array" and all(.[]; type == "object") then . else [] end
+      end) as $contexts
+  | (if $checkPolicy.Rules != null and ($rollup.contexts.pageInfo.hasNextPage != false
+        or $rollup.contexts.totalCount != ($contexts | length)) then {success: false, failure: false}
+      else ($rollup | ci($contexts)) end) as $legacy
+  | ordinary_ci($result; $rollup; $contexts; $legacy) as $ordinary
+  | $ordinary.ci as $ci
   | (.mergeable == "CONFLICTING" or (.mergeStateStatus | oneof(["DIRTY", "BEHIND"]))) as $needs_base
   | (.comments | nodes | map(comment_fields)) as $conversation
   | ($conversation | map(visible_owner_comment)) as $top
@@ -239,8 +315,8 @@ def signals($result):
   | [$threads[].comments[] | select(implementation_reply) | stamp] as $replies
   # Own tagged thread resolution changes the merge gate, not the review event.
   | [$threads[] | select(.isResolved and (.comments[0].body // "" | contains("<!-- issue-dev:review -->") | not)) | .id] as $resolved
-  | ($contexts | check_evidence) as $evidence
-  | $result + {
+  | $ordinary.evidence as $evidence
+  | ($result | del(.createdAt)) + (if $checkPolicy != null then {ordinaryCI: $ordinary.report} else {} end) + {
       reviewChecks: [$contexts[] | review_check($result)],
       repairEvidence: ($evidence | del(.cancelledChecks)),
       repairNonPassingChecks: $evidence.cancelledChecks,
@@ -248,7 +324,7 @@ def signals($result):
       repairReplies: [$threads[].comments[] | select(implementation_reply and (.replyTo.id | text))
                       | {id, target: .replyTo.id}] | unique,
       repairOwnerComments: ($conversation | repair_owner_comments),
-      ciInfraCandidate: (if (.isDraft | not) and $ci.failure then ($contexts | ci_infra_candidate) // null else null end),
+      ciInfraCandidate: (if (.isDraft | not) and $ci.failure then ($ordinary.contexts | ci_infra_candidate) // null else null end),
       repair: (if .isDraft then
                  if ($fix | length) > 0 then [$result.head, ($fix | unique)] else null end
                elif ($feedback + $fix | length) > 0 or $ci.failure or $needs_base then
@@ -258,7 +334,8 @@ def signals($result):
                   and (.mergeStateStatus | oneof(["DIRTY", "BEHIND", "UNKNOWN"]) | not)
                then [$result.head, $result.baseOid, $result.linkedIssue, ($rereview + $replies | unique),
                      ($resolved | sort), .reviewDecision == "APPROVED"] else null end),
-      mergeReady: ((.isDraft | not) and $ci.success and .mergeable == "MERGEABLE"
+      # The narrower gate never waives the legacy merge gate or GitHub protection.
+      mergeReady: ((.isDraft | not) and $legacy.success and $ci.success and .mergeable == "MERGEABLE"
         and .mergeStateStatus == "CLEAN" and $result.issueState == "OPEN"
         and $result.prBaseOid == $result.baseOid
         and ($fix | length) == 0 and all($threads[]; .isResolved)
@@ -281,7 +358,7 @@ def pr:
      head: .headRefOid, base: .baseRefName, headRef: .headRefName,
      prBaseOid: .baseRefOid, baseOid: (if .baseRefName == $default.name then $default.target.oid else null end),
      state: .state, draft: .isDraft, repair: null, review: null, mergeReady: false} as $result
-  | if $result.trusted and .state == "OPEN" then signals($result) else $result end;
+  | if $result.trusted and .state == "OPEN" then signals($result + {createdAt: .createdAt}) else $result end;
 
 require(length == 1) | .[0]
 | if $kind == "pr-candidate" then

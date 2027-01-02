@@ -38,7 +38,7 @@ func (gh *GitHub) parentGrant(ctx context.Context, parent Ref) (github.ParentGra
 	defer cancel()
 	number := github.Number(parent.Number).String()
 	normalized, err := command.Capture(ctx, bytes.NewReader(envelope), "jq", "-ces", "--arg", "kind", "autopilot-parent", "--arg", "repo", repo,
-		"--arg", "number", number, "--arg", "head", "issue-dev/issue-"+number, "-f", filepath.Join(gh.runtime, "github.jq"))
+		"--arg", "number", number, "--arg", "head", "issue-dev/issue-"+number, "--argjson", "checkPolicy", "null", "-f", filepath.Join(gh.runtime, "github.jq"))
 	if err != nil || json.Unmarshal([]byte(normalized), &grant) != nil || grant.ID != parent.ID || grant.Children == nil {
 		return github.ParentGrant{}, unavailable
 	}

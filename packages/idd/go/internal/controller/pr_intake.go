@@ -22,13 +22,14 @@ type PRPlan struct {
 }
 
 type prIntakeSnapshot struct {
-	Number                       github.Number   `json:"number"`
-	Issue                        github.Number   `json:"issue"`
-	LinkedIssue                  github.Number   `json:"linkedIssue"`
-	Draft                        *bool           `json:"draft"`
-	ReviewChecks                 []evidenceCheck `json:"reviewChecks"`
-	Trusted                      bool            `json:"trusted"`
-	State                        string          `json:"state"`
+	Number                       github.Number       `json:"number"`
+	Issue                        github.Number       `json:"issue"`
+	LinkedIssue                  github.Number       `json:"linkedIssue"`
+	Draft                        *bool               `json:"draft"`
+	ReviewChecks                 []evidenceCheck     `json:"reviewChecks"`
+	OrdinaryCI                   *ordinaryCheckState `json:"ordinaryCI"`
+	Trusted                      bool                `json:"trusted"`
+	State                        string              `json:"state"`
 	Head, HeadRef, Base, BaseOid string
 	Repair, Review               *string
 	MergeReady                   bool `json:"mergeReady"`
