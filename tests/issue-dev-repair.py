@@ -182,6 +182,25 @@ class RepairSafety(unittest.TestCase):
         self.assertEqual(receipt["evidence"], {"failedChecks": [], "passedChecks": ["app:Y"]})
         self.assertEqual(self.decide_cli("7" * 64, snapshot=self.snapshot(head=d))["reason"], "admit")
 
+    def test_diagnostics_distinguish_same_head_rerun_and_different_target(self):
+        target = {"repositoryId": "R_fixture", "prId": "PR_fixture", "issueId": "I_fixture"}
+        red = {**self.snapshot(failed=["fixture-secret-check"]), **target}
+        green = {**self.snapshot(passed=["fixture-secret-check"]), **target}
+        self.spend_cli("1" * 64, red)
+        second = self.spend_cli("2" * 64, green)
+        self.assertEqual(second["credited"], [])
+        self.assertEqual(second["priorProgress"], {
+            "head": self.head, "reason": "same-head", "decision": "not-adopted",
+            "recovered": 1, "credited": 0, "target": second["target"],
+        })
+        third = self.spend_cli("3" * 64, red)
+        self.assertEqual(third["priorProgress"]["reason"], "no-check-recovery")
+        foreign = {**green, "head": "b" * 40, "prId": "PR_other"}
+        stop = self.decide_cli("4" * 64, snapshot=foreign)
+        self.assertEqual(stop["reason"], "no-progress")
+        self.assertEqual(stop["timeline"][-1]["progress"]["target"], "")
+        self.assertNotIn("fixture-secret-check", json.dumps(stop))
+
     def test_cli_cancelled_checks_mask_reruns_but_are_not_failure_proof(self):
         cancelled = "app:cancelled"
         cancelled_snapshot = {**self.snapshot(failed=["app:X"]), "repairNonPassingChecks": [cancelled]}
@@ -288,6 +307,22 @@ class RepairSafety(unittest.TestCase):
         self.record(self.decide("1" * 64), None)
         self.assertEqual(self.decide("1" * 64)["reason"], "unknown-start")
         self.assertEqual(self.decide("2" * 64, owner=1)["reason"], "unknown-start")
+
+    def test_unknown_start_timeline_includes_reservation_without_event(self):
+        event, next_signal = (n * 64 for n in "12")
+        snap = self.snapshot()
+        self.spend_cli(event, snap)
+        self.event(event, f"1 started exited {self.head}\n")
+        self.reserve_cli(self.decide_cli(event, snapshot=snap))
+        before = self.receipts()
+        result = self.decide_cli(next_signal, snapshot=snap)
+        self.assertEqual(result["reason"], "unknown-start")
+        self.assertEqual(result["count"], 2)
+        self.assertEqual(result["timeline"], [
+            {"index": 1, "event": event, "attempt": 1, "head": self.head},
+            {"index": 2, "event": event, "attempt": 2, "head": self.head},
+        ])
+        self.assertEqual(self.receipts(), before)
 
     def test_interruption_after_event_write(self):
         self.record(self.decide("1" * 64), "started prepare")

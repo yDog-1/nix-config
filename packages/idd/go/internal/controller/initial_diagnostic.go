@@ -4,37 +4,10 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"idd/internal/journal"
 )
-
-type initialProcess string
-
-const (
-	processUnknown    initialProcess = "unobserved"
-	processNotStarted initialProcess = "not-started"
-	processZero       initialProcess = "exited-zero"
-	processNonzero    initialProcess = "exited-nonzero"
-	processSignaled   initialProcess = "externally-terminated"
-)
-
-func parseInitialProcess(line string) initialProcess {
-	if line == "signaled\n" {
-		return processSignaled
-	}
-	if raw, ok := strings.CutPrefix(line, "exited "); ok {
-		value := strings.TrimSuffix(raw, "\n")
-		if code, err := strconv.ParseUint(value, 10, 8); err == nil && line == fmt.Sprintf("exited %d\n", code) {
-			if code == 0 {
-				return processZero
-			}
-			return processNonzero
-		}
-	}
-	return processUnknown
-}
 
 type initialPR string
 
@@ -74,7 +47,7 @@ type initialDiagnostic struct {
 	Retry        journal.RetryKind `json:"retry"`
 	Stage        string            `json:"observed_stage"`
 	Checkpoint   string            `json:"verified_checkpoint"`
-	Process      initialProcess    `json:"process"`
+	Process      workerProcess     `json:"process"`
 	PRAtExit     initialPR         `json:"pr_at_exit"`
 	ReconciledPR initialPR         `json:"reconciled_pr,omitempty"`
 }

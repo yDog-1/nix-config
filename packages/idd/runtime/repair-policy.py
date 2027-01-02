@@ -82,14 +82,42 @@ def journals(job, pr):
     return events, passes
 
 
-def decide(job, pr, event, snap, owner, now, configured_timeout):
+def diagnostic_target(snap):
+    ids = [snap.get(key) for key in ("repositoryId", "prId", "issueId")]
+    if all(isinstance(i, str) and re.fullmatch(r"[A-Za-z0-9_=-]{1,128}", i) for i in ids):
+        return hashlib.sha256(":".join(ids).encode("ascii")).hexdigest()
+    return ""
+
+
+def decision_evidence(previous, current, raw, earned, credited):
+    recovered = (set(previous["evidence"]["failedChecks"]) & set(raw["passedChecks"]))
+    if earned:
+        reason = "ci-recovered"
+    elif previous["head"] == current["head"] and recovered:
+        reason = "same-head"
+    elif not recovered:
+        reason = "no-check-recovery"
+    elif progress(previous, current) & credited:
+        reason = "already-credited"
+    else:
+        reason = "ineligible-check-evidence"
+    return {"head": current["head"], "reason": reason, "recovered": len(recovered), "credited": len(earned),
+            "decision": "adopted" if earned else "not-adopted"}
+
+
+def decide(job, pr, event, snap, owner, now, configured_timeout, raw=None):
     events, passes = journals(job, pr)
     total = sum(entry[0] for entry in events.values())
     legacy = total - len(passes) >= LEGACY_LIMIT
     head = snap["head"]
 
+    timeline = []
+
     def stop(reason, phase="dispatch", count=total):
-        return {"reason": reason, "phase": phase, "count": count}
+        result = {"reason": reason, "phase": phase, "count": count}
+        if raw is not None and timeline:
+            result["timeline"] = timeline
+        return result
 
     counts = Counter(p["event"] for p in passes)
     admitted = Counter()
@@ -97,11 +125,17 @@ def decide(job, pr, event, snap, owner, now, configured_timeout):
     streak = 0
     recovered = False
     previous = None
-    for p in passes:
+    def timeline_row(p):
+        return {key: p[key] for key in ("index", "event", "attempt", "head")}
+
+    for offset, p in enumerate(passes):
         count, _, recorded_phase, recorded_head = events.get(p["event"], (0, None, None, None))
         admitted[p["event"]] += 1
         expected = count - counts[p["event"]] + admitted[p["event"]]
         if p["attempt"] != expected or p["head"] != recorded_head or expected < 1:
+            # An unmatched retry may make an earlier attempt of the same
+            # event fail this check. Display the entire unverified suffix.
+            timeline.extend(map(timeline_row, passes[offset:]))
             return stop("unknown-start", count=max(total, len(passes)))
         earned = progress(previous, p) - credited if previous is not None else set()
         if p["credited"] != sorted(earned):
@@ -111,6 +145,18 @@ def decide(job, pr, event, snap, owner, now, configured_timeout):
                     or (expected == count and recorded_phase == "prepare-failed")):
                 raise ValueError("invalid legacy recovery record")
             recovered = True
+        if previous is not None:
+            # This decision compares two policy observations, not worker exits.
+            # Old reservations lack raw observations; don't invent those facts.
+            fallback = {"head": p["head"], "reason": "legacy-evidence", "decision": "unknown"}
+            saved = p.get("priorProgress")
+            if (isinstance(saved, dict) and saved.get("head") == p["head"]
+                    and saved.get("credited") == len(earned) and saved.get("target") == previous.get("target")
+                    and saved.get("target") == p.get("target")):
+                timeline[-1]["progress"] = saved
+            else:
+                timeline[-1]["progress"] = fallback
+        timeline.append(timeline_row(p))
         credited.update(earned)
         streak = 1 if earned else streak + 1
         previous = p
@@ -141,18 +187,27 @@ def decide(job, pr, event, snap, owner, now, configured_timeout):
         return {"reason": "idle"}
     current = evidence(snap["repairEvidence"])
     earned = progress(previous, {"head": head, "evidence": current}) - credited if previous is not None else set()
+    diagnostic = None
+    if previous is not None and raw is not None:
+        diagnostic = decision_evidence(previous, {"head": head, "evidence": current}, raw, earned, credited)
+        target = diagnostic_target(snap)
+        diagnostic["target"] = target if target == previous.get("target") else ""
     if streak >= NO_PROGRESS_LIMIT and not earned:
+        if diagnostic is not None:
+            timeline[-1]["progress"] = diagnostic
         return stop("no-progress")
     duration = re.fullmatch(r"([1-9][0-9]{0,8})([smhd]?)", configured_timeout)
     if duration is None:
         return stop("repair-timeout-invalid")
     seconds = int(duration[1]) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[duration[2]]
-    return {
-        "reason": "admit", "timeout": min(seconds, PASS_LIMIT, remaining),
-        "reservation": {"index": len(passes) + 1, "event": event, "attempt": count + 1, "head": head,
-                        "at": now, "evidence": current, "credited": sorted(earned),
-                        "ownerRetry": owner if legacy and not recovered else None},
-    }
+    reservation = {"index": len(passes) + 1, "event": event, "attempt": count + 1, "head": head,
+                   "at": now, "evidence": current, "credited": sorted(earned),
+                   "ownerRetry": owner if legacy and not recovered else None}
+    if raw is not None:
+        reservation["target"] = diagnostic_target(snap)
+    if diagnostic is not None:
+        reservation["priorProgress"] = diagnostic
+    return {"reason": "admit", "timeout": min(seconds, PASS_LIMIT, remaining), "reservation": reservation}
 
 
 def observation_path(job, pr):
@@ -269,7 +324,7 @@ def observe_and_decide(job, pr, event, snap, owner, timeout):
             staged.replace(path)
             sync_directory(job)
         snap = {**snap, "repairEvidence": eligible_evidence(state, head, current)}
-        return decide(job, pr, event, snap, owner, int(time.time()), timeout)
+        return decide(job, pr, event, snap, owner, int(time.time()), timeout, raw=current)
 
 
 def reserve(job, pr):
