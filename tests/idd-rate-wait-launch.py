@@ -3,8 +3,6 @@
 import json
 import os
 from pathlib import Path
-import select
-import signal
 import subprocess
 import sys
 import tempfile
@@ -69,18 +67,3 @@ export default function (pi) {
                      "loadedPaths": [], "warnings": []},
         "env": {"PI_LIMITS_WAIT_DEFAULT_WAITING": "true"},
     }, policy
-
-    with subprocess.Popen(["timeout", "--kill-after=20s", "60m", *argv, "fixture lifecycle hold"],
-                          env=env, cwd=project, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          start_new_session=True, bufsize=0) as proc:
-        try:
-            # The provider emits this when the synthetic turn is running.
-            ready, _, _ = select.select([proc.stderr], [], [], 15)
-            assert ready and proc.stderr.readline() == b"fixture reached provider\n"
-            os.killpg(proc.pid, signal.SIGTERM)
-            stdout, stderr = proc.communicate(timeout=10)
-            assert proc.returncode in (128 + signal.SIGTERM, -signal.SIGTERM) and not stdout, (stdout, stderr)
-        finally:
-            if proc.returncode is None:
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.communicate(timeout=10)

@@ -81,16 +81,7 @@ in {
         investigation = "status-only";
       };
     };
-    fixture = label: repos: legacy: profile: let
-      manifest = mkManifest (configFor repos profile);
-      snapshot = pkgs.runCommand "idd-fixture-config-${label}" {} ''
-        mkdir -p "$out/prompts"
-        printf '%s\n' ${pkgs.lib.escapeShellArgs repos} > "$out/repos"
-        printf 'immutable %s\n' ${label} > "$out/prompts/implement.md"
-        cp "$out/prompts/implement.md" "$out/prompts/review.md"
-        cp ${manifest} "$out/managed.json"
-      '';
-    in
+    fixtureRunner = legacy: snapshot:
       (pkgs.writeShellScriptBin "issue-dev" ''
         export ISSUE_DEV_LAUNCHER=${builtins.placeholder "out"}/bin/issue-dev
         export ISSUE_DEV_STATE="$XDG_STATE_HOME/issue-dev${pkgs.lib.optionalString (!legacy) "-managed"}"
@@ -101,7 +92,44 @@ in {
       '').overrideAttrs (old: {
         checkPhase = old.checkPhase + ''ln -s ${snapshot} "$out/config"'';
       });
+    fixture = label: repos: legacy: profile: let
+      manifest = mkManifest (configFor repos profile);
+      snapshot = pkgs.runCommand "idd-fixture-config-${label}" {} ''
+        mkdir -p "$out/prompts"
+        printf '%s\n' ${pkgs.lib.escapeShellArgs repos} > "$out/repos"
+        printf 'immutable %s\n' ${label} > "$out/prompts/implement.md"
+        cp "$out/prompts/implement.md" "$out/prompts/review.md"
+        cp ${manifest} "$out/managed.json"
+      '';
+    in
+      fixtureRunner legacy snapshot;
     aRepos = ["yDog-1/widget" "yDog-1/other"];
+    rateSelection = import ../modules/home/ai/issue-dev/launcher.nix {
+      inherit pkgs;
+      issueDevPackage = idd;
+      stateDir = "unused";
+      legacyStateDir = "unused";
+      piPackage = pkgs.writeShellScriptBin "pi" ''exec "$MOCK_ROOT/bin/rate-pi" "$@"'';
+      piLimitsWait = {
+        enable = true;
+        fallback-models = [];
+        prefer-the-same-model = false;
+      };
+    };
+    # Run the real opt-in snapshot with the fake repos and external tools used
+    # by the generation fixture; keep the selected command and links intact.
+    rateSnapshot = rateSelection.snapshot.overrideAttrs (old: {
+      buildCommand =
+        old.buildCommand
+        + ''
+          printf '%s\n' ${pkgs.lib.escapeShellArgs aRepos} > "$out/fixture-repos"
+          mv "$out/fixture-repos" "$out/repos"
+          ${pkgs.lib.getExe pkgs.jq} --argjson repos ${pkgs.lib.escapeShellArg (builtins.toJSON aRepos)} \
+            '.repos = $repos' "$out/managed.json" > "$out/fixture.json"
+          mv "$out/fixture.json" "$out/managed.json"
+        '';
+    });
+    rateLauncher = pkgs.lib.getExe (fixtureRunner false rateSnapshot);
     a = pkgs.lib.getExe (fixture "A" aRepos false defaultProfile);
     bLauncher =
       fixture "B" ["yDog-1/other"] false (defaultProfile
@@ -158,7 +186,7 @@ in {
         grep -Fxq -- ${mockPi} ${fixtureClosure}/store-paths
         grep -Fxq -- ${mockSkill} ${fixtureClosure}/store-paths
         grep -Fxq -- ${mockExtension} ${fixtureClosure}/store-paths
-        python3 -B "$src/idd-generation.py" ${a} ${b} ${poll} ${hookPoll} ${old} ${invalid} ${broken} ${pkgs.lib.getExe skillLauncher} ${pkgs.lib.getExe extensionLauncher}
+        python3 -B "$src/idd-generation.py" ${a} ${b} ${poll} ${hookPoll} ${old} ${invalid} ${broken} ${pkgs.lib.getExe skillLauncher} ${pkgs.lib.getExe extensionLauncher} ${rateLauncher}
         touch "$out"
       '';
 

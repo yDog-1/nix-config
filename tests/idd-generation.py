@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import socket
 import ssl
 import subprocess
@@ -38,6 +39,22 @@ def mock(tool, args):
                 client.connect(str(root / "checkout-gate"))
                 assert client.recv(1) == b"G"
         fixture.mock(tool, args)
+    elif tool == "rate-pi":
+        fixture.log("rate-pi", {"argv": args, "cwd": os.getcwd(),
+                               "waiting": os.environ.get("PI_LIMITS_WAIT_DEFAULT_WAITING"),
+                               "only_waiting": {key for key in os.environ if key.startswith("PI_LIMITS_WAIT_")}
+                               == {"PI_LIMITS_WAIT_DEFAULT_WAITING"},
+                               "gh_token_absent": "GH_TOKEN" not in os.environ,
+                               "agent_dir": os.environ.get("PI_CODING_AGENT_DIR")})
+        if os.environ.get("HOLD_RATE_PI"):
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(15)
+                client.connect(str(root / "rate-gate"))
+                # Do not time out independently and mask a failed worker cancellation.
+                client.settimeout(None)
+                client.recv(1)
+        else:
+            fixture.mock("pi", args)
     elif tool == "pi":
         prompt = Path(args[args.index("--append-system-prompt") + 1])
         fixture.log("prompt-snapshots", prompt.read_text().strip())
@@ -80,7 +97,7 @@ def mock(tool, args):
 
 
 def install_mocks(root):
-    for tool in ("pi", "gh", "git", "nix-store"):
+    for tool in ("pi", "rate-pi", "gh", "git", "nix-store"):
         exe = root / "bin" / tool
         exe.write_text(f'#!{shutil.which("bash")}\nexec {shlex.join([sys.executable, __file__, tool])} "$@"\n')
         exe.chmod(0o700)
@@ -316,6 +333,79 @@ def test(root, a, b, poll, invalid, skill_launcher, extension_launcher):
     assert journal(fixture.OTHER, 1).read_text().split()[:2] == ["1", "done"]
 
 
+def test_rate_worker(root, launcher, cancelled):
+    os.environ["ISSUE_DEV_BIN"] = launcher
+    legacy, _, _ = fixture.setup(root)
+    install_mocks(root)
+    state = legacy.with_name("issue-dev-managed")
+    repo = fixture.REPO
+    fixture.write(fixture.model_file(repo), dict(issues={"1": fixture.issue(repo, 1, labels=["agent:ready"])}, prs=[]))
+    agent = str(root / "ambient-agent")
+    env = os.environ | {"QUEUE_ONLY": "1", "ISSUE_DEV_TIMEOUT": "60s", "PI_CODING_AGENT_DIR": agent,
+                        "PI_LIMITS_WAIT_DEFAULT_WAITING": "false", "PI_LIMITS_WAIT_DISABLE_ALL_WAITING": "true",
+                        "PI_LIMITS_WAIT_CONTROL_FILE": str(root / "skip"), "GH_TOKEN": "synthetic-only"}
+
+    def run(args, status=0):
+        result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=25)
+        assert result.returncode == status, (args, result)
+        return result
+
+    run([launcher, "enroll-generation"])
+    (state / "enabled").touch()
+    run([launcher, "schedule-initial", repo])
+    [queued] = (root / "queued").read_text().splitlines()
+    worker_argv = json.loads(queued)
+    assert worker_argv[:2] == [launcher, "_worker"], worker_argv
+    assert not (root / "rate-pi").exists()
+    if cancelled:
+        with socket.socket(socket.AF_UNIX) as gate:
+            gate.settimeout(15)
+            gate.bind(str(root / "rate-gate"))
+            gate.listen()
+            with subprocess.Popen(worker_argv, env=env | {"HOLD_RATE_PI": "1"}, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) as worker:
+                try:
+                    with gate.accept()[0] as pi:
+                        pi.settimeout(10)
+                        # Signal IDD, not the child. Only IDD can terminate its Pi group.
+                        worker.send_signal(signal.SIGTERM)
+                        out, err = worker.communicate(timeout=15)
+                        assert worker.returncode == 1 and "unresolved generation claim" in err, (out, err)
+                        assert pi.recv(1) == b"", "Pi survived managed-worker cancellation"
+                finally:
+                    if worker.poll() is None:
+                        worker.send_signal(signal.SIGTERM)
+                        worker.communicate(timeout=15)
+    else:
+        run(worker_argv)
+
+    snapshot = (Path(launcher).parent.parent / "config").readlink()
+    extension = (snapshot / "rate-wait.ts").readlink()
+    tree = state / "worktrees" / repo / "issue-1"
+    base = subprocess.check_output(["git", "-C", str(root / "remote"), "rev-parse", "main"], env=env, text=True).strip()
+    [call] = map(json.loads, (root / "rate-pi").read_text().splitlines())
+    assert call == {"argv": ["-p", "--no-approve", "--no-extensions", "--no-mcp", "--no-skills",
+                             "--no-prompt-templates", "--no-themes", "--no-context-files",
+                             "--session-dir", str(state / "sessions" / repo / "issue-1"),
+                             "--session-id", repo.replace("/", "-") + "-issue-1", "--name", f"{repo}/issue#1",
+                             "--append-system-prompt", str(snapshot / "prompts/implement.md"),
+                             "--extension", str(extension), "--", f"Work on {repo} Issue #1 on branch issue-dev/issue-1; "
+                             f"default base is main at {base}. Implement the issue and open its linked PR."],
+                    "cwd": str(tree), "waiting": "true", "only_waiting": True,
+                    "gh_token_absent": True, "agent_dir": agent}, call
+    job = state / "jobs" / repo / "issue-1"
+    [record] = job.glob("*.event")
+    status = run([launcher, "generation-status"]).stdout
+    if cancelled:
+        assert record.read_text().split()[:3] == ["1", "started", "-"], record.read_text()
+        assert "pending=0 running=1 settled=0" in status, status
+        assert (state / "generation" / f"root-{worker_argv[2]}").is_symlink()
+    else:
+        assert record.read_text().split()[:2] == ["1", "done"], record.read_text()
+        assert (job / "initial-start").read_text().split()[1:] == ["1", "-"]
+        assert "pending=0 running=0 settled=1" in status, status
+
+
 def test_ghron_hook(root, path, a, b, poll, hook_poll, broken, failed_review=False):
     spec = importlib.util.spec_from_file_location("golden", Path(__file__).with_name("idd-golden.py"))
     golden = importlib.util.module_from_spec(spec)
@@ -531,16 +621,20 @@ def test_ghron_hook(root, path, a, b, poll, hook_poll, broken, failed_review=Fal
 
 
 if __name__ == "__main__":
-    if sys.argv[1] in {"gh", "git", "pi", "nix-store"}:
+    if sys.argv[1] in {"gh", "git", "pi", "rate-pi", "nix-store"}:
         mock(sys.argv[1], sys.argv[2:])
     else:
-        a, b, poll, hook_poll, old, invalid, broken, skill_launcher, extension_launcher = sys.argv[1:]
+        a, b, poll, hook_poll, old, invalid, broken, skill_launcher, extension_launcher, rate_launcher = sys.argv[1:]
         path = os.environ["PATH"]
         with tempfile.TemporaryDirectory(prefix="idd-enrolled-", dir="/tmp") as directory:
             test_enrolled_legacy(Path(directory), old, a, poll)
         os.environ["PATH"] = path
         with tempfile.TemporaryDirectory(prefix="idd-gen-", dir="/tmp") as directory:
             test(Path(directory), a, b, poll, invalid, skill_launcher, extension_launcher)
+        for cancelled in (False, True):
+            os.environ["PATH"] = path
+            with tempfile.TemporaryDirectory(prefix="idd-rate-", dir="/tmp") as directory:
+                test_rate_worker(Path(directory), rate_launcher, cancelled)
         with tempfile.TemporaryDirectory(prefix="idd-failed-review-", dir="/tmp") as directory:
             test_ghron_hook(Path(directory), path, a, b, poll, hook_poll, broken, failed_review=True)
         with tempfile.TemporaryDirectory(prefix="idd-ghron-", dir="/tmp") as directory:
