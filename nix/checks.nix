@@ -168,6 +168,11 @@ in {
       touch "$out"
     '';
 
+  idd-rate-wait = pkgs.runCommand "idd-rate-wait" {nativeBuildInputs = [pkgs.python3];} ''
+    python3 -B ${../tests/idd-rate-wait.py} ${pkgs.lib.getExe pkgs.llm-agents.pi} ${../tests/idd-rate-wait-provider.mjs}
+    touch "$out"
+  '';
+
   idd-pstack-routing = import ../packages/idd/pstack-routing.nix {
     inherit pkgs;
     pi = pkgs.llm-agents.pi;
@@ -195,8 +200,27 @@ in {
     missingHook = corrupt ''rm "$out/pstack-routing.mjs"'';
     wrongHook = corrupt ''ln -sfn ${pkgs.writeText "wrong-routing.mjs" "// not the selected hook"} "$out/pstack-routing.mjs"'';
     wrongPi = corrupt ''ln -sfn ${pkgs.lib.getExe pkgs.llm-agents.pi} "$out/pstack-pi"'';
+    rateWaitHook = pkgs.writeText "pi-limits-wait.mjs" ''throw new Error("must not load");'';
+    unapprovedWait = corrupt ''substituteInPlace "$out/managed.json" --replace-fail ${selected.pstackExtension} ${rateWaitHook}'';
+    disabledRateWait = {
+      enable = false;
+      fallback-models = [];
+      prefer-the-same-model = false;
+    };
+    rejectsRateWait = override:
+      !(builtins.tryEval (launcherFor {piLimitsWait = disabledRateWait // override;}).repos).success;
     configNames = builtins.filter (pkgs.lib.hasPrefix "issue-dev/") (builtins.attrNames configFile);
   in
+    assert rejectsRateWait {enable = true;};
+    assert rejectsRateWait {
+      fallback-models = [
+        {
+          provider = "fixture";
+          modelname = "alternate";
+        }
+      ];
+    };
+    assert rejectsRateWait {prefer-the-same-model = true;};
     assert configNames == ["issue-dev/managed.json" "issue-dev/prompts/implement.md" "issue-dev/prompts/review.md" "issue-dev/repos"];
     assert config.systemd.user.services.issue-dev-poll.Unit.ConditionPathExists == "${config.xdg.stateHome}/issue-dev-managed/enabled";
     assert config.systemd.user.services.issue-dev-project.Unit.ConditionPathExists == "${config.xdg.configHome}/issue-dev/project.json";
@@ -290,6 +314,7 @@ in {
             ("${pkgs.lib.getExe missingHook}", True, True),
             ("${pkgs.lib.getExe wrongHook}", True, True),
             ("${pkgs.lib.getExe wrongPi}", True, True),
+            ("${pkgs.lib.getExe unapprovedWait}", True, True),
         ):
             root = Path(exe).parent.parent
             fixture = (root / "config").readlink()

@@ -5,6 +5,12 @@
   stateDir,
   legacyStateDir,
   enablePstackRouting ? false,
+  # No ambient or upstream settings may enable a model/provider substitute.
+  piLimitsWait ? {
+    enable = false;
+    fallback-models = [];
+    prefer-the-same-model = false;
+  },
 }: let
   inherit (pkgs) lib;
   pi = lib.getExe piPackage;
@@ -13,7 +19,17 @@
     pi = piPackage.iddRoutingPi or (throw "managed pstack requires the reviewed Pi wrapper");
   };
   pstackExtension = "${pstackBundle}/pstack-routing.mjs";
-  managedConfig = import ./managed-config.nix {inherit pi pstackExtension enablePstackRouting;};
+  managedConfig = assert lib.assertMsg (piLimitsWait
+    == {
+      enable = false;
+      fallback-models = [];
+      prefer-the-same-model = false;
+    }) ''
+    Managed Pi must keep pi-limits-wait 0.6.29 disabled with fallback-models = []
+    and prefer-the-same-model = false. The package reads ambient fallback
+    settings and has no finite rate-limit retry and elapsed-time budget.
+  '';
+    import ./managed-config.nix {inherit pi pstackExtension enablePstackRouting;};
   inherit (managedConfig) repos;
   manifest = import ../../../../packages/idd/managed-manifest.nix {inherit pkgs;} managedConfig;
   repoFile = pkgs.writeText "issue-dev-repos" (lib.concatLines repos);
