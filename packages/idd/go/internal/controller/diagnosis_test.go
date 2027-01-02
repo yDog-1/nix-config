@@ -112,6 +112,24 @@ func TestDiagnosisAttemptFacts(t *testing.T) {
 	}
 }
 
+func TestDiagnosisDoesNotAttributeStaleExplicitRetryReceipt(t *testing.T) {
+	e, target, job, put := diagnosisFixture(t)
+	// Two explicit retry generations can both reach attempt 1. Model the
+	// first generation's retained pointer when the second has committed its
+	// journal but has not published its own attempt receipt.
+	event := job + journal.InitialName()
+	put(event, "1 blocked no-associated-pr 0123456789abcdef0123456789abcdef - 100 - [] explicit\n")
+	put(job+initialDiagnosticCurrent, diagnosisID+"\n")
+	put(job+"initial-diagnostic-"+diagnosisID+".json", `{"attempt":1,"retry":"explicit","observed_stage":"pi-exec","verified_checkpoint":"worktree-prepared","process":"exited-zero","pr_at_exit":"not-found"}`)
+	put(event, "1 started - - - 200 - [] explicit\n")
+
+	r := diagnosisStable(t, e, target, DiagnosisEvidence{Target: target, Revision: "fresh", ManagedPR: DiagnosisNotFound})
+	if r.ProcessExit != DiagnosisUnknown || r.Checkpoint != DiagnosisUnknown || r.ManagedPRAtExit != DiagnosisUnknown ||
+		r.ManagedPR != DiagnosisNotFound || !slices.Contains(r.Reasons, diagnosisMissingAttempt) {
+		t.Fatalf("diagnosis attributed a stale retry receipt: %+v", r)
+	}
+}
+
 func diagnosisProof(target DiagnosisTarget) *github.NormalCompletionEvidence {
 	return &github.NormalCompletionEvidence{
 		IssueID: "secret-issue", PRID: "secret-PR", PR: 23, MergeOID: "secret-merge", RelatedPRs: []github.Number{23},

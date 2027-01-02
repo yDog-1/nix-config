@@ -74,7 +74,11 @@ identities, hashes, paths, raw errors, worker output, or credentials.
 | `remote-evidence-incomplete`, `controller-unavailable`, `operator-disabled`           | Remote evidence is incomplete, the controller is independently unavailable, or execution is switched off.  |
 
 `process_exit`, `implementation_checkpoint`, and `managed_pr_at_exit` come from
-the validated initial attempt receipt, not from current GitHub status. The
+the validated ordinary initial attempt receipt, not from current GitHub
+status. For explicit retries those facts remain `unknown` with
+`attempt-evidence-unavailable`: attempt counts can repeat, the retry cursor is
+not a unique identity, and an old receipt can survive behind the current
+pointer. The observer neither clears that pointer nor rewrites history. The
 current `managed_pr` and `normal_session_completion` are separate facts.
 `execution_records: pending` describes an observed marker, not a live worker;
 `none-observed` covers only supported markers in the verified inventory and

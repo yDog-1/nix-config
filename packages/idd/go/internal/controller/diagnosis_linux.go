@@ -153,8 +153,15 @@ func (e Engine) observeDiagnosis(t DiagnosisTarget, root string, ev DiagnosisEvi
 			l.eventInvalid = err != nil
 			if err == nil {
 				l.initial = r.Initial
-				if id, d := readInitialDiagnostic(dir, r.Initial); id != "" {
-					l.diagnostic = &d
+				// Ordinary attempts have a monotonically increasing count. An
+				// explicit retry can reuse a count, even with the same cursor
+				// (manual retry), and a stale pointer can survive rearming.
+				// Without a durable retry identity the receipt cannot be safely
+				// attributed. Leave it untouched and report unknown.
+				if r.Retry == journal.Ordinary {
+					if id, d := readInitialDiagnostic(dir, r.Initial); id != "" {
+						l.diagnostic = &d
+					}
 				}
 			}
 		}
