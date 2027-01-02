@@ -105,6 +105,32 @@ const (
 	piAcknowledged
 )
 
+type workerProcess string
+
+const (
+	processUnknown    workerProcess = "unobserved"
+	processNotStarted workerProcess = "not-started"
+	processZero       workerProcess = "exited-zero"
+	processNonzero    workerProcess = "exited-nonzero"
+	processSignaled   workerProcess = "externally-terminated"
+)
+
+func parseWorkerProcess(line string) workerProcess {
+	if line == "signaled\n" {
+		return processSignaled
+	}
+	if raw, ok := strings.CutPrefix(line, "exited "); ok {
+		value := strings.TrimSuffix(raw, "\n")
+		if code, err := strconv.ParseUint(value, 10, 8); err == nil && line == fmt.Sprintf("exited %d\n", code) {
+			if code == 0 {
+				return processZero
+			}
+			return processNonzero
+		}
+	}
+	return processUnknown
+}
+
 func (e Engine) piCommand(w piWork) (workerprofile.Command, error) {
 	if e.WorkerProfiles == nil {
 		pi, err := exec.LookPath("pi")
@@ -154,9 +180,9 @@ func (e Engine) runPi(ctx context.Context, w piWork, duration string, prReceipt 
 	return code, launch
 }
 
-// onExec opts an initial worker into collecting a separate child wait result.
+// onExec opts a worker into collecting a separate child wait result.
 // Neither the receipt nor its absence changes the existing worker exit policy.
-func (e Engine) runPiObserved(ctx context.Context, w piWork, duration string, prReceipt startReceipt, recordStart, onExec func() error) (int, piLaunch, initialProcess) {
+func (e Engine) runPiObserved(ctx context.Context, w piWork, duration string, prReceipt startReceipt, recordStart, onExec func() error) (int, piLaunch, workerProcess) {
 	if !e.Enabled() {
 		return 0, piNotLaunched, processNotStarted
 	}
@@ -196,7 +222,7 @@ func (e Engine) runPiObserved(ctx context.Context, w piWork, duration string, pr
 	ackWriter.Close()
 	type observation struct {
 		launch  piLaunch
-		process initialProcess
+		process workerProcess
 	}
 	joined := make(chan observation, 1)
 	go func() {
@@ -207,12 +233,12 @@ func (e Engine) runPiObserved(ctx context.Context, w piWork, duration string, pr
 			joined <- observation{piNotLaunched, processNotStarted}
 		case err == nil && ack == "started\n":
 			finished := make(chan struct{})
-			result := make(chan initialProcess, 1)
+			result := make(chan workerProcess, 1)
 			go func() {
 				process := processUnknown
 				if onExec != nil {
 					if line, err := reader.ReadSlice('\n'); err == nil {
-						process = parseInitialProcess(string(line))
+						process = parseWorkerProcess(string(line))
 					}
 				}
 				_, _ = io.Copy(io.Discard, reader)
@@ -220,7 +246,7 @@ func (e Engine) runPiObserved(ctx context.Context, w piWork, duration string, pr
 				close(finished)
 			}()
 			if onExec != nil && onExec() != nil {
-				e.Log("initial diagnostic: could not record exec acknowledgement")
+				e.Log("worker diagnostic: could not record exec acknowledgement")
 			}
 			launch := piUnconfirmed
 			if e.observePi(ctx, w, prReceipt, recordStart, finished) {

@@ -243,6 +243,37 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 		}
 	}
 	attempt := p.Attempts + 1
+	var before repairObservation
+	var diagnostic repairDiagnostic
+	saveDiagnostic := func() error {
+		return saveRepairDiagnostic(reconcile, p.ID, diagnostic)
+	}
+	persistDiagnostic := func() {
+		if saveDiagnostic() != nil {
+			e.Log("repair diagnostic: could not record observation")
+		}
+	}
+	noteNoLaunch := func() {
+		if p.Role == "issue" {
+			diagnostic.Launch, diagnostic.Process, diagnostic.ProcessEvidence = "not-started", processNotStarted, "before-launch"
+			persistDiagnostic()
+		}
+	}
+	if p.Role == "issue" {
+		_ = json.Unmarshal([]byte(p.Snapshot), &before)
+		diagnostic = repairDiagnostic{
+			Attempt: repairAttempt{Index: reservation.Index, Attempt: attempt, Event: p.Event, Head: s.Head,
+				Progress: &repairProgress{Decision: "unknown", Reason: "not-evaluated"}},
+			Target: before.target(p.Number, p.ID), Launch: "unknown", Process: processUnknown,
+			ProcessEvidence: "unobserved", Outcome: "unverified", OutcomeEvidence: "unobserved",
+		}
+		// Never leave a positive no-launch receipt for an interrupted exec.
+		if preflightErr != nil {
+			noteNoLaunch()
+		} else {
+			persistDiagnostic()
+		}
+	}
 	write := func(state, phase string) error {
 		return job.Replace(filepath.Base(p.Record), fmt.Sprintf("%d %s %s %s\n", attempt, state, phase, s.Head))
 	}
@@ -263,6 +294,7 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 	}
 	safeToSettle = false
 	if err := write("started", phase); err != nil {
+		noteNoLaunch()
 		return 1
 	}
 	if preflightErr != nil && confirmNoPi() != nil {
@@ -270,6 +302,7 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 	}
 	e, log, err := e.attemptLog(p.Job, p.Event, attempt)
 	if err != nil {
+		noteNoLaunch()
 		_ = confirmNoPi()
 		return 1
 	}
@@ -298,6 +331,7 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 	if p.Role == "issue" {
 		remaining, err := RemainingRepairTime(reservation)
 		if err != nil {
+			noteNoLaunch()
 			if p.RepairOwner == "" && write("started", "prepare-failed") != nil {
 				return 1
 			}
@@ -307,7 +341,30 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 	}
 	w := piWork{Kind: "pr", Role: p.Role, Number: number, ID: p.ID, Event: p.Event, Head: s.Head, Tree: tree, Job: p.Job,
 		Base: s.Base, BaseHead: fetched.BaseHead, LinkedIssue: s.linkage(), InfrastructureFailure: s.CIInfraConfirmed, Attempts: attempt, Snapshot: p.Snapshot, EvidenceReview: p.EvidenceReview}
-	code, launch := e.runPi(ctx, w, duration, startReceipt{reconcile.Replace, reconcile.Read}, func() error { return write("started", "pi") })
+	var onExec func() error
+	if p.Role == "issue" {
+		onExec = func() error {
+			diagnostic.Launch, diagnostic.ProcessEvidence = "confirmed", "exec-ack"
+			return saveDiagnostic()
+		}
+	}
+	code, launch, process := e.runPiObserved(ctx, w, duration, startReceipt{reconcile.Replace, reconcile.Read}, func() error { return write("started", "pi") }, onExec)
+	if onExec != nil {
+		diagnostic.Process = process
+		switch process {
+		case processNotStarted:
+			diagnostic.Launch, diagnostic.ProcessEvidence = "not-started", "launch-failed"
+		case processZero, processNonzero, processSignaled:
+			diagnostic.ProcessEvidence = "child-wait"
+		}
+		persistDiagnostic() // preserve the child result even if GitHub is unavailable
+		if diagnostic.Launch == "confirmed" {
+			e.observeRepairOutcome(ctx, p, before, &diagnostic)
+			if diagnostic.ResultHead != "" {
+				persistDiagnostic()
+			}
+		}
+	}
 	if ctx.Err() != nil || launch == piUnconfirmed {
 		return max(1, code)
 	}

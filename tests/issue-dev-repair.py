@@ -182,6 +182,25 @@ class RepairSafety(unittest.TestCase):
         self.assertEqual(receipt["evidence"], {"failedChecks": [], "passedChecks": ["app:Y"]})
         self.assertEqual(self.decide_cli("7" * 64, snapshot=self.snapshot(head=d))["reason"], "admit")
 
+    def test_diagnostics_distinguish_same_head_rerun_and_different_target(self):
+        target = {"repositoryId": "R_fixture", "prId": "PR_fixture", "issueId": "I_fixture"}
+        red = {**self.snapshot(failed=["fixture-secret-check"]), **target}
+        green = {**self.snapshot(passed=["fixture-secret-check"]), **target}
+        self.spend_cli("1" * 64, red)
+        second = self.spend_cli("2" * 64, green)
+        self.assertEqual(second["credited"], [])
+        self.assertEqual(second["priorProgress"], {
+            "head": self.head, "reason": "same-head", "decision": "not-adopted",
+            "recovered": 1, "credited": 0, "target": second["target"],
+        })
+        third = self.spend_cli("3" * 64, red)
+        self.assertEqual(third["priorProgress"]["reason"], "no-check-recovery")
+        foreign = {**green, "head": "b" * 40, "prId": "PR_other"}
+        stop = self.decide_cli("4" * 64, snapshot=foreign)
+        self.assertEqual(stop["reason"], "no-progress")
+        self.assertEqual(stop["timeline"][-1]["progress"]["target"], "")
+        self.assertNotIn("fixture-secret-check", json.dumps(stop))
+
     def test_cli_cancelled_checks_mask_reruns_but_are_not_failure_proof(self):
         cancelled = "app:cancelled"
         cancelled_snapshot = {**self.snapshot(failed=["app:X"]), "repairNonPassingChecks": [cancelled]}

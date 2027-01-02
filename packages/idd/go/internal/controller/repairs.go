@@ -26,6 +26,7 @@ var ErrRepairChanged = errors.New("repair admission changed")
 var errRepairReservationUnknown = errors.New("repair reservation outcome unknown")
 
 type RepairReservation struct {
+	Index   int
 	Timeout int64
 	At      int64
 }
@@ -189,7 +190,7 @@ func (e *Engine) ReserveRepair(ctx context.Context, p PRPlan, signal string, pre
 	if d.Timeout <= 0 || d.Reservation.At <= 0 {
 		return result, errors.New("invalid repair reservation timing")
 	}
-	result = RepairReservation{Timeout: d.Timeout, At: d.Reservation.At}
+	result = RepairReservation{Index: d.Reservation.Index, Timeout: d.Timeout, At: d.Reservation.At}
 	if result.At <= 0 {
 		return RepairReservation{}, errors.New("invalid repair reservation timestamp")
 	}

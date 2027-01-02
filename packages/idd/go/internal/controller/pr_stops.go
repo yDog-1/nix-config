@@ -99,6 +99,9 @@ func prMessage(task string, s prStop, status string) (string, error) {
 	if status == "active" {
 		title = "停止"
 		next = "GitHubで対象の状態を確認し、必要な対応を手動で行ってください。"
+		if s.reason == "no-progress" {
+			next = "現在のHEADで失敗したCIと未解決のレビュー指摘を確認し、必要な修正を手動で行ってください。"
+		}
 		if s.reason == "repair-limit" {
 			next += " オーナーがこのPRだけの再開を許可する場合、この通知より後に新しいコメントの先頭行に `/agent retry-repair <HEAD>` と書いてください。`<HEAD>` は現在の完全なコミットSHAに置き換えてください。"
 		}
@@ -109,13 +112,14 @@ func prMessage(task string, s prStop, status string) (string, error) {
 }
 
 type prReconciler struct {
-	e       *Engine
-	ctx     context.Context
-	number  github.Number
-	snapRaw string
-	snap    prSnapshot
-	job     string
-	lock    *statedir.Locked
+	e              *Engine
+	ctx            context.Context
+	number         github.Number
+	snapRaw        string
+	snap           prSnapshot
+	job            string
+	lock           *statedir.Locked
+	repairAttempts []repairAttempt
 }
 
 func (r *prReconciler) publish(task, body, legacy, mode string) error {
@@ -146,9 +150,10 @@ func (r *prReconciler) current(task, signal, issue string) (*prStop, error) {
 			return nil, err
 		}
 		var p struct {
-			Reason string      `json:"reason"`
-			Phase  string      `json:"phase"`
-			Count  json.Number `json:"count"`
+			Reason   string          `json:"reason"`
+			Phase    string          `json:"phase"`
+			Count    json.Number     `json:"count"`
+			Timeline json.RawMessage `json:"timeline"`
 		}
 		if err = json.Unmarshal([]byte(raw), &p); err != nil {
 			return nil, err
@@ -158,6 +163,10 @@ func (r *prReconciler) current(task, signal, issue string) (*prStop, error) {
 		}
 		if p.Reason == "" || p.Phase == "" || p.Count == "" {
 			return nil, errors.New("invalid repair plan")
+		}
+		r.repairAttempts = nil
+		if json.Unmarshal(p.Timeline, &r.repairAttempts) != nil {
+			r.repairAttempts = nil
 		}
 		return &prStop{key: prDigest(r.e.Repo + ":" + r.number.String() + ":" + issue + ":repair:" + p.Reason), head: r.snap.Head, phase: p.Phase, reason: p.Reason, count: p.Count.String()}, nil
 	}
@@ -287,6 +296,16 @@ func (r *prReconciler) stop(task, signal, issue string) error {
 	if err != nil {
 		return err
 	}
+	if task == "repair" {
+		var s repairObservation
+		if json.Unmarshal([]byte(r.snapRaw), &s) == nil {
+			target := s.target(r.number, s.Issue)
+			body += repairTimeline(r.lock, s.Issue, target, s.Head, r.repairAttempts)
+			if current.reason == "no-progress" && len(r.repairAttempts) != 0 {
+				r.recordRepairStop(target, *current)
+			}
+		}
+	}
 	marker := "<!-- issue-dev:pr-stop:" + current.key + " -->"
 	legacy := marker
 	if task == "repair" && prExists(adopt) {
@@ -388,6 +407,9 @@ func (r *prReconciler) status(task string) error {
 		switch j[1] {
 		case "done":
 			body = "**自動" + label + ": 完了**"
+			if task == "repair" {
+				body = "**自動修正: 試行終了**"
+			}
 		case "started":
 			body = "**自動" + label + ": 停止（実行終了、結果未確認）**"
 			count = f[1]

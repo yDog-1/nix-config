@@ -204,6 +204,17 @@ if [[ -n ${TEST_NEXT_HEAD:-} ]]; then
   jq --arg head "$TEST_NEXT_HEAD" '.head = $head' "$ISSUE_DEV_CONFIG/pr.json" > "$TEST_LOG/next-pr.json"
   mv -- "$TEST_LOG/next-pr.json" "$ISSUE_DEV_CONFIG/pr.json"
 fi
+if [[ -n ${TEST_REPAIR_REPLY_HEAD:-} ]]; then
+  git -C "$TEST_SEED" push -q "$TEST_URL" "$TEST_REPAIR_REPLY_HEAD:refs/heads/$TEST_HEAD_REF"
+  jq --arg head "$TEST_REPAIR_REPLY_HEAD" '
+    .headRefOid = $head | .commits.nodes[0].commit.oid = $head |
+    .reviewThreads.nodes[0].comments.nodes |= (. + [.[0] | .id = "reply" |
+      .createdAt = "2026-01-03T00:00:00Z" | .replyTo = {id:"c"} |
+      .body = "<!-- issue-dev:implementation --> Fixed; fixture-secret-reply"])' \
+    "$ISSUE_DEV_CONFIG/pr-node.json" > "$TEST_LOG/next-pr.json"
+  mv -- "$TEST_LOG/next-pr.json" "$ISSUE_DEV_CONFIG/pr-node.json"
+  printf '%s\n' 'fixture-secret-worker-output /private/fixture/path'
+fi
 if [[ -f $TEST_LOG/issue-after-pi.json ]]; then
   mv -- "$TEST_LOG/issue-after-pi.json" "$ISSUE_DEV_CONFIG/issue.json"
 elif [[ ${TEST_DROP_ISSUE_SNAPSHOT:-0} == 1 ]]; then
@@ -298,7 +309,7 @@ if [[ $# == 5 && $1 == --method && $4 == -f && $5 == body=* ]]; then
   # Older result/stop fixtures exercise delivery after a rejected start. The
   # live-status fixtures exercise both phases against the same stored comment.
   if [[ ${TEST_LIVE_STATUS:-0} != 1 && $body != *issue-dev:review-result:* &&
-        ( $body == *実行中* || $body == *結果未確認* || $body == *': 完了**'* ) ]]; then exit 1; fi
+        ( $body == *実行中* || $body == *結果未確認* || $body == *': 完了**'* || $body == *': 試行終了**'* ) ]]; then exit 1; fi
   [[ ${TEST_RESULT_WRITE_FAILURE:-} != rejected ]] || exit 1
   timestamp=2026-01-02T00:00:00Z
   case $method in
@@ -442,10 +453,10 @@ enable_pr_candidate_fixture() {
     --arg head "$head1" --arg base "$base" --arg branch "$TEST_HEAD_REF" '
     def conn($nodes): {pageInfo:{hasNextPage:false},nodes:$nodes};
     def owner: {__typename:"User",login:"yDog-1"};
-    {number:$number, repository:{nameWithOwner:$repo,defaultBranchRef:{name:"main",target:{oid:$base}}},
+    {id:"PR_fixture",number:$number, repository:{id:"R_fixture",nameWithOwner:$repo,defaultBranchRef:{name:"main",target:{oid:$base}}},
      author:owner,state:"OPEN",isDraft:false,headRefOid:$head,headRefName:$branch,baseRefName:"main",baseRefOid:$base,
      headRepository:{nameWithOwner:$repo},mergeable:"MERGEABLE",mergeStateStatus:"CLEAN",reviewDecision:null,
-     labels:conn([]),closingIssuesReferences:conn([{number:$issue,state:"OPEN",author:owner,repository:{nameWithOwner:$repo}}]),
+     labels:conn([]),closingIssuesReferences:conn([{id:"I_fixture",number:$issue,state:"OPEN",author:owner,repository:{nameWithOwner:$repo}}]),
      commits:{nodes:[{commit:{oid:$head,committedDate:"2026-01-01T00:00:00Z",statusCheckRollup:{
        state:"PENDING",contexts:conn([{__typename:"CheckRun",status:"IN_PROGRESS",conclusion:null}])}}}]},
      comments:conn([]),reviewThreads:conn([])}' > "$ISSUE_DEV_CONFIG/pr-node.json"
@@ -1146,6 +1157,10 @@ test_repair_fetch_failure_is_logged() {
   [[ ! -e $(worktree "issue-$TEST_ISSUE") ]] || fail 'failed fetch created a worktree'
   journal=$(compgen -G "$(issue_job)/repair-*.event")
   assert_eq "1 started prepare-failed $head1" "$(<"$journal")" 'confirmed failure before Pi counts as a retryable attempt'
+  if [[ -n ${IDD_GO_EXECUTABLE:-} ]]; then
+    jq -e '.Launch == "not-started" and .Process == "not-started" and .Outcome == "unverified"' \
+      "$ISSUE_DEV_STATE/jobs/$TEST_REPO/pr-$TEST_PR"/repair-diagnostic-*.json >/dev/null || fail 'preflight diagnostic not recorded'
+  fi
   attempt_log=$(compgen -G "$(issue_job)/*-attempt-1.log")
   grep -Fq "couldn't find remote ref refs/heads/$TEST_HEAD_REF" "$attempt_log" ||
     fail "fetch diagnostic missing from attempt log; worker output: $output"
@@ -1577,6 +1592,41 @@ test_repair_same_account_closure_no_progress() {
   done
 }
 
+test_repair_completion_and_no_progress() {
+  [[ -n ${IDD_GO_EXECUTABLE:-} ]] || return 0
+  pr_candidate_fixture repair-completion-and-no-progress
+  add_review_thread false
+  update_pr_node '.commits.nodes[0].commit.statusCheckRollup |=
+    (.state = "FAILURE" | .contexts.nodes = [{__typename:"CheckRun",name:"fixture-secret-check",
+      checkSuite:{app:{id:"ci-app"}},status:"COMPLETED",conclusion:"FAILURE"}])'
+  TEST_REPAIR_REPLY_HEAD="$head2" detect_pr
+  detect_pr
+  # A third distinct signal at the same HEAD, still red.
+  add_pr_command fix-third yDog-1 2026-01-03T00:00:00Z '/agent fix'
+  detect_pr
+  add_pr_command fix-fourth yDog-1 2026-01-03T00:00:00Z '/agent fix'
+  detect_pr
+  run_ok run pr
+  detect_pr
+  count launcher 3
+  count pi 3
+  assert_repair_stop_notice no-progress
+  jq -se '[.[] | select(.body | contains("`no-progress`")) | .body] as [$body] |
+    ($body | split("`exited-zero`") | length) == 4 and
+    ($body | split("PR HEAD更新を確認") | length) == 2 and
+    ($body | split("同じPR HEAD（更新なし）") | length) == 3 and
+    ($body | split("レビュー指摘への修正報告 1 件（独立確認なし）") | length) == 2 and
+    ($body | split("不採用 `no-check-recovery`") | length) == 4 and
+    ($body | contains("次の対応")) and
+    ($body | test("fixture-secret|/private/fixture/path") | not)' "$TEST_LOG/review-writes.jsonl" >/dev/null ||
+    fail 'the stop notice must distinguish three exits, one repair report and zero CI recoveries'
+  local job="$ISSUE_DEV_STATE/jobs/$TEST_REPO/pr-$TEST_PR"
+  jq -se 'length == 3 and all(.[]; .ProcessEvidence == "child-wait" and .Process == "exited-zero")' \
+    "$job"/repair-diagnostic-*.json >/dev/null || fail 'exit receipts missing or duplicated'
+  jq -e '.Decision == "not-adopted" and .Attempt.progress.Credited == 0' \
+    "$job"/repair-progress-stop-*.json >/dev/null || fail 'terminal progress decision not recorded'
+}
+
 test_repair_verified_ci_progress() {
   pr_candidate_fixture repair-verified-ci-progress
   update_pr_node '.commits.nodes[0].commit.statusCheckRollup |=
@@ -1693,6 +1743,10 @@ test_repair_queued_worker_replay() {
   detect_pr
   count hc 2
   count pi 2
+  if [[ -n ${IDD_GO_EXECUTABLE:-} ]]; then
+    jq -se 'map(.Process) == ["exited-nonzero", "exited-zero"] and all(.[]; .Launch == "confirmed")' \
+      "$ISSUE_DEV_STATE/jobs/$TEST_REPO/pr-$TEST_PR"/repair-diagnostic-*.json >/dev/null || fail 'replayed event overwrote an exit receipt'
+  fi
 }
 
 append_pr_retry_comment() {
@@ -2277,7 +2331,7 @@ for test in test_live_issue_status test_live_review_status test_live_start_retri
   test_evidence_review_retries_confirmed_prelaunch_failure test_review_result_skips_failed_or_unknown test_review_result_revalidates_target \
   test_merge_disabled test_revision_race test_dirty_completion test_merge_final_nonempty_line \
   test_merge_reconciles_without_pi test_pause_during_merge test_outstanding_repair_blocks_merge \
-  test_reap_unseen_merge test_repair_same_account_closure_no_progress test_repair_verified_ci_progress test_repair_queued_worker_replay test_repair_blocked_head_rerun_is_not_progress test_repair_hosted_runner_cancellation \
+  test_reap_unseen_merge test_repair_same_account_closure_no_progress test_repair_completion_and_no_progress test_repair_verified_ci_progress test_repair_queued_worker_replay test_repair_blocked_head_rerun_is_not_progress test_repair_hosted_runner_cancellation \
   test_repair_legacy_recovery test_repair_legacy_notice_patch_retry test_repair_legacy_issue_closes_during_checkout \
   test_abnormal_exit test_retry_limit \
   test_pr_stop_review_reconciliation test_pr_stop_prepare test_pr_stop_result_staging test_pr_stop_manual_and_stale; do

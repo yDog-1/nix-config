@@ -1,6 +1,8 @@
 fragment IssueDevPullRequest on PullRequest {
+  id
   number
   repository {
+    id
     nameWithOwner
     defaultBranchRef {
       name
@@ -38,6 +40,7 @@ fragment IssueDevPullRequest on PullRequest {
       hasNextPage
     }
     nodes {
+      id
       number
       state
       author {

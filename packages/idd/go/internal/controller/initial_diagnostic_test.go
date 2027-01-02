@@ -15,7 +15,7 @@ func TestInitialAttemptDiagnostics(t *testing.T) {
 	for _, tc := range []struct {
 		name, child, lookup string
 		code                int
-		process             initialProcess
+		process             workerProcess
 		atExit, displayed   initialPR
 		state               journal.InitialState
 		reason              journal.StopReason

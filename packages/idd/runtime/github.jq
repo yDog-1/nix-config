@@ -244,6 +244,8 @@ def signals($result):
       reviewChecks: [$contexts[] | review_check($result)],
       repairEvidence: ($evidence | del(.cancelledChecks)),
       repairNonPassingChecks: $evidence.cancelledChecks,
+      repairFindingIDs: [$feedback[][0]] | unique,
+      repairReplyTargets: [$threads[].comments[] | select(implementation_reply) | .replyTo.id | select(text)] | unique,
       repairOwnerComments: ($conversation | repair_owner_comments),
       ciInfraCandidate: (if (.isDraft | not) and $ci.failure then ($contexts | ci_infra_candidate) // null else null end),
       repair: (if .isDraft then
@@ -272,7 +274,8 @@ def pr:
   | (if $local then linked_issue else null end) as $linked
   | (if $linked != null and .headRefName == "issue-dev/issue-\($linked.number)" then $linked.number else null end) as $issue
   | ($local and (has_label("agent:review") or $issue != null)) as $trusted
-  | {number: .number, trusted: $trusted, issue: $issue, linkedIssue: (if $trusted then $linked.number else null end),
+  | {number: .number, repositoryId: .repository.id, prId: .id, issueId: $linked.id,
+     trusted: $trusted, issue: $issue, linkedIssue: (if $trusted then $linked.number else null end),
      issueState: (if $trusted then $linked.state else null end),
      head: .headRefOid, base: .baseRefName, headRef: .headRefName,
      prBaseOid: .baseRefOid, baseOid: (if .baseRefName == $default.name then $default.target.oid else null end),
