@@ -219,9 +219,24 @@ func reviewCheckPolicy(state, repo string, s prIntakeSnapshot) string {
 	return ""
 }
 
-// The attempt slot is keyed by PR job and HEAD, not the request, receipt,
-// review signal or clock. A started (even interrupted) slot is never retried.
+const evidenceAttemptLimit = 3
+
+// The slot is keyed by PR job and HEAD, not the request, receipt, review signal
+// or clock. Retry only a durable confirmation that no reviewer launched.
 func evidenceReviewEvent(head string) string { return eventDigest("evidence-review:" + head) }
+
+func evidenceAttempts(job, head string) (int, bool) {
+	fields, err := prRead(filepath.Join(job, evidenceReviewEvent(head)+".event"))
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, true
+	}
+	if err != nil || len(fields) != 4 || fields[1] != "started" || fields[2] != "not-launched" || fields[3] != head ||
+		len(fields[0]) != 1 || fields[0][0] < '1' || fields[0][0] > '0'+evidenceAttemptLimit {
+		return 0, false
+	}
+	n := int(fields[0][0] - '0')
+	return n, n < evidenceAttemptLimit
+}
 
 func evidenceSlotAbsent(job, head string) bool {
 	_, err := os.Lstat(filepath.Join(job, evidenceReviewEvent(head)+".event"))
@@ -256,19 +271,25 @@ func completedHold(job string, h reviewHold) bool {
 	return err == nil && slices.Equal(f, []string{fmt.Sprint(h.Attempt), "done", "result", h.Head})
 }
 
-func (e Engine) evidencePlan(s prIntakeSnapshot, p PRPlan) bool {
-	if s.Number != p.Number || !headRE.MatchString(s.Head) || !evidenceSlotAbsent(p.Job, s.Head) || reviewCheckPolicy(e.State, e.Repo, s) != "" {
+func (e Engine) evidencePlan(s prIntakeSnapshot, p PRPlan) (int, bool) {
+	if s.Number != p.Number || !headRE.MatchString(s.Head) || reviewCheckPolicy(e.State, e.Repo, s) != "" {
+		return 0, false
+	}
+	attempts, available := evidenceAttempts(p.Job, s.Head)
+	return attempts, available && e.confirmedReviewEvidence(s, p.Job, p.Event)
+}
+
+func (e Engine) confirmedReviewEvidence(s prIntakeSnapshot, job, event string) bool {
+	record := filepath.Join(job, event+".event")
+	h, err := readEvidenceState[reviewHold](record + ".hold")
+	if err != nil || !h.matches(e.Repo, s, event, h.Attempt) || !completedHold(job, h) {
 		return false
 	}
-	h, err := readEvidenceState[reviewHold](p.Record + ".hold")
-	if err != nil || !h.matches(e.Repo, s, p.Event, h.Attempt) || !completedHold(p.Job, h) {
-		return false
-	}
-	r, err := readEvidenceState[reviewEvidenceReceipt](p.Record + ".receipt")
+	r, err := readEvidenceState[reviewEvidenceReceipt](record + ".receipt")
 	if err != nil || !receiptMatches(h, r) {
 		return false
 	}
-	waiting, err := readEvidenceState[reviewEvidenceReceipt](p.Record + ".waiting-" + r.RequestKey)
+	waiting, err := readEvidenceState[reviewEvidenceReceipt](record + ".waiting-" + r.RequestKey)
 	r.Status = evidenceWaiting
 	return err == nil && waiting == r
 }

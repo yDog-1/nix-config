@@ -67,7 +67,7 @@ func TestReviewHoldPublishesOnlyRevisionBoundCatalogData(t *testing.T) {
 
 func TestBoundReviewDeliveryRejectsSupersededResults(t *testing.T) {
 	for _, evidence := range []bool{false, true} {
-		for _, change := range []string{"same origin", "origin changed", "attempt changed"} {
+		for _, change := range []string{"same origin", "origin changed", "attempt changed", "origin temporarily unavailable"} {
 			t.Run(fmt.Sprintf("evidence=%t/%s", evidence, change), func(t *testing.T) {
 				tx, fake := setup(t)
 				tx.Repo = "yDog-1/fixture"
@@ -114,10 +114,26 @@ func TestBoundReviewDeliveryRejectsSupersededResults(t *testing.T) {
 				if change == "origin changed" {
 					fake.snapshot = strings.Replace(raw, `"review":"review"`, `"review":"new-owner-review-trigger"`, 1)
 				}
+				if change == "origin temporarily unavailable" {
+					if err := atomicFile(start, []byte(event+" 1 "+testEvent+"\n")); err != nil {
+						t.Fatal(err)
+					}
+					fake.snapshot = strings.Replace(raw, `"review":"review"`, `"review":null`, 1)
+					if err := tx.DeliverReviewResult(context.Background()); err != nil || fake.writes != 0 {
+						t.Fatal("published while the review signal was unavailable", err)
+					}
+					for _, path := range []string{tx.ResultFile, start} {
+						if _, err := os.Stat(path); err != nil {
+							t.Fatal("discarded current review state while gated", err)
+						}
+					}
+					fake.snapshot = raw
+				}
 				if err := tx.DeliverReviewResult(context.Background()); err != nil {
 					t.Fatal(err)
 				}
-				if change == "same origin" && fake.writes != 1 || change != "same origin" && fake.writes != 0 {
+				shouldDeliver := change == "same origin" || change == "origin temporarily unavailable"
+				if shouldDeliver && fake.writes != 1 || !shouldDeliver && fake.writes != 0 {
 					t.Fatalf("unexpected deliveries: %d", fake.writes)
 				}
 				if _, err := os.Stat(tx.ResultFile); !errors.Is(err, os.ErrNotExist) {
@@ -144,7 +160,8 @@ func TestConfirmedEvidenceSchedulesOneIndependentReview(t *testing.T) {
 			projection := verificationProjection(t, 0, false, refusal)
 			state, api, cfg := verificationFixture(t, github.VerifyPR, projection)
 			r := &cfg.Request
-			r.ReviewEvent, r.ReviewAttempt, r.Criterion = eventDigest("review:fixture-signal"), 2, "synthetic-refusal-control"
+			signal := eventDigest("fixture-signal")
+			r.ReviewEvent, r.ReviewAttempt, r.Criterion = eventDigest("review:"+signal), 2, "synthetic-refusal-control"
 			api.current = *r
 			e := Engine{State: state, Repo: r.Repo}
 			job := filepath.Join(state, "jobs", r.Repo, "pr-"+r.Number.String())
@@ -170,7 +187,7 @@ func TestConfirmedEvidenceSchedulesOneIndependentReview(t *testing.T) {
 				setPolicy(rules + releaseRule)
 			}
 			const requiredRow = `{"workflow":"W_ci","mode":"pull_request","prMatched":true,"job":"build","outcome":"success"}`
-			source := fmt.Sprintf(`{"number":%d,"trusted":true,"state":"OPEN","draft":false,"head":%q,"headRef":"topic","base":"main","baseOid":%q,"review":"fixture-signal","repair":null,"reviewChecks":[%s]}`, r.Number, r.Revision, r.Base, requiredRow)
+			source := fmt.Sprintf(`{"number":%d,"trusted":true,"state":"OPEN","draft":false,"head":%q,"headRef":"topic","base":"main","baseOid":%q,"review":%q,"repair":null,"reviewChecks":[%s]}`, r.Number, r.Revision, r.Base, signal, requiredRow)
 			var s prIntakeSnapshot
 			if err := json.Unmarshal([]byte(source), &s); err != nil {
 				t.Fatalf("fixture invalid: %+v %v", s, err)
@@ -288,6 +305,20 @@ func TestConfirmedEvidenceSchedulesOneIndependentReview(t *testing.T) {
 				}
 				if _, code := plan(); code != 1 {
 					t.Fatal("interrupted re-review replayed", code)
+				}
+				if err := atomicFile(p.Record, []byte("1 started prepare "+r.Revision+"\n")); err != nil {
+					t.Fatal(err)
+				}
+				if _, code := plan(); code != 1 {
+					t.Fatal("unconfirmed launch retried", code)
+				}
+				if err := atomicFile(p.Record, []byte(fmt.Sprintf("%d started not-launched %s\n", evidenceAttemptLimit, r.Revision))); err != nil {
+					t.Fatal(err)
+				}
+				rec := prReconciler{e: &e, ctx: ctx, number: r.Number, snapRaw: source, snap: prSnapshot{Head: r.Revision}, job: job}
+				stop, err := rec.current("review", *s.Review, "")
+				if err != nil || stop == nil || stop.reason != "attempt-limit" || stop.phase != "prepare" {
+					t.Fatalf("missing evidence retry budget stop: %+v, %v", stop, err)
 				}
 			case "incomplete":
 				if got.Outcome != verification.Incomplete || err != nil || runs != 1 {

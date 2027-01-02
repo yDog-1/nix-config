@@ -246,6 +246,17 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 	write := func(state, phase string) error {
 		return job.Replace(filepath.Base(p.Record), fmt.Sprintf("%d %s %s %s\n", attempt, state, phase, s.Head))
 	}
+	confirmNoPi := func() error {
+		if p.EvidenceReview {
+			// Persist positive no-start evidence before settling the dispatch.
+			// An interrupted prepare or ambiguous exec is not retryable.
+			if err := write("started", "not-launched"); err != nil {
+				return err
+			}
+		}
+		e.confirmExit(ctx)
+		return nil
+	}
 	phase := "prepare"
 	if p.Role == "issue" && preflightErr != nil {
 		phase = "prepare-failed"
@@ -254,13 +265,12 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 	if err := write("started", phase); err != nil {
 		return 1
 	}
-	if preflightErr != nil {
-		// The prepare/prepare-failed record is durable and no Pi started.
-		e.confirmExit(ctx)
+	if preflightErr != nil && confirmNoPi() != nil {
+		return 1
 	}
 	e, log, err := e.attemptLog(p.Job, p.Event, attempt)
 	if err != nil {
-		e.confirmExit(ctx)
+		_ = confirmNoPi()
 		return 1
 	}
 	defer log.Close()
@@ -278,7 +288,9 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 		tree, err = e.PrepareTree(preflight, fetched)
 		cancel()
 		if err != nil {
-			e.confirmExit(ctx)
+			if confirmNoPi() != nil {
+				return 1
+			}
 			return processExit(err)
 		}
 	}
@@ -303,7 +315,9 @@ func (e Engine) runPR(ctx context.Context, number github.Number, role, id, dispa
 		if code == 0 && p.Role == "issue" && p.RepairOwner == "" && write("started", "prepare-failed") != nil {
 			return 1
 		}
-		e.confirmExit(ctx)
+		if confirmNoPi() != nil {
+			return 1
+		}
 		return code
 	}
 	if code != 0 {

@@ -407,10 +407,11 @@ After admission, local state is `waiting` until the same request's report is
 confirmed and the full synthetic profile passes. Only that exact durable
 receipt can make the scheduler select one independent review at the same HEAD.
 A new comment alone, a partial or unconfirmed report, time passing, a changed
-review attempt or revision, or duplicate evidence does not trigger it. A
-started evidence review consumes the HEAD's slot even if interrupted; it is
-not retried. A remaining hold requires human input. Evidence-triggered review
-never proposes or performs an automatic merge.
+review attempt or revision, or duplicate evidence does not trigger it. Only a
+recorded failure that proves the reviewer did not launch permits a retry, up
+to three attempts total. An acknowledged or uncertain launch consumes the
+HEAD's slot even if interrupted. A remaining hold requires human input.
+Evidence-triggered review never proposes or performs an automatic merge.
 
 ## Offline checks
 

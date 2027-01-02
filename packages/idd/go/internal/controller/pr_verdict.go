@@ -329,7 +329,7 @@ func reviewOrigin(s object) string {
 }
 
 func reviewEventMatches(event, origin, head string, attempts int) bool {
-	return eventRE.MatchString(origin) && (event == origin || (attempts == 1 && event == evidenceReviewEvent(head)))
+	return eventRE.MatchString(origin) && (event == origin || (attempts >= 1 && attempts <= evidenceAttemptLimit && event == evidenceReviewEvent(head)))
 }
 
 func resultBound(s object) bool { return s["hold"] != nil || s["origin"] != nil }
@@ -483,8 +483,17 @@ func (t ReviewTransaction) publishReviewResult(ctx context.Context, raw []byte) 
 		startAttempt = strconv.Itoa(attempts)
 		origin := fieldString(s, "origin")
 		if !is(s, "number", strconv.Itoa(t.Number)) || !sameFields(fresh, s, "number", "issue", "linkedIssue") ||
-			!reviewEventMatches(event, origin, head, attempts) || origin != reviewOrigin(fresh) ||
+			!reviewEventMatches(event, origin, head, attempts) ||
 			!reviewResultJournal(filepath.Join(t.Job, event+".event"), attempts, "done", head) {
+			return t.clearReviewStart(event, startAttempt)
+		}
+		// CI or mergeability can temporarily gate the signal off, without
+		// superseding this completed attempt on the same trusted revision.
+		current := reviewOrigin(fresh)
+		if current == "" {
+			return fmt.Errorf("current review signal unavailable")
+		}
+		if current != origin {
 			return t.clearReviewStart(event, startAttempt)
 		}
 	}

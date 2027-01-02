@@ -110,7 +110,7 @@ func (e Engine) planPR(ctx context.Context, number github.Number, snapshot strin
 		}
 		value := p.Event + ":" + revision
 		if evidenceOrigin != "" {
-			value += ":" + evidenceOrigin
+			value += ":" + evidenceOrigin + ":" + strconv.Itoa(p.Attempts)
 		}
 		if p.RepairGeneration != "" {
 			value += ":" + p.RepairGeneration
@@ -215,12 +215,14 @@ func (e Engine) planPR(ctx context.Context, number github.Number, snapshot strin
 		p.DeliveryOnly = true
 		return finish()
 	}
-	if review != "" && !mergeRecord && saved.Event == "" && e.evidencePlan(s, p) {
-		evidenceOrigin = p.Event
-		p.Event = evidenceReviewEvent(s.Head)
-		p.Record = filepath.Join(p.Job, p.Event+".event")
-		p.Attempts, p.EvidenceReview = 0, true
-		return finish()
+	if review != "" && !mergeRecord && saved.Event == "" {
+		if attempts, ok := e.evidencePlan(s, p); ok {
+			evidenceOrigin = p.Event
+			p.Event = evidenceReviewEvent(s.Head)
+			p.Record = filepath.Join(p.Job, p.Event+".event")
+			p.Attempts, p.EvidenceReview = attempts, true
+			return finish()
+		}
 	}
 	return p, 1
 }

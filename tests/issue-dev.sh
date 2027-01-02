@@ -1336,6 +1336,56 @@ test_review_result_retry_skips_stale_result() {
   count review-writes 1
 }
 
+test_evidence_review_retries_confirmed_prelaunch_failure() {
+  [[ -n ${IDD_GO_EXECUTABLE:-} ]] || return 0 # Evidence review is Go-only.
+  pr_candidate_fixture evidence-review-prelaunch-retry
+  set_ci SUCCESS
+  update_pr_node '.reviewDecision = "APPROVED" | {number,headRefOid,repository} as $pr |
+    .commits.nodes[0].commit.statusCheckRollup.contexts.nodes[0] |= (.name = "build" | .checkSuite = {
+      app:{databaseId:15368,slug:"github-actions"},workflowRun:{event:"pull_request",workflow:{id:"W_ci"}},
+      matchingPullRequests:{pageInfo:{hasNextPage:false},nodes:[$pr]}
+    })'
+  local policy="$ISSUE_DEV_STATE/review-check-policy/$TEST_REPO.tsv"
+  mkdir -p -- "${policy%/*}"
+  printf 'required\tW_ci\tpull_request\tbuild\n' > "$policy"
+  : > "$ISSUE_DEV_STATE/merge-enabled"
+  TEST_REVIEW_RESULT="REVIEW-EVIDENCE $head1 synthetic-refusal-control missing"$'\n'"REVIEW-RESULT $head1 WITHHELD tests" detect_pr
+  count pi 1
+  local job="$ISSUE_DEV_STATE/jobs/$TEST_REPO/pr-$TEST_PR" request record
+  local -a holds=("$job/"*.event.hold)
+  [[ ${#holds[@]} == 1 && -f ${holds[0]} ]] || fail 'expected one original evidence hold'
+  jq -e '.Status == "evidence-needed"' "${holds[0]}" >/dev/null || fail 'original hold cannot accept evidence'
+  # Exercise scheduling/checkout separately from the receipt producer: seed
+  # the two durable records written after an authorized, confirmed report.
+  request=$(event_digest 'synthetic-confirmed-report')
+  jq -c --arg request "$request" '{Hold:.,RequestKey:$request,Status:"waiting"}' "${holds[0]}" > "${holds[0]%.hold}.waiting-$request"
+  jq -c --arg request "$request" '{Hold:.,RequestKey:$request,Status:"verified"}' "${holds[0]}" > "${holds[0]%.hold}.receipt"
+  record="$job/$(event_digest "evidence-review:$head1").event"
+
+  TEST_QUEUE_ONLY=1 detect_pr
+  local -a queued
+  mapfile -t queued < <(jq -sr 'last.argv[]' "$TEST_LOG/hc.jsonl")
+  seed push -q "$TEST_URL" ":refs/heads/$TEST_HEAD_REF"
+  local status=0
+  timeout 25 "${queued[@]}" || status=$?
+  assert_eq 1 "$status" 'confirmed fetch failure'
+  assert_eq "1 started not-launched $head1" "$(<"$record")" 'durable no-start proof'
+  count pi 1
+  count merged 0
+
+  publish_head "$head1"
+  timeout 25 "${queued[@]}" # The old dispatch cannot claim the next attempt.
+  count pi 1
+  TEST_REVIEW_RESULT="REVIEW-RESULT $head1 NO-FINDINGS"$'\n'"MERGE $head1" detect_pr
+  count pi 2
+  [[ $(pi_value 1 prompt) == *'one independent same-HEAD review'* ]] || fail 'not an independent evidence review'
+  assert_eq "2 done result $head1" "$(<"$record")" 'confirmed review on retry'
+  [[ ! -e $record.merge ]] || fail 'evidence review created a merge proposal'
+  detect_pr
+  count pi 2
+  count merged 0
+}
+
 test_review_result_skips_failed_or_unknown() {
   pr_candidate_fixture review-result-failed-or-unknown
   set_ci SUCCESS
@@ -2224,7 +2274,7 @@ for test in test_live_issue_status test_live_review_status test_live_start_retri
   test_repair_fetch_failure_is_logged test_repair_handoff_checks_live_base test_pr_discovery_rejects_invalid_nodes \
   test_review_result_without_findings test_review_result_withheld \
   test_review_result_retries_without_pi test_review_result_retry_skips_stale_result \
-  test_review_result_skips_failed_or_unknown test_review_result_revalidates_target \
+  test_evidence_review_retries_confirmed_prelaunch_failure test_review_result_skips_failed_or_unknown test_review_result_revalidates_target \
   test_merge_disabled test_revision_race test_dirty_completion test_merge_final_nonempty_line \
   test_merge_reconciles_without_pi test_pause_during_merge test_outstanding_repair_blocks_merge \
   test_reap_unseen_merge test_repair_same_account_closure_no_progress test_repair_verified_ci_progress test_repair_queued_worker_replay test_repair_blocked_head_rerun_is_not_progress test_repair_hosted_runner_cancellation \
