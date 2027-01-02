@@ -90,7 +90,11 @@ func startInitialDiagnostic(job *journal.LockedJob, d initialDiagnostic) (string
 	return id, job.ReplaceReceipt(initialDiagnosticCurrent, id+"\n")
 }
 
-func readInitialDiagnostic(job *journal.LockedJob, r journal.Initial) (string, initialDiagnostic) {
+type initialDiagnosticReader interface {
+	ReadReceipt(string, int64) (string, error)
+}
+
+func readInitialDiagnostic(job initialDiagnosticReader, r journal.Initial) (string, initialDiagnostic) {
 	fallback := newInitialDiagnostic(r)
 	id, err := job.ReadReceipt(initialDiagnosticCurrent, 64)
 	id = strings.TrimSuffix(id, "\n")

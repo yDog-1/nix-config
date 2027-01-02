@@ -107,8 +107,17 @@ func (d Deployment) lifecycle() (*statedir.Locked, error) {
 
 func current(l *statedir.Locked) (string, error) {
 	value, err := l.Read(manifest, 4096)
+	if err != nil {
+		return "", errSchema
+	}
+	return ParseManifest(value)
+}
+
+// ParseManifest validates the existing lifecycle schema without opening locks
+// or adopting a generation. The root is private observation data.
+func ParseManifest(value string) (string, error) {
 	version, root, ok := strings.Cut(strings.TrimSuffix(value, "\n"), " ")
-	if err != nil || !ok || !strings.HasSuffix(value, "\n") || version != schema || !StorePath(root) {
+	if !ok || !strings.HasSuffix(value, "\n") || version != schema || !StorePath(root) {
 		return "", errSchema
 	}
 	return root, nil
