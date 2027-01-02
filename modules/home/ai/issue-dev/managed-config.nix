@@ -4,6 +4,8 @@
   pi,
   pstackExtension,
   enablePstackRouting,
+  rateWait,
+  enableRateWait,
 }: let
   defaultPi = {
     driver = "pi";
@@ -24,8 +26,14 @@ in {
     implementation =
       defaultPi
       // {
+        executable =
+          if enableRateWait
+          then rateWait.executable
+          else pi;
         extensions =
-          if enablePstackRouting
+          if enableRateWait
+          then [rateWait.extension]
+          else if enablePstackRouting
           then [pstackExtension]
           else [];
       };

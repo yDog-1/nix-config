@@ -81,16 +81,7 @@ in {
         investigation = "status-only";
       };
     };
-    fixture = label: repos: legacy: profile: let
-      manifest = mkManifest (configFor repos profile);
-      snapshot = pkgs.runCommand "idd-fixture-config-${label}" {} ''
-        mkdir -p "$out/prompts"
-        printf '%s\n' ${pkgs.lib.escapeShellArgs repos} > "$out/repos"
-        printf 'immutable %s\n' ${label} > "$out/prompts/implement.md"
-        cp "$out/prompts/implement.md" "$out/prompts/review.md"
-        cp ${manifest} "$out/managed.json"
-      '';
-    in
+    fixtureRunner = legacy: snapshot:
       (pkgs.writeShellScriptBin "issue-dev" ''
         export ISSUE_DEV_LAUNCHER=${builtins.placeholder "out"}/bin/issue-dev
         export ISSUE_DEV_STATE="$XDG_STATE_HOME/issue-dev${pkgs.lib.optionalString (!legacy) "-managed"}"
@@ -101,7 +92,44 @@ in {
       '').overrideAttrs (old: {
         checkPhase = old.checkPhase + ''ln -s ${snapshot} "$out/config"'';
       });
+    fixture = label: repos: legacy: profile: let
+      manifest = mkManifest (configFor repos profile);
+      snapshot = pkgs.runCommand "idd-fixture-config-${label}" {} ''
+        mkdir -p "$out/prompts"
+        printf '%s\n' ${pkgs.lib.escapeShellArgs repos} > "$out/repos"
+        printf 'immutable %s\n' ${label} > "$out/prompts/implement.md"
+        cp "$out/prompts/implement.md" "$out/prompts/review.md"
+        cp ${manifest} "$out/managed.json"
+      '';
+    in
+      fixtureRunner legacy snapshot;
     aRepos = ["yDog-1/widget" "yDog-1/other"];
+    rateSelection = import ../modules/home/ai/issue-dev/launcher.nix {
+      inherit pkgs;
+      issueDevPackage = idd;
+      stateDir = "unused";
+      legacyStateDir = "unused";
+      piPackage = pkgs.writeShellScriptBin "pi" ''exec "$MOCK_ROOT/bin/rate-pi" "$@"'';
+      piLimitsWait = {
+        enable = true;
+        fallback-models = [];
+        prefer-the-same-model = false;
+      };
+    };
+    # Run the real opt-in snapshot with the fake repos and external tools used
+    # by the generation fixture; keep the selected command and links intact.
+    rateSnapshot = rateSelection.snapshot.overrideAttrs (old: {
+      buildCommand =
+        old.buildCommand
+        + ''
+          printf '%s\n' ${pkgs.lib.escapeShellArgs aRepos} > "$out/fixture-repos"
+          mv "$out/fixture-repos" "$out/repos"
+          ${pkgs.lib.getExe pkgs.jq} --argjson repos ${pkgs.lib.escapeShellArg (builtins.toJSON aRepos)} \
+            '.repos = $repos' "$out/managed.json" > "$out/fixture.json"
+          mv "$out/fixture.json" "$out/managed.json"
+        '';
+    });
+    rateLauncher = pkgs.lib.getExe (fixtureRunner false rateSnapshot);
     a = pkgs.lib.getExe (fixture "A" aRepos false defaultProfile);
     bLauncher =
       fixture "B" ["yDog-1/other"] false (defaultProfile
@@ -158,7 +186,7 @@ in {
         grep -Fxq -- ${mockPi} ${fixtureClosure}/store-paths
         grep -Fxq -- ${mockSkill} ${fixtureClosure}/store-paths
         grep -Fxq -- ${mockExtension} ${fixtureClosure}/store-paths
-        python3 -B "$src/idd-generation.py" ${a} ${b} ${poll} ${hookPoll} ${old} ${invalid} ${broken} ${pkgs.lib.getExe skillLauncher} ${pkgs.lib.getExe extensionLauncher}
+        python3 -B "$src/idd-generation.py" ${a} ${b} ${poll} ${hookPoll} ${old} ${invalid} ${broken} ${pkgs.lib.getExe skillLauncher} ${pkgs.lib.getExe extensionLauncher} ${rateLauncher}
         touch "$out"
       '';
 
@@ -193,15 +221,20 @@ in {
         // args);
     disabled = launcherFor {};
     selected = launcherFor {enablePstackRouting = true;};
-    corrupt = command:
-      selected.mkRunner (selected.snapshot.overrideAttrs (old: {
+    rateSelected = launcherFor {
+      piLimitsWait = disabledRateWait // {enable = true;};
+      # Same managed rate-wait executable wrapper, without the host's auth wrapper.
+      piPackage = pkgs.llm-agents.pi;
+    };
+    corrupt = selection: command:
+      selection.mkRunner (selection.snapshot.overrideAttrs (old: {
         buildCommand = old.buildCommand + "\n" + command;
       }));
-    missingHook = corrupt ''rm "$out/pstack-routing.mjs"'';
-    wrongHook = corrupt ''ln -sfn ${pkgs.writeText "wrong-routing.mjs" "// not the selected hook"} "$out/pstack-routing.mjs"'';
-    wrongPi = corrupt ''ln -sfn ${pkgs.lib.getExe pkgs.llm-agents.pi} "$out/pstack-pi"'';
-    rateWaitHook = pkgs.writeText "pi-limits-wait.mjs" ''throw new Error("must not load");'';
-    unapprovedWait = corrupt ''substituteInPlace "$out/managed.json" --replace-fail ${selected.pstackExtension} ${rateWaitHook}'';
+    missingHook = corrupt selected ''rm "$out/pstack-routing.mjs"'';
+    wrongHook = corrupt selected ''ln -sfn ${pkgs.writeText "wrong-routing.mjs" "// not the selected hook"} "$out/pstack-routing.mjs"'';
+    wrongPi = corrupt selected ''ln -sfn ${pkgs.lib.getExe pkgs.llm-agents.pi} "$out/pstack-pi"'';
+    unapprovedWait = corrupt selected ''substituteInPlace "$out/managed.json" --replace-fail ${selected.pstackExtension} ${rateSelected.rateWait.extension}'';
+    wrongRatePi = corrupt rateSelected ''ln -sfn ${rateSelected.pi} "$out/rate-wait-pi"'';
     disabledRateWait = {
       enable = false;
       fallback-models = [];
@@ -211,8 +244,14 @@ in {
       !(builtins.tryEval (launcherFor {piLimitsWait = disabledRateWait // override;}).repos).success;
     configNames = builtins.filter (pkgs.lib.hasPrefix "issue-dev/") (builtins.attrNames configFile);
   in
-    assert rejectsRateWait {enable = true;};
+    assert rejectsRateWait {enable = "true";};
+    assert !(builtins.tryEval
+      (launcherFor {
+        enablePstackRouting = true;
+        piLimitsWait = disabledRateWait // {enable = true;};
+      }).repos).success;
     assert rejectsRateWait {
+      enable = true;
       fallback-models = [
         {
           provider = "fixture";
@@ -220,7 +259,10 @@ in {
         }
       ];
     };
-    assert rejectsRateWait {prefer-the-same-model = true;};
+    assert rejectsRateWait {
+      enable = true;
+      prefer-the-same-model = true;
+    };
     assert configNames == ["issue-dev/managed.json" "issue-dev/prompts/implement.md" "issue-dev/prompts/review.md" "issue-dev/repos"];
     assert config.systemd.user.services.issue-dev-poll.Unit.ConditionPathExists == "${config.xdg.stateHome}/issue-dev-managed/enabled";
     assert config.systemd.user.services.issue-dev-project.Unit.ConditionPathExists == "${config.xdg.configHome}/issue-dev/project.json";
@@ -282,21 +324,30 @@ in {
         approved_hook = Path("${selected.pstackExtension}")
         approved_pi = Path("${selected.pi}")
 
-        def check_resources(snapshot, profiles, enabled):
+        approved_rate = Path("${rateSelected.rateWait.extension}")
+
+        def check_resources(snapshot, profiles, mode):
             for role in ("implementation", "repair", "review"):
                 profile = profiles[role]
-                expected = [str(approved_hook)] if enabled and role == "implementation" else []
-                assert profile["skills"] == [] and profile["extensions"] == expected, profile
-            hook_link, pi_link = (snapshot / name for name in ("pstack-routing.mjs", "pstack-pi"))
-            if enabled:
-                assert hook_link.readlink() == approved_hook and approved_hook.is_file(), hook_link
-                assert pi_link.readlink() == approved_pi, pi_link
-                assert profiles["implementation"]["executable"] == str(approved_pi), profiles
-            else:
-                assert not hook_link.is_symlink() and not pi_link.is_symlink(), snapshot
+                assert profile["skills"] == [], profile
+                assert len(profile["extensions"]) == int(mode != "off" and role == "implementation"), profile
+            for name, pair in (("pstack", ("pstack-routing.mjs", "pstack-pi")),
+                               ("rate", ("rate-wait.ts", "rate-wait-pi"))):
+                hook_link, pi_link = (snapshot / filename for filename in pair)
+                if mode == name:
+                    hook, exe = hook_link.readlink(), pi_link.readlink()
+                    profile = profiles["implementation"]
+                    assert profile["extensions"] == [str(hook)] and hook.is_file(), hook
+                    assert profile["executable"] == str(exe), profile
+                    assert hook == (approved_hook if mode == "pstack" else approved_rate), hook
+                    if mode == "pstack":
+                        assert exe == approved_pi, exe
+                else:
+                    assert not hook_link.is_symlink() and not pi_link.is_symlink(), snapshot
 
         profiles = managed["profiles"]
-        check_resources(snapshot, profiles, bool(profiles["implementation"]["extensions"]))
+        mode = "rate" if (snapshot / "rate-wait.ts").is_symlink() else "pstack" if (snapshot / "pstack-routing.mjs").is_symlink() else "off"
+        check_resources(snapshot, profiles, mode)
         assert exports["ISSUE_DEV_PROMPTS"] == str(snapshot / "prompts"), runner
         # Validate the installed snapshot with the real parser, but give the
         # binary a disposable disabled state and no credentials or tool PATH.
@@ -308,19 +359,21 @@ in {
             assert validation.returncode == 0 and not list(Path(disabled).iterdir()), validation
         # Launch the same packaged wrapper with synthetic disabled state. It
         # parses the snapshot before checking enabled and never reaches GitHub or Pi.
-        for exe, enabled, rejected in (
-            ("${pkgs.lib.getExe disabled.runner}", False, False),
-            ("${pkgs.lib.getExe selected.runner}", True, False),
-            ("${pkgs.lib.getExe missingHook}", True, True),
-            ("${pkgs.lib.getExe wrongHook}", True, True),
-            ("${pkgs.lib.getExe wrongPi}", True, True),
-            ("${pkgs.lib.getExe unapprovedWait}", True, True),
+        for exe, mode, rejected in (
+            ("${pkgs.lib.getExe disabled.runner}", "off", False),
+            ("${pkgs.lib.getExe selected.runner}", "pstack", False),
+            ("${pkgs.lib.getExe rateSelected.runner}", "rate", False),
+            ("${pkgs.lib.getExe missingHook}", "pstack", True),
+            ("${pkgs.lib.getExe wrongHook}", "pstack", True),
+            ("${pkgs.lib.getExe wrongPi}", "pstack", True),
+            ("${pkgs.lib.getExe unapprovedWait}", "pstack", True),
+            ("${pkgs.lib.getExe wrongRatePi}", "rate", True),
         ):
             root = Path(exe).parent.parent
             fixture = (root / "config").readlink()
             fixture_profiles = json.loads((fixture / "managed.json").read_text())["profiles"]
             if not rejected:
-                check_resources(fixture, fixture_profiles, enabled)
+                check_resources(fixture, fixture_profiles, mode)
             with tempfile.TemporaryDirectory() as home:
                 validation = subprocess.run([exe, "schedule-initial", repos[0]],
                                             capture_output=True, text=True, env={"HOME": home, "PATH": ""}, timeout=10)
@@ -363,6 +416,7 @@ in {
             assert batch.partition(fragment)[2] == single_pr.partition(fragment)[2], query
         print("issue-dev generated repository config and PR queries passed")
         PY
+        python3 -B ${../tests/idd-rate-wait-launch.py} ${rateSelected.snapshot} ${../tests/idd-pstack-provider.mjs}
         touch "$out"
       '';
 

@@ -16,6 +16,11 @@
     legacyStateDir = "${config.xdg.stateHome}/issue-dev";
     # Leave off until the owner separately confirms an implementation-only rollout.
     enablePstackRouting = false;
+    piLimitsWait = {
+      enable = false;
+      fallback-models = [];
+      prefer-the-same-model = false;
+    };
   };
   inherit (launcher) repos runner snapshot;
 

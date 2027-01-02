@@ -5,7 +5,7 @@
   stateDir,
   legacyStateDir,
   enablePstackRouting ? false,
-  # No ambient or upstream settings may enable a model/provider substitute.
+  # Implementation-only; no ambient settings may enable a substitute.
   piLimitsWait ? {
     enable = false;
     fallback-models = [];
@@ -19,17 +19,21 @@
     pi = piPackage.iddRoutingPi or (throw "managed pstack requires the reviewed Pi wrapper");
   };
   pstackExtension = "${pstackBundle}/pstack-routing.mjs";
-  managedConfig = assert lib.assertMsg (piLimitsWait
-    == {
-      enable = false;
-      fallback-models = [];
-      prefer-the-same-model = false;
-    }) ''
-    Managed Pi must keep pi-limits-wait 0.6.29 disabled with fallback-models = []
-    and prefer-the-same-model = false. The package reads ambient fallback
-    settings and has no finite rate-limit retry and elapsed-time budget.
-  '';
-    import ./managed-config.nix {inherit pi pstackExtension enablePstackRouting;};
+  rateWait = import ../../../../packages/idd/rate-wait.nix {inherit pkgs pi;};
+  managedConfig =
+    assert lib.assertMsg (builtins.isBool (piLimitsWait.enable or null)
+      && piLimitsWait
+      == {
+        inherit (piLimitsWait) enable;
+        fallback-models = [];
+        prefer-the-same-model = false;
+      }) "Managed Pi rate waiting requires fallback-models = [] and prefer-the-same-model = false.";
+    assert lib.assertMsg (!(piLimitsWait.enable && enablePstackRouting))
+    "Select at most one managed implementation extension.";
+      import ./managed-config.nix {
+        inherit pi pstackExtension enablePstackRouting rateWait;
+        enableRateWait = piLimitsWait.enable;
+      };
   inherit (managedConfig) repos;
   manifest = import ../../../../packages/idd/managed-manifest.nix {inherit pkgs;} managedConfig;
   repoFile = pkgs.writeText "issue-dev-repos" (lib.concatLines repos);
@@ -39,9 +43,13 @@
     cp ${repoFile} "$out/repos"
     cp ${./implement.md} "$out/prompts/implement.md"
     cp ${./review.md} "$out/prompts/review.md"
-    ${lib.optionalString (managedConfig.profiles.implementation.extensions == [pstackExtension]) ''
+    ${lib.optionalString enablePstackRouting ''
       ln -s ${pstackExtension} "$out/pstack-routing.mjs"
       ln -s ${pi} "$out/pstack-pi"
+    ''}
+    ${lib.optionalString piLimitsWait.enable ''
+      ln -s ${rateWait.extension} "$out/rate-wait.ts"
+      ln -s ${rateWait.executable} "$out/rate-wait-pi"
     ''}
   '';
   mkRunner = snapshot:
@@ -60,6 +68,6 @@
       checkPhase = old.checkPhase + ''ln -s ${snapshot} "$out/config"'';
     });
 in {
-  inherit mkRunner pi pstackExtension repos snapshot;
+  inherit mkRunner pi pstackExtension rateWait repos snapshot;
   runner = mkRunner snapshot;
 }
