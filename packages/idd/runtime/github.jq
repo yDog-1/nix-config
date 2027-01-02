@@ -233,15 +233,20 @@ def ordinary_ci($result; $rollup; $contexts; $legacy):
     | ([$identified[] | select(.class == "release")]) as $release
     | ([$checkPolicy.Rules[] | select(.Class == "required") | rule_key] - [$required[].key]) as $missing
     | ([$checkPolicy.Rules[] | select(.Class == "release") | rule_key]) as $expected_release
+    # runAttempt is the workflow's current attempt, not each check's attempt.
+    # A partial rerun can retain older jobs while reporting the latest attempt
+    # on every row. Without attempt-specific job membership, hold those results.
+    | (any($rows[]; .class == "required" and .problem == null and .run[1] > 1)) as $required_rerun
     | ([ $rows[].problem | select(. != null) ]
        + [select(any($groups[]; length != 1) or ($rows | map(.id) | map(select(. != null)) | length != (unique | length))) | "duplicate-check"]
        + [select($required | unambiguous_run | not) | "ambiguous-required-run"]
+       + [select($required_rerun) | "required-rerun-attempt-unverified"]
        + [select($missing != []) | "required-check-missing"]
        + [select($rollup.state != "SUCCESS" and all($rows[]; .outcome == "success" or .outcome == "neutral"))
           | "rollup-disagreement"] | unique) as $unverified
     | ($rows | map(select(.problem != null or .class == "required") | .context)) as $eligible
     | {ci: {success: ($unverified == [] and all($required[]; .outcome == "success")),
-            failure: (any($eligible[]; check == "failure") and all($eligible[]; check != "pending"))},
+            failure: (($required_rerun | not) and any($eligible[]; check == "failure") and all($eligible[]; check != "pending"))},
        contexts: $eligible,
        # Do not credit a legacy display-name match as exact workflow/job progress.
        evidence: {failedChecks: [select($unverified == []) | $required[] | select(.context.conclusion == "FAILURE") | required_evidence_id] | sort,
@@ -249,6 +254,7 @@ def ordinary_ci($result; $rollup; $contexts; $legacy):
                   cancelledChecks: [select($unverified == []) | $required[] | select(.context.conclusion == "CANCELLED") | required_evidence_id] | sort},
        report: {blockers: ($unverified + [$required[] | select(.outcome != "success") | "required-check-\(.outcome)"] | unique),
                 release: (if $expected_release == [] then "not-configured"
+                  elif any($release[]; .run[1] > 1) then "rerun-attempt-unverified"
                   elif ($expected_release - [$release[] | select(.outcome == "success") | .key]) == []
                     and ($release | unambiguous_run) then "passing" else "not-passing" end),
                 supplemental: ([$rows[] | select(.class == "supplemental" and .problem == null) | .outcome] | unique)}}

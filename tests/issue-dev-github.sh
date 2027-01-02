@@ -142,10 +142,19 @@ mutate_mixed '.contexts.nodes[0].checkSuite.workflowRun.createdAt = "2025-12-01T
 assert_pr 'run that predates PR is stale' '.review == null and (.ordinaryCI.blockers | index("pr-association-unverified")) != null'
 mutate_mixed '.contexts.nodes += [.contexts.nodes[0] | .id="old-job"] | .contexts.totalCount += 1'
 assert_pr 'duplicate exact job identity is ambiguous' '.review == null and (.ordinaryCI.blockers | index("duplicate-check")) != null'
-mutate_mixed '.contexts.nodes[0].checkSuite.workflowRun.runAttempt = 2'
-assert_pr 'cannot assemble required jobs across attempts' '.review == null and .ordinaryCI.blockers == ["ambiguous-required-run"]'
-mutate_mixed '.contexts.nodes[:2] |= map(.id += "_rerun" | .checkSuite.workflowRun.runAttempt = 2)'
-assert_pr 'one coherent rerun may satisfy required job inventory' '.review != null and .repair == null'
+mutate_mixed '.contexts.nodes[0].checkSuite.workflowRun.id += "_other_run"'
+assert_pr 'cannot assemble required jobs across workflow runs' '.review == null and .ordinaryCI.blockers == ["ambiguous-required-run"]'
+# Only the first job was replaced; both now report the same current runAttempt.
+mutate_mixed '.contexts.nodes[0].id += "_rerun" | .contexts.nodes[:2] |= map(.checkSuite.workflowRun.runAttempt = 2)'
+assert_pr 'partial rerun with plausible green jobs has no attempt membership proof' '.review == null and .repair == null and
+  .ordinaryCI.blockers == ["required-rerun-attempt-unverified"] and .repairEvidence.passedChecks == []'
+fixture=$(jq '.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[1].conclusion = "FAILURE"' <<< "$fixture")
+assert_pr 'unverified earlier-attempt failure cannot spend repair budget' '.review == null and .repair == null and .repairEvidence.failedChecks == []'
+mutate_mixed '.contexts.nodes[3] |= (.conclusion = "SUCCESS" | .checkSuite.workflowRun.runAttempt = 2)'
+assert_pr 'release rerun is not passing evidence and does not block ordinary review' '.review != null and .repair == null and
+  .ordinaryCI.release == "rerun-attempt-unverified"'
+mutate_mixed '.contexts.nodes[:2] |= map(.id += "_fresh" | .checkSuite.workflowRun.id += "_fresh")'
+assert_pr 'a fresh complete first attempt on the same HEAD can pass' '.review != null and .repair == null'
 [[ $(pr_snapshot 87 "$check_policy" | jq -r .review) == "$ordinary_review" ]]
 for change in '.contexts.pageInfo.hasNextPage = true' '.contexts.totalCount += 1' 'del(.contexts.totalCount)'; do
   mutate_mixed "$change"

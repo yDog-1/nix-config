@@ -460,7 +460,10 @@ exact CheckRun job name. Include the complete required-check inventory.
 Required jobs must pass in `pull_request` mode. IDD verifies the GitHub Actions
 provider, repository and suite commit, and checks that the run belongs to the
 current PR at its exact HEAD. It requires a complete check inventory, and does
-not combine required jobs from different runs or rerun attempts of one workflow.
+not combine required jobs from different runs of one workflow. The rollup gives
+the workflow's current attempt, not each job's attempt. IDD therefore does not
+use required or release jobs from reruns as passing evidence. Unverifiable
+required reruns also do not trigger CI source repair or earn repair progress.
 There are no wildcards or workflow display-name matches. A skipped, pending,
 missing, duplicate, or unassociated required check cannot pass this gate.
 

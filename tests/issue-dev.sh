@@ -61,7 +61,10 @@ issue_snapshot() {
   cat "$ISSUE_DEV_CONFIG/issue.json"
 }
 pr_snapshot() {
-  [[ $# == 1 && $1 == "$TEST_PR" ]] || return 2
+  [[ $# -ge 1 && $# -le 2 && $1 == "$TEST_PR" ]] || return 2
+  # These fixtures supply an already-normalized snapshot. Tests with a real
+  # check policy use enable_pr_candidate_fixture and the actual normalizer.
+  jq -e '.Rules == null' <<< "${2:-null}" >/dev/null || return 2
   if [[ ${TEST_PAUSE_ON_MERGE_SNAPSHOT:-0} == 1 && -e $TEST_LOG/pi-verdict ]]; then
     rm -f -- "$ISSUE_DEV_STATE/merge-enabled"
   fi
@@ -1401,6 +1404,12 @@ test_ordinary_review_ignores_identified_rehearsal_failure() {
   TEST_REVIEW_RESULT="REVIEW-RESULT $head1 WITHHELD device" detect_pr
   count pi 1
   assert_pi_worktree 0 "pr-$TEST_PR" "$head1"
+
+  jq '.mixed | .commits.nodes[0].commit.statusCheckRollup.contexts.nodes[:4] |=
+    map(.checkSuite.workflowRun.runAttempt = 2)' "$TEST_LOG/rollups.json" > "$ISSUE_DEV_CONFIG/pr-node.json"
+  detect_pr
+  count hc 1
+  count pi 1
 
   jq '.mixed' "$TEST_LOG/rollups.json" > "$ISSUE_DEV_CONFIG/pr-node.json"
   : > "$ISSUE_DEV_STATE/merge-enabled"
