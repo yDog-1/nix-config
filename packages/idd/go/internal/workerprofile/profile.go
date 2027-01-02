@@ -32,7 +32,7 @@ type Profiles map[Role]Command
 type Command struct {
 	Executable string
 	Options    []string
-	Extension  string // the generation-approved inline pstack hook, if selected
+	Extension  string // the generation-approved implementation extension, if selected
 }
 
 // Load binds the snapshot to the same store root that identifies and pins the
@@ -62,9 +62,14 @@ func Load(root, snapshot string) (Profiles, error) {
 	return parse(raw, string(projection), immutableExecutable, func(executable, extension string) bool {
 		// Neither a store path nor a manifest selection alone approves code.
 		// These two links are emitted together by the trusted snapshot build.
-		pi, piErr := os.Readlink(filepath.Join(snapshot, "pstack-pi"))
-		hook, hookErr := os.Readlink(filepath.Join(snapshot, "pstack-routing.mjs"))
-		return piErr == nil && hookErr == nil && pi == executable && hook == extension && immutableFile(hook, 0)
+		for _, pair := range [][2]string{{"pstack-pi", "pstack-routing.mjs"}, {"rate-wait-pi", "rate-wait.ts"}} {
+			pi, piErr := os.Readlink(filepath.Join(snapshot, pair[0]))
+			hook, hookErr := os.Readlink(filepath.Join(snapshot, pair[1]))
+			if piErr == nil && hookErr == nil && pi == executable && hook == extension {
+				return immutableFile(hook, 0)
+			}
+		}
+		return false
 	})
 }
 
@@ -98,7 +103,7 @@ func object(raw []byte, names ...string) (map[string]json.RawMessage, error) {
 	return fields, nil
 }
 
-func parse(raw []byte, projection string, checkExecutable func(string) bool, approvePstack func(string, string) bool) (Profiles, error) {
+func parse(raw []byte, projection string, checkExecutable func(string) bool, approveExtension func(string, string) bool) (Profiles, error) {
 	if len(raw) > maxManifest || !utf8.Valid(raw) {
 		return nil, errors.New("invalid managed.json encoding or size")
 	}
@@ -132,7 +137,7 @@ func parse(raw []byte, projection string, checkExecutable func(string) bool, app
 	}
 	profiles := make(Profiles, 3)
 	for _, role := range []Role{Implementation, Repair, Review} {
-		profile, err := parseCommand(roles[string(role)], role, checkExecutable, approvePstack)
+		profile, err := parseCommand(roles[string(role)], role, checkExecutable, approveExtension)
 		if err != nil {
 			return nil, fmt.Errorf("%s profile: %w", role, err)
 		}
@@ -141,7 +146,7 @@ func parse(raw []byte, projection string, checkExecutable func(string) bool, app
 	return profiles, nil
 }
 
-func parseCommand(raw []byte, role Role, checkExecutable func(string) bool, approvePstack func(string, string) bool) (Command, error) {
+func parseCommand(raw []byte, role Role, checkExecutable func(string) bool, approveExtension func(string, string) bool) (Command, error) {
 	fields, err := object(raw, "driver", "executable", "args", "skills", "extensions")
 	if err != nil {
 		return Command{}, err
@@ -184,7 +189,7 @@ func parseCommand(raw []byte, role Role, checkExecutable func(string) bool, appr
 			continue
 		}
 		if key != "extensions" || role != Implementation || len(paths) != 1 ||
-			approvePstack == nil || !approvePstack(executable, paths[0]) {
+			approveExtension == nil || !approveExtension(executable, paths[0]) {
 			return Command{}, fmt.Errorf("%s: no managed Pi bundles are approved for this selection; set %s = [] in managed-config.nix and rebuild", key, key)
 		}
 		command.Extension = paths[0]
