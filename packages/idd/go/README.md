@@ -457,13 +457,38 @@ the checkout. Each line has four tab-separated fields: `required`,
 `supplemental`, or `release`; the GitHub Actions workflow's GraphQL node ID;
 the exact Actions event (such as `pull_request` or `workflow_dispatch`); and the
 exact CheckRun job name. Include the complete required-check inventory.
-Required jobs must pass in `pull_request` mode, with a complete association to
-exactly the current PR and HEAD. No wildcards or display-name matching for
-workflows. Unrecognized rows, duplicate identities, ambiguous PR associations,
-and incomplete policy hold the review. A supplemental rehearsal is not release
-validation. The ordinary PR CI and repair gates still
-apply, including when a supplemental failure prevents the ordinary gate from
-passing. This file does not configure or override GitHub branch protection.
+Required jobs must pass in `pull_request` mode. IDD verifies the GitHub Actions
+provider, repository and suite commit, and checks that the run belongs to the
+current PR at its exact HEAD. It requires a complete check inventory, and does
+not combine required jobs from different runs of one workflow. The rollup gives
+the workflow's current attempt, not each job's attempt. IDD therefore does not
+use required or release jobs from reruns as passing evidence. Unverifiable
+required reruns neither trigger CI source repair nor earn repair progress, but a
+verified required failure in an independent workflow can still trigger repair.
+There are no wildcards or workflow display-name matches. A skipped, pending,
+missing, duplicate, or unassociated required check cannot pass this gate.
+
+With this policy, the Go controller can admit ordinary review even if a verified
+supplemental or release job on the same HEAD did not pass. Those jobs do not
+trigger CI source repair or earn repair progress. An unclassified check can still
+block review and retain the legacy failure signal; it is not presumed optional.
+Absent, unreadable or invalid policy leaves the legacy aggregate gate in place.
+The controller logs why an ordinary CI gate is blocked. Released or rehearsed
+outcomes remain separate: a supplemental pass is not release validation, and
+evidence-triggered review still requires any configured release checks to pass.
+Merge still requires the legacy aggregate check and GitHub's merge gates. This
+file does not configure or override branch protection, approvals, or stop records.
+
+After merge and passing `main` CI, apply only in a separately authorized managed
+Home Manager generation handover. Verify that the active controller **and** its
+PR discovery query come from the new generation. Before resuming scheduling,
+the owner should compare the target repo's `STATE/review-check-policy/OWNER/REPO.tsv`
+with the applicable protected-branch checks and the read-only Actions/PR metadata
+for the exact PR and HEAD. Include explicit rows for every required job and all
+other observed workflow/event/job tuples; classify release jobs separately.
+Confirm that the active query returns the complete inventory and associations.
+Do not run `detect-pr` as a dry run: it can dispatch an authorized worker. An
+upgrade or a policy change is not approval and cannot override an existing stop.
 
 The owner can use the same explicit CLI and owner comment described above for
 an `evidence-needed` PR status. If a supported diagnosis was held on a check or

@@ -86,7 +86,7 @@ _issue_dev_snapshot() {
   else
     response=$(gh api graphql "${args[@]}") || return
   fi
-  _issue_dev_normalize "$kind" "$requested" <<<"$response"
+  _issue_dev_normalize "$kind" "$requested" "${ordinary_check_policy:-null}" <<<"$response"
 } 2>/dev/null
 
 # Complete an overflowing Conversation connection without dropping owner
@@ -148,7 +148,7 @@ _issue_dev_normalize() {
     # No fallback is needed for Issue snapshots.
     jq -ces 'select(length == 1) | .[0]'
   fi | jq -ces --arg kind "$kind" --arg repo "$repo" --arg number "$requested" --arg head "issue-dev/issue-$requested" \
-    -f "$runtime_dir/github.jq"
+    --argjson checkPolicy "${3:-null}" -f "$runtime_dir/github.jq"
 } 2>/dev/null
 
 issue_snapshot() {
@@ -323,14 +323,14 @@ merged_pr_for_issue() {
 }
 
 pr_snapshot() {
-  local snapshot
+  local snapshot ordinary_check_policy=${2:-null}
   snapshot=$(_issue_dev_snapshot pr "$1") || return
   _issue_dev_fingerprint "$snapshot"
 }
 
 pr_candidate_snapshot() {
   local snapshot
-  snapshot=$(_issue_dev_normalize pr-candidate "") || return
+  snapshot=$(_issue_dev_normalize pr-candidate "" "${1:-null}") || return
   _issue_dev_fingerprint "$snapshot"
 }
 

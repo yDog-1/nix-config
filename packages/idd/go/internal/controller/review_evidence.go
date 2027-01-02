@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"idd/internal/github"
 	"idd/internal/statedir"
@@ -158,6 +160,20 @@ func writeEvidenceState(path string, v any) error {
 }
 
 type evidenceCheckID struct{ Workflow, Mode, Job string }
+type checkRule struct {
+	evidenceCheckID
+	Class string
+}
+
+type ordinaryCheckPolicy struct {
+	Reason string
+	Rules  []checkRule
+}
+
+type ordinaryCheckState struct {
+	Blockers []string
+	Release  string
+}
 type evidenceCheck struct {
 	evidenceCheckID
 	Outcome   string
@@ -169,31 +185,53 @@ var workflowMode = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 
 const pullRequestMode = "pull_request"
 
-// This policy is local owner configuration, never read from the PR tree or a
-// comment. Every observed row must match one exact workflow ID, mode and job.
-// Classification is additive: it cannot replace the existing CI/repair gates.
-func reviewCheckPolicy(state, repo string, s prIntakeSnapshot) string {
-	b, err := readStateFile(filepath.Join(state, "review-check-policy", repo+".tsv"), 16<<10)
-	if err != nil || len(s.ReviewChecks) == 0 {
-		return "check-policy"
+// Local owner configuration, never read from a PR tree or comment. Share the
+// parser between the ordinary CI adapter and the evidence-review gate.
+func loadOrdinaryCheckPolicy(state, repo string) ordinaryCheckPolicy {
+	if !filepath.IsAbs(state) || !github.ValidRepo(repo) {
+		return ordinaryCheckPolicy{Reason: "policy-unavailable"}
 	}
-	policy := map[evidenceCheckID]string{}
+	b, err := readStateFile(filepath.Join(state, "review-check-policy", repo+".tsv"), 16<<10)
+	if errors.Is(err, os.ErrNotExist) {
+		return ordinaryCheckPolicy{Reason: "policy-missing"}
+	}
+	if err != nil {
+		return ordinaryCheckPolicy{Reason: "policy-unavailable"}
+	}
+	if !utf8.Valid(b) {
+		return ordinaryCheckPolicy{Reason: "policy-invalid"}
+	}
+	var rules []checkRule
+	seen := map[evidenceCheckID]bool{}
 	required := false
 	for _, line := range strings.Split(strings.TrimSuffix(string(b), "\n"), "\n") {
 		f := strings.Split(line, "\t")
-		if len(f) != 4 || !workflowNodeID.MatchString(f[1]) || !workflowMode.MatchString(f[2]) || strings.TrimSpace(f[3]) != f[3] || f[3] == "" ||
+		if len(f) != 4 || !workflowNodeID.MatchString(f[1]) || !workflowMode.MatchString(f[2]) || strings.TrimSpace(f[3]) != f[3] || f[3] == "" || strings.IndexFunc(f[3], unicode.IsControl) >= 0 ||
 			(f[0] != "required" && f[0] != "supplemental" && f[0] != "release") || (f[0] == "required" && f[2] != pullRequestMode) {
-			return "check-policy"
+			return ordinaryCheckPolicy{Reason: "policy-invalid"}
 		}
 		id := evidenceCheckID{f[1], f[2], f[3]}
-		if policy[id] != "" {
-			return "check-policy"
+		if seen[id] {
+			return ordinaryCheckPolicy{Reason: "policy-invalid"}
 		}
-		policy[id] = f[0]
+		seen[id] = true
+		rules = append(rules, checkRule{id, f[0]})
 		required = required || f[0] == "required"
 	}
 	if !required {
+		return ordinaryCheckPolicy{Reason: "policy-invalid"}
+	}
+	return ordinaryCheckPolicy{Rules: rules}
+}
+
+func reviewCheckPolicy(state, repo string, s prIntakeSnapshot) string {
+	cfg := loadOrdinaryCheckPolicy(state, repo)
+	if cfg.Reason != "" || len(s.ReviewChecks) == 0 {
 		return "check-policy"
+	}
+	policy := map[evidenceCheckID]string{}
+	for _, rule := range cfg.Rules {
+		policy[rule.evidenceCheckID] = rule.Class
 	}
 	seen := map[evidenceCheckID]string{}
 	for _, row := range s.ReviewChecks {
@@ -210,7 +248,10 @@ func reviewCheckPolicy(state, repo string, s prIntakeSnapshot) string {
 		}
 		release = release || (class == "release" && seen[id] != "success")
 	}
-	if release {
+	if s.OrdinaryCI != nil && len(s.OrdinaryCI.Blockers) != 0 {
+		return "check-policy"
+	}
+	if release || (s.OrdinaryCI != nil && s.OrdinaryCI.Release != "passing" && s.OrdinaryCI.Release != "not-configured") {
 		return "release-check"
 	}
 	if s.Review == nil || *s.Review == "" || s.Repair != nil || s.Draft == nil || *s.Draft {

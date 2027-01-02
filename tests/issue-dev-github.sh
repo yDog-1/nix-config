@@ -28,12 +28,12 @@ gh() {
 
 assert_pr() {
   local scenario=$1 output candidate
-  output=$(pr_snapshot 87) || { printf 'FAIL [%s]: snapshot failed\n' "$scenario" >&2; exit 1; }
+  output=$(pr_snapshot 87 "${check_policy:-null}") || { printf 'FAIL [%s]: snapshot failed\n' "$scenario" >&2; exit 1; }
   jq -e ".number == 87 and ($2)" <<< "$output" >/dev/null || {
     printf 'FAIL [%s]: %s\n' "$scenario" "$output" >&2
     exit 1
   }
-  candidate=$(jq -c '.data.repository.pullRequest' <<< "$fixture" | pr_candidate_snapshot) || {
+  candidate=$(jq -c '.data.repository.pullRequest' <<< "$fixture" | pr_candidate_snapshot "${check_policy:-null}") || {
     printf 'FAIL [%s]: raw candidate snapshot failed\n' "$scenario" >&2
     exit 1
   }
@@ -80,6 +80,87 @@ fixture=$(jq '.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRo
 assert_pr 'partially listed associations are not proof' '.reviewChecks[0].prMatched == false'
 fixture=$(jq '.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[0].checkSuite.matchingPullRequests.nodes[0].repository.nameWithOwner = "other/widget"' <<< "$workflow_pr")
 assert_pr 'an unrelated PR is not proof' '.reviewChecks[0].prMatched == false'
+
+mixed_policy='{"Reason":"","Rules":[
+  {"Class":"required","Workflow":"W_ci","Mode":"pull_request","Job":"build"},
+  {"Class":"required","Workflow":"W_ci","Mode":"pull_request","Job":"tests"},
+  {"Class":"supplemental","Workflow":"W_ci","Mode":"push","Job":"build"},
+  {"Class":"release","Workflow":"W_release","Mode":"workflow_dispatch","Job":"build"}]}'
+mixed=$(jq '.data.repository.pullRequest |= (
+  .id = "PR_fixture" | .repository.id = "R_fixture" | .createdAt = "2026-01-01T00:00:00Z"
+  | {id,number,headRefOid,headRefName,repository} as $pr
+  | def job($workflow; $mode; $name; $outcome):
+      {__typename:"CheckRun",id:([$workflow,$mode,$name] | join("_")),name:$name,status:"COMPLETED",conclusion:$outcome,checkSuite:{
+        app:{id:"A_actions",databaseId:15368,slug:"github-actions"},repository:$pr.repository,
+        commit:{oid:$pr.headRefOid},branch:{name:$pr.headRefName},
+        workflowRun:{id:($workflow + "_" + $mode),runAttempt:1,createdAt:"2026-01-01T00:01:00Z",event:$mode,workflow:{id:$workflow}},
+        matchingPullRequests:{totalCount:1,pageInfo:{hasNextPage:false},nodes:[$pr]}}};
+    .commits.nodes[0].commit.statusCheckRollup |= (.state = "FAILURE" | .contexts.totalCount = 4 | .contexts.nodes = [
+      job("W_ci";"pull_request";"build";"SUCCESS"), job("W_ci";"pull_request";"tests";"SUCCESS"),
+      job("W_ci";"push";"build";"FAILURE"), job("W_release";"workflow_dispatch";"build";"FAILURE")]))' <<< "$pr")
+fixture=$mixed
+check_policy='{"Reason":"policy-missing"}'
+assert_pr 'no local policy: legacy aggregate gate' '.review == null and .repair != null and .ordinaryCI.blockers == ["policy-missing"]'
+check_policy='{"Reason":"policy-invalid"}'
+assert_pr 'invalid policy does not relax ordinary CI' '.review == null and .repair != null and .ordinaryCI.blockers == ["policy-invalid"]'
+check_policy=$mixed_policy
+assert_pr 'same display name across modes and workflows; merge and release remain blocked' '
+  .review != null and .repair == null and (.mergeReady | not) and .ordinaryCI ==
+  {blockers:[],release:"not-passing",supplemental:["failure"]} and .repairEvidence ==
+  {failedChecks:[],passedChecks:(["build","tests" | ["RequiredActionsJob","W_ci","pull_request",.] | tojson])}'
+ordinary_review=$(pr_snapshot 87 "$check_policy" | jq -r .review)
+mutate_mixed() {
+  fixture=$(jq ".data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup |= ($1)" <<< "$mixed")
+}
+mutate_mixed 'del(.contexts.nodes[3]) | .contexts.totalCount -= 1 | .contexts.nodes[2].conclusion = "SUCCESS" | .state = "SUCCESS"'
+assert_pr 'passing rehearsal is not missing release evidence' '.review != null and .repair == null and .ordinaryCI.release == "not-passing"'
+mutate_mixed '.contexts.nodes[0].conclusion = "FAILURE"'
+assert_pr 'required terminal failure requests repair' '.review == null and .repair != null and
+  .ordinaryCI.blockers == ["required-check-failure"] and .repairEvidence.failedChecks == [(["RequiredActionsJob","W_ci","pull_request","build"] | tojson)]'
+mutate_mixed 'del(.contexts.nodes[0]) | .contexts.totalCount -= 1 | .contexts.nodes |= map(.conclusion="SUCCESS") | .state="SUCCESS"'
+assert_pr 'green rollup cannot stand in for missing required job' '.review == null and .repair == null and (.mergeReady | not)
+  and .ordinaryCI.blockers == ["required-check-missing"]'
+mutate_mixed '.contexts.nodes[0].conclusion = "SKIPPED"'
+assert_pr 'skipped required job never passes' '.review == null and .repair == null and .ordinaryCI.blockers == ["required-check-neutral"]'
+mutate_mixed '.contexts.nodes[0] |= (.status="QUEUED" | .conclusion=null)'
+assert_pr 'queued required job never passes' '.review == null and .repair == null and .ordinaryCI.blockers == ["required-check-pending"]'
+mutate_mixed '.contexts.nodes[2].checkSuite.workflowRun.event = "Pull_Request"'
+assert_pr 'unknown event is not supplemental' '.review == null and .repair != null and .ordinaryCI.blockers == ["unclassified-check"]'
+mutate_mixed '.contexts.nodes[2].checkSuite.app.databaseId = 100'
+assert_pr 'unknown provider is not supplemental' '.review == null and .repair != null and .ordinaryCI.blockers == ["unknown-provider"]'
+mutate_mixed '.contexts.nodes[0].checkSuite.commit.oid = ("b" * 40)'
+assert_pr 'required suite must belong to exact head' '.review == null and (.ordinaryCI.blockers | index("run-association-unverified")) != null'
+mutate_mixed '.contexts.nodes[0].checkSuite.repository.id = "R_other"'
+assert_pr 'required suite must belong to exact repository' '.review == null and (.ordinaryCI.blockers | index("run-association-unverified")) != null'
+for change in '.id="PR_other"' '.number += 1' '.headRefOid=("c"*40)' '.repository.id="R_other"'; do
+  mutate_mixed ".contexts.nodes[0].checkSuite.matchingPullRequests.nodes[0] |= ($change)"
+  assert_pr "wrong PR association: $change" '.review == null and (.ordinaryCI.blockers | index("pr-association-unverified")) != null'
+done
+mutate_mixed '.contexts.nodes[0].checkSuite.matchingPullRequests.totalCount = 2'
+assert_pr 'partial PR association' '.review == null and (.ordinaryCI.blockers | index("pr-association-unverified")) != null'
+mutate_mixed '.contexts.nodes[0].checkSuite.workflowRun.createdAt = "2025-12-01T00:00:00Z"'
+assert_pr 'run that predates PR is stale' '.review == null and (.ordinaryCI.blockers | index("pr-association-unverified")) != null'
+mutate_mixed '.contexts.nodes += [.contexts.nodes[0] | .id="old-job"] | .contexts.totalCount += 1'
+assert_pr 'duplicate exact job identity is ambiguous' '.review == null and (.ordinaryCI.blockers | index("duplicate-check")) != null'
+mutate_mixed '.contexts.nodes[0].checkSuite.workflowRun.id += "_other_run"'
+assert_pr 'cannot assemble required jobs across workflow runs' '.review == null and .ordinaryCI.blockers == ["ambiguous-required-run"]'
+# Only the first job was replaced; both now report the same current runAttempt.
+mutate_mixed '.contexts.nodes[0].id += "_rerun" | .contexts.nodes[:2] |= map(.checkSuite.workflowRun.runAttempt = 2)'
+assert_pr 'partial rerun with plausible green jobs has no attempt membership proof' '.review == null and .repair == null and
+  .ordinaryCI.blockers == ["required-rerun-attempt-unverified"] and .repairEvidence.passedChecks == []'
+fixture=$(jq '.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[1].conclusion = "FAILURE"' <<< "$fixture")
+assert_pr 'unverified earlier-attempt failure cannot spend repair budget' '.review == null and .repair == null and .repairEvidence.failedChecks == []'
+mutate_mixed '.contexts.nodes[3] |= (.conclusion = "SUCCESS" | .checkSuite.workflowRun.runAttempt = 2)'
+assert_pr 'release rerun is not passing evidence and does not block ordinary review' '.review != null and .repair == null and
+  .ordinaryCI.release == "rerun-attempt-unverified"'
+mutate_mixed '.contexts.nodes[:2] |= map(.id += "_fresh" | .checkSuite.workflowRun.id += "_fresh")'
+assert_pr 'a fresh complete first attempt on the same HEAD can pass' '.review != null and .repair == null'
+[[ $(pr_snapshot 87 "$check_policy" | jq -r .review) == "$ordinary_review" ]]
+for change in '.contexts.pageInfo.hasNextPage = true' '.contexts.totalCount += 1' 'del(.contexts.totalCount)'; do
+  mutate_mixed "$change"
+  assert_pr "incomplete CI inventory: $change" '.review == null and .repair == null and .ordinaryCI.blockers == ["inventory-incomplete"]'
+done
+unset check_policy
 
 fixture=$(jq '.data.repository.pullRequest.headRepository.nameWithOwner = "elsewhere/widget" |
   .data.repository.pullRequest.labels.nodes = [{name:"agent:review"}]' <<< "$pr")

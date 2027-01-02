@@ -14,8 +14,8 @@ case $op in
   issue_comments) issue_comments "$1" ;;
   initial-prs|initial-queue) _issue_dev_snapshot "$op" '' ;;
   autopilot-parent) _issue_dev_snapshot autopilot-parent "$1" ;;
-  pr_snapshot) pr_snapshot "$1" ;;
-  pr_candidate_snapshot) pr_candidate_snapshot ;;
+  pr_snapshot) pr_snapshot "$1" "${2:-null}" ;;
+  pr_candidate_snapshot) pr_candidate_snapshot "${1:-null}" ;;
   merged_pr_for_issue) merged_pr_for_issue "$1" ;;
   owner_account) gh api user --jq .login 2>/dev/null ;;
   abandon_target)

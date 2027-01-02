@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -58,7 +59,15 @@ func (e Engine) adapter(ctx context.Context, input string, observer bool, op str
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	argv := []string{"--noprofile", "--norc", filepath.Join(e.Runtime, "go-adapter.sh"), e.Runtime, e.Repo, e.State, e.Config, mode, op}
-	return command.Capture(ctx, strings.NewReader(input), "bash", append(argv, args...)...)
+	argv = append(argv, args...)
+	if op == "pr_snapshot" || op == "pr_candidate_snapshot" {
+		policy, err := json.Marshal(loadOrdinaryCheckPolicy(e.State, e.Repo))
+		if err != nil {
+			return "", err
+		}
+		argv = append(argv, string(policy))
+	}
+	return command.Capture(ctx, strings.NewReader(input), "bash", argv...)
 }
 
 // LaunchWorker hands off to herdr rather than detaching a local process. The

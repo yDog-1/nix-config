@@ -26,6 +26,11 @@ func PRCandidateNumber(raw string) (github.Number, error) {
 
 func (e Engine) selectPR(ctx context.Context, number github.Number, candidate string) (PRPlan, int) {
 	p, selection := e.PlanPR(ctx, number, candidate)
+	var s prIntakeSnapshot
+	if json.Unmarshal([]byte(p.Snapshot), &s) == nil && s.Review == nil && s.OrdinaryCI != nil && len(s.OrdinaryCI.Blockers) != 0 {
+		// The adapter reports fixed reason codes, never raw check or policy text.
+		e.Log("%s PR #%s: ordinary CI: %s", e.Repo, number, strings.Join(s.OrdinaryCI.Blockers, ", "))
+	}
 	switch selection {
 	case 3:
 		if err := e.cleanupMergedObserved(ctx, number, p.Snapshot, e.worktreeDeps()); err != nil {
