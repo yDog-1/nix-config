@@ -36,6 +36,61 @@ codes; they never copy local logs, paths, or worker output. Previously sent
 blocked notices are not reissued to add diagnostics. The Bash controller and
 older journal records do not provide this evidence.
 
+## Read-only target diagnosis (v1)
+
+`controller.Engine.Diagnose` is an internal evaluator for one Issue in the
+engine's already-authorized repository. It is not a CLI command, GitHub report,
+or an input to recovery. It reads an enrolled generation manifest, the enable
+switch, the exact Issue's journal and current diagnostic, and handoff metadata
+for PRs identified by verified same-target evidence. It does not take or create
+locks, scan other jobs or worker claims, run the compatibility adapter, dispatch,
+or call `reconcile-issues`. Missing state stays missing.
+
+A caller may supply a read-only `DiagnosisSource` for current external facts. It
+must return the exact target and a stable revision binding for positive facts
+or a verified absence. Provide normal completion only from the existing
+independent `github.Client.NormalCompletion` proof. Provide a live worker only
+from a verified observation of that exact worker; a process ID, start receipt,
+or unbound claim is insufficient. The generation claim files are randomly
+named, so this slice does not search them to guess a match. Unavailable sources
+may leave individual facts unknown. Controller availability is supplied
+independently of the on-disk operator switch. A missing enable marker in an
+existing readable state root means disabled, not that the controller is down.
+
+The evaluator compares two external samples and two local samples, including
+file identities, change times, the bytes of parsed entries, and inventory
+classifications. It checks exact Issue and PR directory metadata before and
+after enumerating and inspecting entries. A change or conflict defers the
+result; matching samples are observations, not a lock,
+transaction, or guarantee that nothing will change afterward. The output
+contains only version, Issue number and bounded codes, not source revisions,
+identities, hashes, paths, raw errors, worker output, or credentials.
+
+| Reason code                                                                           | Meaning                                                                                                    |
+| ------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `invalid-target`                                                                      | The requested repository or Issue does not match the authorized scope.                                     |
+| `observation-unavailable`, `snapshot-changed`, `snapshot-conflict`                    | A read failed, observations changed, or evidence disagreed. Do not combine those samples.                  |
+| `schema-missing`, `legacy-or-unenrolled`, `schema-unsupported`, `generation-mismatch` | State is missing, not enrolled, unsupported, or belongs to another known controller generation.            |
+| `initial-event-missing`, `initial-event-unsupported`, `attempt-evidence-unavailable`  | The target journal or attempt diagnostic cannot supply a fact. Do not infer exit or reconstruct the event. |
+| `execution-record-present`, `local-execution-unknown`, `worker-not-verified`          | A handoff marker exists, the local inventory is incomplete, or the worker could not be verified.           |
+| `remote-evidence-incomplete`, `controller-unavailable`, `operator-disabled`           | Remote evidence is incomplete, the controller is independently unavailable, or execution is switched off.  |
+
+`process_exit`, `implementation_checkpoint`, and `managed_pr_at_exit` come from
+the validated ordinary initial attempt receipt, not from current GitHub
+status. For explicit retries those facts remain `unknown` with
+`attempt-evidence-unavailable`: attempt counts can repeat, the retry cursor is
+not a unique identity, and an old receipt can survive behind the current
+pointer. The observer neither clears that pointer nor rewrites history. The
+current `managed_pr` and `normal_session_completion` are separate facts.
+`execution_records: pending` describes an observed marker, not a live worker;
+`none-observed` covers only supported markers in the verified inventory and
+never proves settlement. If the proof omits a PR recorded in the Issue journal,
+the observer does not read that directory or treat the inventory as complete.
+`reservation: blocked` or `reservation-recorded`
+reports the target's own journal, not whether another Issue owns the repository
+slot. A normal-completion or abandonment marker is not verified local
+settlement. In all cases this result supplies no authority to reconcile or retry.
+
 ## Verified normal-session completion
 
 Go can recognize that an issue with a stopped IDD initial attempt was completed
