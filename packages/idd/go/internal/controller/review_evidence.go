@@ -157,16 +157,20 @@ func writeEvidenceState(path string, v any) error {
 	return atomicFile(path, append(data, '\n'))
 }
 
-type evidenceCheckID struct{ Workflow, Job string }
+type evidenceCheckID struct{ Workflow, Mode, Job string }
 type evidenceCheck struct {
 	evidenceCheckID
-	Outcome string
+	Outcome   string
+	PRMatched bool
 }
 
 var workflowNodeID = regexp.MustCompile(`^[A-Za-z0-9_+=/-]{1,128}$`)
+var workflowMode = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+
+const pullRequestMode = "pull_request"
 
 // This policy is local owner configuration, never read from the PR tree or a
-// comment. Every observed row must match one exact workflow ID and job name.
+// comment. Every observed row must match one exact workflow ID, mode and job.
 // Classification is additive: it cannot replace the existing CI/repair gates.
 func reviewCheckPolicy(state, repo string, s prIntakeSnapshot) string {
 	b, err := readStateFile(filepath.Join(state, "review-check-policy", repo+".tsv"), 16<<10)
@@ -177,11 +181,11 @@ func reviewCheckPolicy(state, repo string, s prIntakeSnapshot) string {
 	required := false
 	for _, line := range strings.Split(strings.TrimSuffix(string(b), "\n"), "\n") {
 		f := strings.Split(line, "\t")
-		if len(f) != 3 || !workflowNodeID.MatchString(f[1]) || strings.TrimSpace(f[2]) != f[2] || f[2] == "" ||
-			(f[0] != "required" && f[0] != "supplemental" && f[0] != "release") {
+		if len(f) != 4 || !workflowNodeID.MatchString(f[1]) || !workflowMode.MatchString(f[2]) || strings.TrimSpace(f[3]) != f[3] || f[3] == "" ||
+			(f[0] != "required" && f[0] != "supplemental" && f[0] != "release") || (f[0] == "required" && f[2] != pullRequestMode) {
 			return "check-policy"
 		}
-		id := evidenceCheckID{f[1], f[2]}
+		id := evidenceCheckID{f[1], f[2], f[3]}
 		if policy[id] != "" {
 			return "check-policy"
 		}
@@ -193,7 +197,7 @@ func reviewCheckPolicy(state, repo string, s prIntakeSnapshot) string {
 	}
 	seen := map[evidenceCheckID]string{}
 	for _, row := range s.ReviewChecks {
-		if policy[row.evidenceCheckID] == "" || seen[row.evidenceCheckID] != "" ||
+		if policy[row.evidenceCheckID] == "" || seen[row.evidenceCheckID] != "" || (row.Mode == pullRequestMode && !row.PRMatched) ||
 			!slices.Contains([]string{"success", "neutral", "pending", "failure"}, row.Outcome) {
 			return "check-policy"
 		}
@@ -230,9 +234,21 @@ type reviewEvidenceReceipt struct {
 	Status     evidenceStatus
 }
 
+// The diagnosis records what was known when the review ran. Admission and
+// scheduling both check policy and checks afresh; their previous blockers are
+// not permanent. Unsupported boundaries and consumed review slots stay terminal.
+func (h reviewHold) supportsEvidence() bool {
+	if !evidenceCriteria[h.Criterion].profile || evidenceObservations[h.Observation] == "" {
+		return false
+	}
+	if h.Status == evidenceNeeded {
+		return h.Reason == "owner-request"
+	}
+	return h.Status == evidenceManual && slices.Contains([]string{"check-policy", "required-check", "release-check", "ordinary-gates"}, h.Reason)
+}
+
 func receiptMatches(h reviewHold, receipt reviewEvidenceReceipt) bool {
-	return receipt.Status == evidenceVerified && receipt.Hold == h && eventRE.MatchString(receipt.RequestKey) && evidenceCriteria[h.Criterion].profile &&
-		evidenceObservations[h.Observation] != "" && h.Status == evidenceNeeded && h.Reason == "owner-request"
+	return receipt.Status == evidenceVerified && receipt.Hold == h && eventRE.MatchString(receipt.RequestKey) && h.supportsEvidence()
 }
 
 func completedHold(job string, h reviewHold) bool {
@@ -301,7 +317,7 @@ func lockReviewVerification(ctx context.Context, cfg VerificationConfig, state s
 func (v *reviewVerification) current(ctx context.Context, state string) bool {
 	r := v.cfg.Request
 	if ctx.Err() != nil || v.cfg.ReviewSnapshot == nil || !enabled(state) || !evidenceSlotAbsent(v.job, r.Revision) || !completedHold(v.job, v.hold) ||
-		!receiptMatches(v.hold, reviewEvidenceReceipt{Hold: v.hold, RequestKey: eventDigest(r.RequestID), Status: evidenceVerified}) || r.Criterion != v.hold.Criterion {
+		!v.hold.supportsEvidence() || r.Criterion != v.hold.Criterion {
 		return false
 	}
 	raw, err := v.cfg.ReviewSnapshot(ctx, r.Number)

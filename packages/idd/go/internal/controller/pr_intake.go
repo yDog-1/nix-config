@@ -102,12 +102,16 @@ func (e Engine) planPR(ctx context.Context, number github.Number, snapshot strin
 		p.Attempts = int(fields[0][0] - '0')
 		return p.Attempts < 3 && fields[1] == "started"
 	}
+	evidenceOrigin := ""
 	finish := func() (PRPlan, int) {
 		revision, err := snapshotTuple(snapshot, "head", "headRef", "base", "baseOid")
 		if err != nil {
 			return p, 2
 		}
 		value := p.Event + ":" + revision
+		if evidenceOrigin != "" {
+			value += ":" + evidenceOrigin
+		}
 		if p.RepairGeneration != "" {
 			value += ":" + p.RepairGeneration
 		}
@@ -212,6 +216,7 @@ func (e Engine) planPR(ctx context.Context, number github.Number, snapshot strin
 		return finish()
 	}
 	if review != "" && !mergeRecord && saved.Event == "" && e.evidencePlan(s, p) {
+		evidenceOrigin = p.Event
 		p.Event = evidenceReviewEvent(s.Head)
 		p.Record = filepath.Join(p.Job, p.Event+".event")
 		p.Attempts, p.EvidenceReview = 0, true

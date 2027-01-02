@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -297,20 +298,45 @@ func (t ReviewTransaction) stageReviewResult(snapshot json.RawMessage, event str
 			out[k] = json.RawMessage("null")
 		}
 	}
+	if hold != nil || event == evidenceReviewEvent(head) {
+		origin := reviewOrigin(s)
+		if origin == "" || !reviewEventMatches(event, origin, head, attempts) {
+			return fmt.Errorf("invalid originating review event")
+		}
+		out["origin"], _ = json.Marshal(origin)
+		for _, k := range []string{"number", "issue", "linkedIssue"} {
+			out[k] = s[k]
+		}
+	}
 	if hold != nil {
 		// Store data, not rendered prose. Revalidate it before publishing.
 		delete(out, "body")
 		out["line"], _ = json.Marshal(line)
 		out["hold"], _ = json.Marshal(hold)
-		for _, k := range []string{"number", "issue", "linkedIssue"} {
-			out[k] = s[k]
-		}
 	}
 	b, e := json.Marshal(out)
 	if e != nil {
 		return e
 	}
 	return atomicFile(t.ResultFile, append(b, '\n'))
+}
+
+func reviewOrigin(s object) string {
+	if review := fieldString(s, "review"); review != "" {
+		return eventDigest("review:" + review)
+	}
+	return ""
+}
+
+func reviewEventMatches(event, origin, head string, attempts int) bool {
+	return eventRE.MatchString(origin) && (event == origin || (attempts == 1 && event == evidenceReviewEvent(head)))
+}
+
+func resultBound(s object) bool { return s["hold"] != nil || s["origin"] != nil }
+
+func reviewResultJournal(path string, attempt int, status, head string) bool {
+	fields, err := prRead(path)
+	return err == nil && slices.Equal(fields, []string{strconv.Itoa(attempt), status, "result", head})
 }
 
 // FinishSavedReview repairs the event record after a crash following staging.
@@ -324,7 +350,13 @@ func (t ReviewTransaction) FinishSavedReview(saved json.RawMessage, attemptLimit
 	if !eventRE.MatchString(event) || !headRE.MatchString(head) || json.Unmarshal(s["attempts"], &attempts) != nil || attempts < 1 || attempts > attemptLimit {
 		return fmt.Errorf("invalid saved review")
 	}
-	return atomicFile(filepath.Join(t.Job, event+".event"), []byte(fmt.Sprintf("%d done result %s\n", attempts, head)))
+	path := filepath.Join(t.Job, event+".event")
+	if resultBound(s) && !reviewResultJournal(path, attempts, "started", head) {
+		// Never replace a different attempt or a terminal state with staged data.
+		// Delivery checks that this is still the current completed attempt.
+		return nil
+	}
+	return atomicFile(path, []byte(fmt.Sprintf("%d done result %s\n", attempts, head)))
 }
 
 type reviewComment struct {
@@ -442,8 +474,19 @@ func (t ReviewTransaction) publishReviewResult(ctx context.Context, raw []byte) 
 	if e != nil || !is(fresh, "trusted", "true") || !is(fresh, "state", `"OPEN"`) || !sameFields(fresh, s, "head", "base", "baseOid", "headRef") {
 		return nil
 	}
-	if _, bound := s["number"]; bound && (!is(s, "number", strconv.Itoa(t.Number)) || !sameFields(fresh, s, "number", "issue", "linkedIssue")) {
-		return nil
+	event, startAttempt := fieldString(s, "event"), ""
+	if resultBound(s) {
+		var attempts int
+		if json.Unmarshal(s["attempts"], &attempts) != nil || attempts < 1 || attempts > 3 {
+			return nil
+		}
+		startAttempt = strconv.Itoa(attempts)
+		origin := fieldString(s, "origin")
+		if !is(s, "number", strconv.Itoa(t.Number)) || !sameFields(fresh, s, "number", "issue", "linkedIssue") ||
+			!reviewEventMatches(event, origin, head, attempts) || origin != reviewOrigin(fresh) ||
+			!reviewResultJournal(filepath.Join(t.Job, event+".event"), attempts, "done", head) {
+			return t.clearReviewStart(event, startAttempt)
+		}
 	}
 	body += "\n\n<!-- issue-dev:status:review -->"
 	if !t.IO.Enabled() {
@@ -460,6 +503,10 @@ func (t ReviewTransaction) publishReviewResult(ctx context.Context, raw []byte) 
 	if e != nil {
 		return e
 	}
+	return t.clearReviewStart(event, startAttempt)
+}
+
+func (t ReviewTransaction) clearReviewStart(event, attempt string) error {
 	start := filepath.Join(t.Job, "review-start")
 	data, e := os.ReadFile(start)
 	if os.IsNotExist(e) {
@@ -472,7 +519,7 @@ func (t ReviewTransaction) publishReviewResult(ctx context.Context, raw []byte) 
 	if len(fields) == 0 {
 		return fmt.Errorf("invalid review-start")
 	}
-	if fields[0] == fieldString(s, "event") {
+	if fields[0] == event && (attempt == "" || (len(fields) > 1 && fields[1] == attempt)) {
 		return os.Remove(start)
 	}
 	return nil

@@ -379,18 +379,23 @@ reviewer's report does not authorize verification. Old results and Issue-only
 verification reports cannot schedule a PR review.
 
 To opt in, the owner maintains `STATE/review-check-policy/OWNER/REPO.tsv` outside
-the checkout. Each line has three tab-separated fields: `required`,
+the checkout. Each line has four tab-separated fields: `required`,
 `supplemental`, or `release`; the GitHub Actions workflow's GraphQL node ID;
-and the exact CheckRun job name. Use separate lines for separate jobs, and
-include the complete required-check inventory. No wildcards or display-name
-matching for workflows. Unrecognized providers/rows, duplicate job identities,
-and incomplete policy hold the review. Required jobs must pass; a supplemental
-rehearsal is not release validation. The ordinary PR CI and repair gates still
+the exact Actions event (such as `pull_request` or `workflow_dispatch`); and the
+exact CheckRun job name. Include the complete required-check inventory.
+Required jobs must pass in `pull_request` mode, with a complete association to
+exactly the current PR and HEAD. No wildcards or display-name matching for
+workflows. Unrecognized rows, duplicate identities, ambiguous PR associations,
+and incomplete policy hold the review. A supplemental rehearsal is not release
+validation. The ordinary PR CI and repair gates still
 apply, including when a supplemental failure prevents the ordinary gate from
 passing. This file does not configure or override GitHub branch protection.
 
-For an `evidence-needed` PR status, the owner can use the same explicit CLI and
-owner comment described above. Add `review_event`, `review_attempt` (integer),
+The owner can use the same explicit CLI and owner comment described above for
+an `evidence-needed` PR status. If a supported diagnosis was held on a check or
+policy blocker, the same explicit request can be admitted once the blocker is
+cleared. The original diagnosis is preserved and clearing the blocker alone
+does not trigger a review. Add `review_event`, `review_attempt` (integer),
 and `criterion` to the private config's `request`, and append the same three
 space-separated values, in that order, to the original `/agent verify-pr` line.
 The only supported criteria are `synthetic-fixture-coverage` and

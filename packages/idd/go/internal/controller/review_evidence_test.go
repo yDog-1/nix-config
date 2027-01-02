@@ -25,6 +25,10 @@ func TestReviewHoldPublishesOnlyRevisionBoundCatalogData(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &snapshot); err != nil {
 		t.Fatal(err)
 	}
+	event := eventDigest("review:" + *snapshot.Review)
+	if err := atomicFile(filepath.Join(tx.Job, event+".event"), []byte("2 done result "+testHead+"\n")); err != nil {
+		t.Fatal(err)
+	}
 	const secret = "ghp_secret-fixture-value"
 	for _, tc := range []struct{ gap, detail, want string }{
 		{"end-to-end", "verification-cli-delivery missing", "Issue and PR delivery, readback and durable receipt"},
@@ -34,8 +38,8 @@ func TestReviewHoldPublishesOnlyRevisionBoundCatalogData(t *testing.T) {
 		{"tests", "", "expected check identity: unavailable"},
 	} {
 		line := "REVIEW-RESULT " + testHead + " WITHHELD " + tc.gap
-		h := newReviewHold(tx.Repo, snapshot, testEvent, 2, line, "REVIEW-EVIDENCE "+testHead+" "+tc.detail, false, "check-policy")
-		if err := tx.stageReviewResult(json.RawMessage(raw), testEvent, 2, testHead, line, &h); err != nil {
+		h := newReviewHold(tx.Repo, snapshot, event, 2, line, "REVIEW-EVIDENCE "+testHead+" "+tc.detail, false, "check-policy")
+		if err := tx.stageReviewResult(json.RawMessage(raw), event, 2, testHead, line, &h); err != nil {
 			t.Fatal(err)
 		}
 		if h.Status != evidenceManual {
@@ -45,7 +49,7 @@ func TestReviewHoldPublishesOnlyRevisionBoundCatalogData(t *testing.T) {
 		if err := tx.publishReviewResult(context.Background(), data); err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(fake.lastBody, tc.want) || !strings.Contains(fake.lastBody, testEvent) || strings.Contains(fake.lastBody, secret) || strings.Contains(string(data), secret) {
+		if !strings.Contains(fake.lastBody, tc.want) || !strings.Contains(fake.lastBody, event) || strings.Contains(fake.lastBody, secret) || strings.Contains(string(data), secret) {
 			t.Fatalf("unsafe or unactionable result: %s", fake.lastBody)
 		}
 	}
@@ -61,8 +65,76 @@ func TestReviewHoldPublishesOnlyRevisionBoundCatalogData(t *testing.T) {
 	}
 }
 
+func TestBoundReviewDeliveryRejectsSupersededResults(t *testing.T) {
+	for _, evidence := range []bool{false, true} {
+		for _, change := range []string{"same origin", "origin changed", "attempt changed"} {
+			t.Run(fmt.Sprintf("evidence=%t/%s", evidence, change), func(t *testing.T) {
+				tx, fake := setup(t)
+				tx.Repo = "yDog-1/fixture"
+				raw := strings.Replace(snap(), `"trusted":true`, `"number":42,"linkedIssue":7,"trusted":true`, 1)
+				raw = strings.Replace(raw, `"baseOid":"base"`, `"baseOid":"`+strings.Repeat("b", 40)+`"`, 1)
+				fake.snapshot = raw
+				var snapshot prIntakeSnapshot
+				if err := json.Unmarshal([]byte(raw), &snapshot); err != nil {
+					t.Fatal(err)
+				}
+				event := eventDigest("review:" + *snapshot.Review)
+				if evidence {
+					event = evidenceReviewEvent(testHead)
+				}
+				line := "REVIEW-RESULT " + testHead + " WITHHELD tests"
+				h := newReviewHold(tx.Repo, snapshot, event, 1, line, "", evidence, "")
+				path := filepath.Join(tx.Job, event+".event")
+				if err := tx.stageReviewResult(json.RawMessage(raw), event, 1, testHead, line, &h); err != nil {
+					t.Fatal(err)
+				}
+				journal := "1 started result " + testHead + "\n"
+				start := filepath.Join(tx.Job, "review-start")
+				if change == "attempt changed" {
+					journal = "2 started result " + testHead + "\n"
+					if err := atomicFile(start, []byte(event+" 2 "+testEvent+"\n")); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := atomicFile(path, []byte(journal)); err != nil {
+					t.Fatal(err)
+				}
+				saved, err := os.ReadFile(tx.ResultFile)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := tx.FinishSavedReview(saved, 3); err != nil {
+					t.Fatal(err)
+				}
+				if change == "attempt changed" {
+					if b, err := os.ReadFile(path); err != nil || string(b) != journal {
+						t.Fatal("recovery overwrote a different attempt", err)
+					}
+				}
+				if change == "origin changed" {
+					fake.snapshot = strings.Replace(raw, `"review":"review"`, `"review":"new-owner-review-trigger"`, 1)
+				}
+				if err := tx.DeliverReviewResult(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				if change == "same origin" && fake.writes != 1 || change != "same origin" && fake.writes != 0 {
+					t.Fatalf("unexpected deliveries: %d", fake.writes)
+				}
+				if _, err := os.Stat(tx.ResultFile); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("pending result was not settled", err)
+				}
+				if change == "attempt changed" {
+					if _, err := os.Stat(start); err != nil {
+						t.Fatal("discarding an old result removed the newer start receipt", err)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestConfirmedEvidenceSchedulesOneIndependentReview(t *testing.T) {
-	for _, scenario := range []string{"pass", "incomplete", "wrong-attempt", "wrong-revision", "wrong-criterion", "wrong-target", "unsupported-policy", "unverified-request", "required-failed", "supplemental-and-release", "duplicate-check", "interrupted"} {
+	for _, scenario := range []string{"pass", "policy-recovered", "release-recovered", "incomplete", "wrong-attempt", "wrong-revision", "wrong-criterion", "wrong-target", "unsupported-policy", "terminal-hold", "unverified-request", "required-failed", "wrong-run-mode", "unmatched-pr", "supplemental-and-release", "duplicate-check", "interrupted"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
 			refusal := "explicit-refusal"
@@ -83,16 +155,28 @@ func TestConfirmedEvidenceSchedulesOneIndependentReview(t *testing.T) {
 			if err := os.MkdirAll(filepath.Dir(policy), 0700); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(policy, []byte("required\tW_ci\tbuild\nsupplemental\tW_rehearsal\trehearsal\n"), 0600); err != nil {
-				t.Fatal(err)
+			const rules = "required\tW_ci\tpull_request\tbuild\nsupplemental\tW_ci\tworkflow_dispatch\tbuild\nsupplemental\tW_rehearsal\tworkflow_dispatch\trehearsal\n"
+			const releaseRule = "release\tW_release\tworkflow_dispatch\tvalidate\n"
+			setPolicy := func(text string) {
+				t.Helper()
+				if err := os.WriteFile(policy, []byte(text), 0600); err != nil {
+					t.Fatal(err)
+				}
 			}
-			source := fmt.Sprintf(`{"number":%d,"trusted":true,"state":"OPEN","draft":false,"head":%q,"headRef":"topic","base":"main","baseOid":%q,"review":"fixture-signal","repair":null,"reviewChecks":[{"workflow":"W_ci","job":"build","outcome":"success"}]}`, r.Number, r.Revision, r.Base)
+			if scenario != "policy-recovered" {
+				setPolicy(rules)
+			}
+			if scenario == "release-recovered" {
+				setPolicy(rules + releaseRule)
+			}
+			const requiredRow = `{"workflow":"W_ci","mode":"pull_request","prMatched":true,"job":"build","outcome":"success"}`
+			source := fmt.Sprintf(`{"number":%d,"trusted":true,"state":"OPEN","draft":false,"head":%q,"headRef":"topic","base":"main","baseOid":%q,"review":"fixture-signal","repair":null,"reviewChecks":[%s]}`, r.Number, r.Revision, r.Base, requiredRow)
 			var s prIntakeSnapshot
-			if err := json.Unmarshal([]byte(source), &s); err != nil || reviewCheckPolicy(state, r.Repo, s) != "" {
+			if err := json.Unmarshal([]byte(source), &s); err != nil {
 				t.Fatalf("fixture invalid: %+v %v", s, err)
 			}
 			hold := newReviewHold(e.Repo, s, r.ReviewEvent, r.ReviewAttempt, "REVIEW-RESULT "+r.Revision+" WITHHELD tests",
-				"REVIEW-EVIDENCE "+r.Revision+" "+r.Criterion+" missing", false, "")
+				"REVIEW-EVIDENCE "+r.Revision+" "+r.Criterion+" missing", scenario == "terminal-hold", reviewCheckPolicy(state, r.Repo, s))
 			record := filepath.Join(job, r.ReviewEvent+".event")
 			if err := writeEvidenceState(record+".hold", hold); err != nil {
 				t.Fatal(err)
@@ -120,16 +204,22 @@ func TestConfirmedEvidenceSchedulesOneIndependentReview(t *testing.T) {
 				}
 			case "required-failed":
 				source = strings.Replace(source, `"success"`, `"failure"`, 1)
-			case "supplemental-and-release":
-				if err := os.WriteFile(policy, []byte("required\tW_ci\tbuild\nsupplemental\tW_rehearsal\trehearsal\nrelease\tW_release\tvalidate\n"), 0600); err != nil {
-					t.Fatal(err)
+			case "wrong-run-mode":
+				// The same workflow and job were successful, but in a supplemental run.
+				source = strings.Replace(source, `"pull_request","prMatched":true`, `"workflow_dispatch","prMatched":false`, 1)
+				if json.Unmarshal([]byte(source), &s) != nil || reviewCheckPolicy(state, r.Repo, s) != "required-check" {
+					t.Fatal("supplemental success was accepted as required PR evidence")
 				}
-				source = strings.Replace(source, `"success"}]`, `"success"},{"workflow":"W_rehearsal","job":"rehearsal","outcome":"failure"}]`, 1)
+			case "unmatched-pr":
+				source = strings.Replace(source, `"prMatched":true`, `"prMatched":false`, 1)
+			case "supplemental-and-release":
+				setPolicy(rules + releaseRule)
+				source = strings.Replace(source, requiredRow, requiredRow+`,{"workflow":"W_rehearsal","mode":"workflow_dispatch","job":"rehearsal","outcome":"failure"}`, 1)
 				if json.Unmarshal([]byte(source), &s) != nil || reviewCheckPolicy(state, r.Repo, s) != "release-check" {
 					t.Fatal("rehearsal substituted for separate release validation")
 				}
 			case "duplicate-check":
-				source = strings.Replace(source, `"success"}]`, `"success"},{"workflow":"W_ci","job":"build","outcome":"success"}]`, 1)
+				source = strings.Replace(source, requiredRow, requiredRow+","+requiredRow, 1)
 			case "interrupted":
 				api.post = func(string) error { return fakeReportFailure }
 			}
@@ -143,9 +233,25 @@ func TestConfirmedEvidenceSchedulesOneIndependentReview(t *testing.T) {
 				return mockVerification(ctx, pin, in)
 			}
 			call := func() (VerificationResult, error) { return deliverVerification(ctx, api, cfg, state, projection, run) }
+			if scenario == "policy-recovered" || scenario == "release-recovered" {
+				if _, err := call(); err == nil || runs != 0 || api.posts != 0 || hold.Status != evidenceManual {
+					t.Fatal("original policy blocker did not retain the hold", err)
+				}
+				if scenario == "policy-recovered" {
+					setPolicy(rules)
+				} else {
+					source = strings.Replace(source, requiredRow, requiredRow+`,{"workflow":"W_release","mode":"workflow_dispatch","job":"validate","outcome":"success"}`, 1)
+				}
+				if _, code := plan(); code != 1 {
+					t.Fatal("clearing the blocker alone scheduled a review", code)
+				}
+			}
 			got, err := call()
 			switch scenario {
-			case "pass":
+			case "pass", "policy-recovered", "release-recovered":
+				if saved, err := readEvidenceState[reviewHold](record + ".hold"); err != nil || saved != hold {
+					t.Fatal("admission rewrote the original diagnosis", err)
+				}
 				if got.Outcome != verification.Passed || err != nil || runs != 1 {
 					t.Fatalf("verification: %+v %v; runs=%d", got, err, runs)
 				}

@@ -175,6 +175,18 @@ def check_evidence:
      passedChecks: ([.[] | select(.outcome == "SUCCESS") | .id] | sort),
      cancelledChecks: ([.[] | select(.outcome == "CANCELLED") | .id] | sort)};
 
+def review_check($result):
+  .checkSuite as $suite
+  | ($suite.workflowRun.event // null) as $mode
+  | ($suite.matchingPullRequests // {}) as $prs
+  | {workflow: (if $suite.app.databaseId == 15368 and $suite.app.slug == "github-actions"
+                then $suite.workflowRun.workflow.id else null end),
+     mode: $mode, job: .name, outcome: check,
+     prMatched: ($mode == "pull_request" and $prs.pageInfo.hasNextPage == false
+       and ($prs.nodes | type == "array" and length == 1)
+       and $prs.nodes[0].number == $result.number and $prs.nodes[0].headRefOid == $result.head
+       and ($prs.nodes[0].repository.nameWithOwner | if type == "string" then same_repo else false end))};
+
 def comment_fields:
   require((.id | text) and (.createdAt | text) and (.body | type == "string")
     and (.isMinimized | bool) and has("lastEditedAt"));
@@ -229,9 +241,7 @@ def signals($result):
   | [$threads[] | select(.isResolved and (.comments[0].body // "" | contains("<!-- issue-dev:review -->") | not)) | .id] as $resolved
   | ($contexts | check_evidence) as $evidence
   | $result + {
-      reviewChecks: [$contexts[] | {workflow: (if .checkSuite.app.databaseId == 15368 and
-          .checkSuite.app.slug == "github-actions" then .checkSuite.workflowRun.workflow.id else null end),
-          job: .name, outcome: check}],
+      reviewChecks: [$contexts[] | review_check($result)],
       repairEvidence: ($evidence | del(.cancelledChecks)),
       repairNonPassingChecks: $evidence.cancelledChecks,
       repairOwnerComments: ($conversation | repair_owner_comments),
